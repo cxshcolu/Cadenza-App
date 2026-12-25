@@ -1,0 +1,389 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../models/song.dart';
+import '../providers/account_provider.dart';
+import '../providers/library_provider.dart';
+import '../providers/playback_prefs_provider.dart';
+import '../providers/player_provider.dart';
+import '../providers/toast_provider.dart';
+import '../services/animated_cover_service.dart';
+import '../services/discord_rpc_service.dart';
+import '../services/scrobble_service.dart';
+import '../services/update_service.dart';
+import '../theme/cadenza_theme.dart';
+import '../widgets/cadenza_chrome.dart';
+import '../widgets/cadenza_motion.dart';
+import '../widgets/cadenza_toast.dart';
+import '../widgets/workspace_backdrop.dart';
+import 'full_player_screen.dart';
+import 'home_screen.dart';
+import 'library_screen.dart';
+import 'search_screen.dart';
+import 'settings_screen.dart';
+import 'stats_screen.dart';
+
+class ShellScreen extends ConsumerStatefulWidget {
+  const ShellScreen({super.key});
+
+  @override
+  ConsumerState<ShellScreen> createState() => _ShellScreenState();
+}
+
+class _ShellScreenState extends ConsumerState<ShellScreen>
+    with WidgetsBindingObserver {
+  final _settingsKey = GlobalKey<SettingsScreenState>();
+  final _scrollControllers = List<ScrollController>.generate(4, (_) => ScrollController());
+  int _tab = 0;
+  final List<int> _tabHistory = [];
+  bool _checkedUpdate = false;
+
+  void _selectTab(int next) {
+    if (next == _tab) {
+      // Re-tapping the active tab: Settings returns to main Settings Hub; other tabs scroll smoothly to top!
+      if (next == 4) {
+        _settingsKey.currentState?.resetToHub();
+      } else if (next >= 0 && next < _scrollControllers.length) {
+        final sc = _scrollControllers[next];
+        if (sc.hasClients && sc.offset > 0) {
+          sc.animateTo(0, duration: const Duration(milliseconds: 360), curve: CadenzaCurves.ios);
+        }
+      }
+      return;
+    }
+    setState(() {
+      _tabHistory.remove(next);
+      _tabHistory.add(_tab);
+      if (_tabHistory.length > 10) _tabHistory.removeAt(0);
+      _tab = next;
+    });
+  }
+
+  bool _handleBackTab() {
+    // 1. Inside Settings (including Audio Lab -> Equalizer -> Hub -> Settings Hub): step back inside Settings first!
+    if (_tab == 4 && (_settingsKey.currentState?.handleBack() ?? false)) {
+      return true;
+    }
+    // 2. Otherwise step back to previous tab in history (or Home)
+    if (_tabHistory.isNotEmpty) {
+      setState(() => _tab = _tabHistory.removeLast());
+      return true;
+    }
+    if (_tab != 0) {
+      setState(() => _tab = 0);
+      return true;
+    }
+    return false;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _maybeCheckUpdates();
+      // Pre-initialize animated cover immediately on launch if a track was restored
+      final st = ref.read(playerProvider);
+      final song = st.current;
+      final enabled = ref.read(themeSettingsProvider).animatedCovers &&
+          !ref.read(playbackPrefsProvider).dataSaver;
+      if (song != null && enabled) {
+        AnimatedCoverService.instance.prepareForSong(song, playing: st.playing, enabled: true);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    for (final sc in _scrollControllers) {
+      sc.dispose();
+    }
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    AnimatedCoverService.instance.setAppForeground(state == AppLifecycleState.resumed);
+    if (state == AppLifecycleState.resumed) {
+      ref.read(libraryProvider.notifier).pullFromCloud();
+    } else if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached ||
+        state == AppLifecycleState.hidden) {
+      cadenzaAudioHandler.persistSessionNow();
+    }
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    PaintingBinding.instance.imageCache.clear();
+    AnimatedCoverService.instance.trimMemory();
+    ref.read(lyricsServiceProvider).trimMemory();
+  }
+
+  Future<void> _maybeCheckUpdates() async {
+    if (_checkedUpdate) return;
+    _checkedUpdate = true;
+    await Future<void>.delayed(const Duration(seconds: 3));
+    if (!mounted) return;
+    if (!ref.read(playbackPrefsProvider).autoCheckUpdates) return;
+    final info = await UpdateService().checkLatest();
+    if (mounted && info != null && info.hasUpdate) {
+      ref.read(toastProvider.notifier).show(
+            'Cadenza ${info.latestTag} is available! Check Settings → Advanced.',
+          );
+    }
+  }
+
+  void _openFullPlayer() {
+    Navigator.of(context).push(
+      PageRouteBuilder<void>(
+        opaque: false,
+        barrierColor: Colors.black.withValues(alpha: 0.25),
+        transitionDuration: const Duration(milliseconds: 320),
+        reverseTransitionDuration: const Duration(milliseconds: 250),
+        pageBuilder: (_, _, _) => const RepaintBoundary(child: FullPlayerScreen()),
+        transitionsBuilder: (_, anim, _, child) {
+          final curved = CurvedAnimation(parent: anim, curve: CadenzaCurves.ios);
+          return SlideTransition(
+            position: Tween<Offset>(begin: const Offset(0, 1), end: Offset.zero).animate(curved),
+            child: child,
+          );
+        },
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final safeBottom = MediaQuery.of(context).padding.bottom;
+    final bottomPad = (safeBottom - 8.0).clamp(12.0, 40.0);
+    // Select ONLY current song & playing state so ShellScreen NEVER rebuilds on 200ms position ticks!
+    final currentSong = ref.watch(playerProvider.select((p) => p.current));
+    final isPlaying = ref.watch(playerProvider.select((p) => p.playing));
+    final ctrl = ref.read(playerProvider.notifier);
+    final isLiked = currentSong != null &&
+        ref.watch(libraryProvider.select((l) => l.likedIds.contains(currentSong.id)));
+    final libCtrl = ref.read(libraryProvider.notifier);
+
+    // Ensure persistent playback behavior prefs initialize on shell mount & sync Data Saver guard
+    final pbPrefs = ref.watch(playbackPrefsProvider);
+    cadenzaAudioHandler.dataSaver = pbPrefs.dataSaver;
+
+    // Keep Discord Rich Presence, Scrobbling & Opt-In Anonymized Telemetry synced with active playback
+    ref.listen<CadenzaPlayerState>(playerProvider, (prev, next) {
+      if (prev?.current?.id != next.current?.id || prev?.playing != next.playing) {
+        ref.read(discordRpcProvider.notifier).syncTrack(
+              song: next.current,
+              playing: next.playing,
+              position: next.position,
+              duration: next.duration,
+            );
+      }
+      if (next.current != null && prev?.current?.id != next.current?.id) {
+        // Record previous track's opt-in anonymized telemetry event if enabled
+        final prevSong = prev?.current;
+        final pb = ref.read(playbackPrefsProvider);
+        if (prevSong != null && pb.telemetryEnabled) {
+          final listenedSec = prev?.position.inSeconds ?? 0;
+          final totalSec = prevSong.durationSecs ?? prev?.duration.inSeconds ?? 0;
+          final skipped = totalSec > 30 && listenedSec < (totalSec * 0.45);
+          final allowed = (skipped && pb.telemetrySyncSkips) || (!skipped && pb.telemetrySyncPlays);
+          if (allowed && listenedSec >= 5) {
+            final acc = ref.read(accountProvider);
+            ref.read(cloudSyncProvider).sendTelemetryEvent(
+                  rawUserId: acc.activeCadenzaId,
+                  song: pb.telemetrySyncMetadata
+                      ? prevSong
+                      : SongItem(id: prevSong.id, title: '', artist: '', thumbnail: ''),
+                  listenedSec: listenedSec,
+                  skipped: skipped,
+                  customUrl: acc.supabaseUrl,
+                  customAnonKey: acc.supabaseAnonKey,
+                );
+          }
+        }
+      }
+      if (next.current != null && prev?.current?.id != next.current?.id) {
+        if (next.playing) {
+          ref.read(integrationsProvider.notifier).onTrackStarted(next.current!);
+        }
+        // Sync play event to cloud Listening Insights for signed-in CD-* accounts
+        final acc = ref.read(accountProvider);
+        if (acc.activeCadenzaId.startsWith('CD-')) {
+          ref.read(cloudSyncProvider).pushCloudPlay(
+                userid: acc.activeCadenzaId,
+                song: next.current!,
+                playedAtMs: DateTime.now().millisecondsSinceEpoch,
+                customUrl: acc.supabaseUrl,
+                customAnonKey: acc.supabaseAnonKey,
+              );
+        }
+        // Pre-initialize & start animated cover VideoPlayerController immediately so
+        // maximizing the Full Player displays motion on frame 0 with zero buffering delay!
+        final animEnabled = ref.read(themeSettingsProvider).animatedCovers &&
+            !ref.read(playbackPrefsProvider).dataSaver;
+        AnimatedCoverService.instance.prepareForSong(
+          next.current!,
+          playing: next.playing,
+          enabled: animEnabled,
+        );
+        if (animEnabled && next.index + 1 < next.queue.length) {
+          AnimatedCoverService.instance.resolveAnimatedCoverUrl(next.queue[next.index + 1]);
+        }
+      } else if (prev?.playing != next.playing) {
+        AnimatedCoverService.instance.setPlaying(next.playing);
+      }
+    });
+
+    // React immediately if user toggles Animated Covers or Data Saver in Settings
+    ref.listen<bool>(
+      themeSettingsProvider.select((t) => t.animatedCovers),
+      (_, animOn) {
+        final dataSaver = ref.read(playbackPrefsProvider).dataSaver;
+        final st = ref.read(playerProvider);
+        if (animOn && !dataSaver && st.current != null) {
+          AnimatedCoverService.instance.prepareForSong(
+            st.current!,
+            playing: st.playing,
+            enabled: true,
+          );
+        } else {
+          AnimatedCoverService.instance.releaseActive();
+        }
+      },
+    );
+    ref.listen<bool>(
+      playbackPrefsProvider.select((p) => p.dataSaver),
+      (_, dataSaver) {
+        final animOn = ref.read(themeSettingsProvider).animatedCovers;
+        final st = ref.read(playerProvider);
+        if (animOn && !dataSaver && st.current != null) {
+          AnimatedCoverService.instance.prepareForSong(
+            st.current!,
+            playing: st.playing,
+            enabled: true,
+          );
+        } else {
+          AnimatedCoverService.instance.releaseActive();
+        }
+      },
+    );
+
+    final canExitApp = _tab == 0 && _tabHistory.isEmpty;
+    return PopScope(
+      canPop: canExitApp,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          _handleBackTab();
+        }
+      },
+      child: Scaffold(
+      backgroundColor: CadenzaColors.bg,
+      body: Stack(
+        children: [
+          // Workspace Wallpaper + Ambient Particles (Stardust / Embers / Aurora)
+          const Positioned.fill(child: WorkspaceBackdrop()),
+
+          // Preserve every tab's scroll position & state while keeping smooth CadenzaCurves.ios fade + scale
+          IndexedStack(
+            index: _tab,
+            children: [
+              _TabTransitionSlot(
+                active: _tab == 0,
+                child: PrimaryScrollController(
+                  controller: _scrollControllers[0],
+                  child: const HomeScreen(),
+                ),
+              ),
+              _TabTransitionSlot(
+                active: _tab == 1,
+                child: PrimaryScrollController(
+                  controller: _scrollControllers[1],
+                  child: const SearchScreen(),
+                ),
+              ),
+              _TabTransitionSlot(
+                active: _tab == 2,
+                child: PrimaryScrollController(
+                  controller: _scrollControllers[2],
+                  child: const LibraryScreen(),
+                ),
+              ),
+              _TabTransitionSlot(
+                active: _tab == 3,
+                child: PrimaryScrollController(
+                  controller: _scrollControllers[3],
+                  child: const StatsScreen(),
+                ),
+              ),
+              _TabTransitionSlot(
+                active: _tab == 4,
+                child: SettingsScreen(key: _settingsKey, isActive: _tab == 4),
+              ),
+            ],
+          ),
+
+          // Floating Liquid Glass Toast Pill above the mini player
+          CadenzaToastOverlay(
+            bottomOffset: bottomPad +
+                CadenzaMetrics.navHeight +
+                (currentSong != null ? CadenzaMetrics.miniHeight + CadenzaMetrics.chromeGap + 12 : 12),
+          ),
+
+          // Floating Mini Player + 5-tab bottom pill
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: bottomPad,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (currentSong != null) ...[
+                  CadenzaMiniPlayer(
+                    song: currentSong,
+                    playing: isPlaying,
+                    liked: isLiked,
+                    onTap: _openFullPlayer,
+                    onToggleLike: () => libCtrl.toggleLike(currentSong),
+                    onPrev: ctrl.previous,
+                    onTogglePlay: ctrl.togglePlay,
+                    onNext: ctrl.next,
+                  ),
+                  const SizedBox(height: CadenzaMetrics.chromeGap),
+                ],
+                CadenzaNavPill(
+                  currentIndex: _tab,
+                  onSelect: _selectTab,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ),
+    );
+  }
+}
+
+class _TabTransitionSlot extends StatelessWidget {
+  final bool active;
+  final Widget child;
+
+  const _TabTransitionSlot({required this.active, required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedOpacity(
+      opacity: active ? 1.0 : 0.0,
+      duration: const Duration(milliseconds: 220),
+      curve: CadenzaCurves.ios,
+      child: AnimatedScale(
+        scale: active ? 1.0 : 0.985,
+        duration: const Duration(milliseconds: 220),
+        curve: CadenzaCurves.ios,
+        child: child,
+      ),
+    );
+  }
+}

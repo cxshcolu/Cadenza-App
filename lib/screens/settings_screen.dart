@@ -1,0 +1,2744 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
+import 'package:video_player/video_player.dart';
+import '../providers/account_provider.dart';
+import '../providers/audio_lab_provider.dart';
+import '../providers/library_provider.dart';
+import '../providers/playback_prefs_provider.dart';
+import '../providers/player_provider.dart';
+import '../providers/prefs_provider.dart';
+import '../providers/toast_provider.dart';
+import '../services/cadenza_link_service.dart';
+import '../services/discord_rpc_service.dart';
+import '../services/local_music_service.dart';
+import '../services/scrobble_service.dart';
+import '../services/update_service.dart';
+import '../theme/cadenza_theme.dart';
+import '../widgets/account_section.dart';
+import '../widgets/audio_lab_pages.dart';
+import '../widgets/cadenza_icon.dart';
+import '../widgets/cadenza_mark.dart';
+import '../widgets/cadenza_motion.dart';
+import '../widgets/glass_surface.dart';
+import '../widgets/integrations_pages.dart';
+
+class SettingsScreen extends ConsumerStatefulWidget {
+  final bool isActive;
+  const SettingsScreen({super.key, this.isActive = true});
+
+  @override
+  ConsumerState<SettingsScreen> createState() => SettingsScreenState();
+}
+
+class SettingsScreenState extends ConsumerState<SettingsScreen> {
+  final _audioLabKey = GlobalKey<AudioLabSectionState>();
+  final ScrollController _hubScroll = ScrollController();
+  int _group = 0;
+  int _sub = 0;
+  bool _inSubPage = false;
+  String? _integrationSub; // 'discord' | 'spotify' | 'lastfm' | 'listenbrainz'
+  double _slideDir = 1.0;
+  bool _expUnlocked = false;
+  int _expTaps = 0;
+  DateTime _lastExpTap = DateTime.fromMillisecondsSinceEpoch(0);
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  bool handleBack() {
+    if (_inSubPage && _group == 2 && _sub == 0) {
+      if (_audioLabKey.currentState?.handleBack() ?? false) return true;
+    }
+    if (_integrationSub != null) {
+      setState(() {
+        _slideDir = -1.0;
+        _integrationSub = null;
+      });
+      return true;
+    }
+    if (_inSubPage) {
+      _backToHub();
+      return true;
+    }
+    return false;
+  }
+
+  /// Called when re-tapping the Settings icon in the bottom nav bar.
+  void resetToHub() {
+    if (_integrationSub != null || _inSubPage) {
+      _backToHub();
+    } else if (_hubScroll.hasClients && _hubScroll.offset > 0) {
+      _hubScroll.animateTo(0, duration: const Duration(milliseconds: 340), curve: CadenzaCurves.ios);
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _loadExpFlag();
+  }
+
+  Future<void> _loadExpFlag() async {
+    final sp = await SharedPreferences.getInstance();
+    final v = sp.getBool('exp_unlocked') ?? false;
+    if (mounted && v != _expUnlocked) setState(() => _expUnlocked = v);
+  }
+
+  Future<void> _setExpUnlocked(bool v) async {
+    setState(() => _expUnlocked = v);
+    final sp = await SharedPreferences.getInstance();
+    await sp.setBool('exp_unlocked', v);
+  }
+
+  @override
+  void dispose() {
+    _hubScroll.dispose();
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  static const _subTabs = <List<String>>[
+    ['Account', 'Integrations', 'App behaviour', 'Advanced'],
+    ['Customisation', 'Now playing'],
+    ['Audio Lab', 'Playback'],
+    ['Local music', 'Storage', 'Telemetry'],
+  ];
+
+  void _openSub(int group, int sub) {
+    setState(() {
+      _slideDir = 1.0;
+      _group = group;
+      _sub = sub;
+      _inSubPage = true;
+    });
+  }
+
+  void _backToHub() {
+    setState(() {
+      _slideDir = -1.0;
+      _integrationSub = null;
+      _inSubPage = false;
+    });
+  }
+
+  void _openIntegration(String sub) {
+    setState(() {
+      _slideDir = 1.0;
+      _integrationSub = sub;
+    });
+  }
+
+  void _closeIntegration() {
+    setState(() {
+      _slideDir = -1.0;
+      _integrationSub = null;
+    });
+  }
+
+  Future<void> _pickWallpaper() async {
+    final res = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: ['png', 'jpg', 'jpeg', 'webp', 'gif', 'mp4'],
+    );
+    final path = res?.files.single.path;
+    if (path == null || path.isEmpty) return;
+    if (path.toLowerCase().endsWith('.mp4')) {
+      VideoPlayerController? probe;
+      try {
+        probe = VideoPlayerController.file(File(path));
+        await probe.initialize();
+        if (probe.value.duration > const Duration(seconds: 30)) {
+          ref.read(toastProvider.notifier).show(
+                'Video wallpapers are limited to 30 seconds max.',
+                isError: true,
+              );
+          return;
+        }
+      } catch (_) {
+        ref.read(toastProvider.notifier).show('Could not load that MP4 video.', isError: true);
+        return;
+      } finally {
+        await probe?.dispose();
+      }
+    }
+    ref.read(themeSettingsProvider.notifier).setWallpaper(path);
+    ref.read(toastProvider.notifier).show(
+          path.toLowerCase().endsWith('.mp4') ? 'Video wallpaper applied' : 'Wallpaper updated',
+        );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = ref.watch(themeSettingsProvider);
+    final prefs = ref.watch(appPrefsProvider);
+    final discord = ref.watch(discordRpcProvider);
+    final top = MediaQuery.of(context).padding.top;
+
+    final String viewKey;
+    final Widget body;
+    if (_integrationSub != null) {
+      viewKey = 'integ-$_integrationSub';
+      body = switch (_integrationSub!) {
+        'discord' => DiscordIntegrationPage(onBack: _closeIntegration),
+        'spotify' => SpotifyIntegrationPage(onBack: _closeIntegration),
+        'lastfm' => LastFmIntegrationPage(onBack: _closeIntegration),
+        _ => ListenBrainzIntegrationPage(onBack: _closeIntegration),
+      };
+    } else if (!_inSubPage) {
+      viewKey = 'hub';
+      body = _buildMobileSettingsHub(theme, prefs, discord, top);
+    } else if (_group == 2 && _sub == 0) {
+      viewKey = 'audiolab';
+      body = AudioLabSection(
+        key: _audioLabKey,
+        onBackToSettings: _backToHub,
+      );
+    } else {
+      final currentSubs = _subTabs[_group];
+      final safeSub = _sub.clamp(0, currentSubs.length - 1);
+      viewKey = 'sub-$_group-$safeSub';
+      body = ListView(
+        padding: EdgeInsets.fromLTRB(CadenzaMetrics.gutter, top + 12, CadenzaMetrics.gutter, 150),
+        children: [
+          Align(
+            alignment: Alignment.centerLeft,
+            child: SpringTap(
+              pressedScale: 0.92,
+              onTap: _backToHub,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.arrow_back_ios_new_rounded, size: 14, color: Colors.white),
+                    SizedBox(width: 6),
+                    Text('Settings', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          ..._buildSubContent(_group, safeSub, theme, prefs, discord),
+        ],
+      );
+    }
+
+    return LiquidGlassLayer(
+      settings: const LiquidGlassSettings(
+        blur: 8.0,
+        thickness: 12.0,
+        refractiveIndex: 1.15,
+        glassColor: Color(0x14FFFFFF),
+      ),
+      child: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 260),
+        switchInCurve: CadenzaCurves.ios,
+        switchOutCurve: CadenzaCurves.ios,
+        transitionBuilder: (child, anim) {
+          final isIncoming = child.key == ValueKey(viewKey);
+          final beginDx = isIncoming ? (0.08 * _slideDir) : (-0.04 * _slideDir);
+          return FadeTransition(
+            opacity: anim,
+            child: SlideTransition(
+              position: Tween<Offset>(
+                begin: Offset(beginDx, 0.0),
+                end: Offset.zero,
+              ).animate(anim),
+              child: child,
+            ),
+          );
+        },
+        child: KeyedSubtree(key: ValueKey(viewKey), child: body),
+      ),
+    );
+  }
+
+  Widget _buildMobileSettingsHub(ThemeSettings theme, AppPrefs prefs, DiscordState discord, double top) {
+    final acc = ref.watch(accountProvider);
+    final name = prefs.profileName.isNotEmpty
+        ? prefs.profileName
+        : (acc.discordDisplayName ?? discord.displayName ?? acc.googleName ?? 'Cadenza Listener');
+    final initial = name.isNotEmpty ? name[0].toUpperCase() : 'C';
+    final hasCustomAvatar = acc.customAvatarPath != null && File(acc.customAvatarPath!).existsSync();
+    final remoteAvatar = acc.discordAvatarUrl ?? discord.avatarUrl ?? acc.googleAvatarUrl;
+
+    return ListView(
+      controller: _hubScroll,
+      padding: EdgeInsets.fromLTRB(CadenzaMetrics.gutter, top + 14, CadenzaMetrics.gutter, 150),
+      children: [
+        GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            final now = DateTime.now();
+            if (now.difference(_lastExpTap) > const Duration(seconds: 3)) {
+              _expTaps = 0;
+            }
+            _lastExpTap = now;
+            _expTaps++;
+            if (_expTaps >= 5) {
+              _expTaps = 0;
+              final next = !_expUnlocked;
+              _setExpUnlocked(next);
+              ref.read(toastProvider.notifier).show(
+                    next ? 'Experimental unlocked!' : 'Experimental hidden.',
+                  );
+            } else if (_expTaps >= 2) {
+              final left = 5 - _expTaps;
+              final verb = _expUnlocked ? 'hide' : 'unlock';
+              ref.read(toastProvider.notifier).show(
+                    '$left more ${left == 1 ? 'tap' : 'taps'} to $verb Experimental',
+                  );
+            }
+          },
+          child: Row(
+            children: [
+              Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.10),
+                  shape: BoxShape.circle,
+                ),
+                alignment: Alignment.center,
+                child: const CadenzaMark.mono(size: 18, color: Colors.white),
+              ),
+              const SizedBox(width: 10),
+              const Text('Settings', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800, letterSpacing: -0.5)),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+
+        // Live Settings Search bar (matching Screenshot 5)
+        GlassSurface(
+          borderRadius: 15,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+          child: Row(
+            children: [
+              const Icon(Icons.search_rounded, size: 19, color: CadenzaColors.textSecondary),
+              const SizedBox(width: 9),
+              Expanded(
+                child: TextField(
+                  controller: _searchCtrl,
+                  style: const TextStyle(color: Colors.white, fontSize: 14),
+                  decoration: const InputDecoration(
+                    hintText: 'Search settings...',
+                    hintStyle: TextStyle(color: CadenzaColors.textTertiary, fontSize: 13.5),
+                    border: InputBorder.none,
+                  ),
+                  onChanged: (_) => setState(() {}),
+                ),
+              ),
+              if (_searchCtrl.text.isNotEmpty)
+                GestureDetector(
+                  onTap: () => setState(() => _searchCtrl.clear()),
+                  child: const Icon(Icons.close_rounded, size: 17, color: CadenzaColors.textSecondary),
+                ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+
+        if (_searchCtrl.text.trim().isNotEmpty) ..._buildSearchMatches(_searchCtrl.text.trim(), prefs, discord),
+        if (_searchCtrl.text.trim().isEmpty) ...[
+
+        // Profile Card
+        GlassSurface(
+          borderRadius: 20,
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            leading: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: SizedBox(
+                width: 48,
+                height: 48,
+                child: hasCustomAvatar
+                    ? Image.file(File(acc.customAvatarPath!), fit: BoxFit.cover)
+                    : (remoteAvatar != null
+                        ? CachedNetworkImage(imageUrl: remoteAvatar, fit: BoxFit.cover)
+                        : Container(
+                            color: Colors.white.withValues(alpha: 0.12),
+                            alignment: Alignment.center,
+                            child: Text(initial, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                          )),
+              ),
+            ),
+            title: Text(name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+            subtitle: Text(
+              'Cadenza ID · ${acc.activeCadenzaId}',
+              style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
+            ),
+            trailing: const Icon(Icons.chevron_right_rounded, color: CadenzaColors.textTertiary),
+            onTap: () => _openSub(0, 0),
+          ),
+        ),
+        const SizedBox(height: 18),
+
+        _hubSectionTitle('APPEARANCE & PLAYER'),
+        GlassSurface(
+          borderRadius: 20,
+          child: Column(
+            children: [
+              _hubItem(Icons.auto_awesome_rounded, 'Customisation', 'Theme, Liquid Glass & performance', () => _openSub(1, 0)),
+              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
+              _hubItem(Icons.chat_bubble_outline_rounded, 'Now playing', prefs.edgeToEdgePlayer ? 'Edge to edge' : 'Studio Square', () => _openSub(1, 1)),
+            ],
+          ),
+        ),
+        const SizedBox(height: 18),
+
+        _hubSectionTitle('AUDIO'),
+        GlassSurface(
+          borderRadius: 20,
+          child: Column(
+            children: [
+              _hubItem(Icons.volume_up_rounded, 'Audio Lab', 'Equalizer, Reverb, Speed & 8D', () => _openSub(2, 0)),
+              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
+              _hubItem(Icons.play_arrow_rounded, 'Playback', ref.watch(audioLabProvider).transitionMode, () => _openSub(2, 1)),
+            ],
+          ),
+        ),
+        const SizedBox(height: 18),
+
+        _hubSectionTitle('GENERAL & INTEGRATIONS'),
+        GlassSurface(
+          borderRadius: 20,
+          child: Column(
+            children: [
+              _hubItem(Icons.tune_rounded, 'App behaviour', 'Explicit filter, Data saver & Language', () => _openSub(0, 2)),
+              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
+              _hubItem(Icons.hub_outlined, 'Integrations', discord.hubSubtitle, () => _openSub(0, 1)),
+              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
+              _hubItem(Icons.settings_outlined, 'Advanced', 'Updates, recommendations & reset', () => _openSub(0, 3)),
+              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
+              _hubItem(Icons.folder_open_rounded, 'Local music', '${ref.watch(localMusicProvider).length} device tracks', () => _openSub(3, 0)),
+              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
+              _hubItem(Icons.sd_storage_outlined, 'Storage & Telemetry', '${ref.watch(libraryProvider).downloads.length} offline tracks', () => _openSub(3, 1)),
+            ],
+          ),
+        ),
+        if (_expUnlocked) ...[
+          const SizedBox(height: 18),
+          _hubSectionTitle('EXPERIMENTAL'),
+          GlassSurface(
+            borderRadius: 20,
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Column(
+              children: [
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.auto_awesome_rounded, color: Colors.white),
+                  title: const Text('Setup Cadenza', style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: const Text(
+                    'Re-run the first-time welcome & taste onboarding',
+                    style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+                  ),
+                  onTap: () => ref.read(appPrefsProvider.notifier).reopenOnboarding(),
+                ),
+                const Divider(height: 1, color: Color(0x16FFFFFF)),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('SoundCloud public v2 fallback', style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: const Text(
+                    'Automatically stream progressive MP3 via SoundCloud if YouTube rate-limits.',
+                    style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+                  ),
+                  value: ref.watch(playbackPrefsProvider).soundcloudFallback,
+                  activeThumbColor: theme.accent,
+                  onChanged: ref.read(playbackPrefsProvider.notifier).setSoundcloudFallback,
+                ),
+                const Divider(height: 1, color: Color(0x16FFFFFF)),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.cloud_download_outlined, color: Colors.white),
+                  title: const Text('Force Cloud Library Sync', style: TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: Text(
+                    'Pull latest liked songs & playlists for ${acc.activeCadenzaId}',
+                    style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+                  ),
+                  onTap: () async {
+                    await ref.read(libraryProvider.notifier).pullFromCloud();
+                    ref.read(toastProvider.notifier).show('Cloud library synced!');
+                  },
+                ),
+                const Divider(height: 1, color: Color(0x16FFFFFF)),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.visibility_off_outlined, color: CadenzaColors.coral),
+                  title: const Text('Hide Experimental tab', style: TextStyle(fontWeight: FontWeight.w700, color: CadenzaColors.coral)),
+                  subtitle: const Text(
+                    'Tap the Settings header 5 times anytime to unlock again',
+                    style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+                  ),
+                  onTap: () {
+                    _setExpUnlocked(false);
+                    ref.read(toastProvider.notifier).show('Experimental hidden.');
+                  },
+                ),
+              ],
+            ),
+          ),
+        ],
+        ],
+      ],
+    );
+  }
+
+  List<Widget> _buildSearchMatches(String q, AppPrefs prefs, DiscordState discord) {
+    final lower = q.toLowerCase();
+    final entries = <(IconData, String, String, VoidCallback)>[
+      (Icons.person_outline_rounded, 'Account & Bindings', 'Cadenza ID, Discord, Google', () => _openSub(0, 0)),
+      (Icons.auto_awesome_rounded, 'Customisation', 'Theme, Liquid Glass, Wallpaper, Particles', () => _openSub(1, 0)),
+      (Icons.chat_bubble_outline_rounded, 'Now playing', 'Edge to edge, Lyrics blur, Bloom', () => _openSub(1, 1)),
+      (Icons.volume_up_rounded, 'Audio Lab', 'Equalizer, Reverb, 8D Audio, Peak Limiter, Quality, Speed & Vibe, Transition', () => _openSub(2, 0)),
+      (Icons.play_arrow_rounded, 'Playback', 'Autoplay radio, Smooth Fade, Gapless', () => _openSub(2, 1)),
+      (Icons.hub_outlined, 'Integrations', 'Discord RPC, Spotify Import, Last.fm, ListenBrainz, Cadenza Link', () => _openSub(0, 1)),
+      (Icons.tune_rounded, 'App behaviour', 'Explicit filter, Setup Cadenza', () => _openSub(0, 2)),
+      (Icons.folder_open_rounded, 'Local music', 'Scan MP3, FLAC, M4A files on device', () => _openSub(3, 0)),
+      (Icons.sd_storage_outlined, 'Storage & Telemetry', 'Offline downloads, cache, telemetry', () => _openSub(3, 1)),
+      (Icons.settings_outlined, 'Advanced', 'Updates, recommendations & reset', () => _openSub(0, 3)),
+    ];
+    final hits = entries
+        .where((e) => e.$2.toLowerCase().contains(lower) || e.$3.toLowerCase().contains(lower))
+        .toList();
+    if (hits.isEmpty) {
+      return [
+        const Padding(
+          padding: EdgeInsets.only(top: 32),
+          child: Center(
+            child: Text('No matching settings.', style: TextStyle(color: CadenzaColors.textSecondary)),
+          ),
+        ),
+      ];
+    }
+    return [
+      GlassSurface(
+        borderRadius: 20,
+        child: Column(
+          children: [
+            for (var i = 0; i < hits.length; i++) ...[
+              if (i > 0) const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
+              _hubItem(hits[i].$1, hits[i].$2, hits[i].$3, hits[i].$4),
+            ],
+          ],
+        ),
+      ),
+    ];
+  }
+
+  Widget _hubSectionTitle(String t) => Padding(
+        padding: const EdgeInsets.only(bottom: 8, left: 4),
+        child: Text(t, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, letterSpacing: 1.0, color: CadenzaColors.textSecondary)),
+      );
+
+  Widget _hubItem(IconData icon, String title, String sub, VoidCallback onTap) => SpringTap(
+        pressedScale: 0.975,
+        onTap: onTap,
+        child: ListTile(
+          leading: Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(12)),
+            child: Icon(icon, color: Colors.white, size: 20),
+          ),
+          title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+          subtitle: Text(sub, style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary)),
+          trailing: const Icon(Icons.chevron_right_rounded, color: CadenzaColors.textTertiary),
+        ),
+      );
+
+  List<Widget> _buildSubContent(int g, int s, ThemeSettings theme, AppPrefs prefs, DiscordState discord) {
+    if (g == 0) {
+      return switch (s) {
+        0 => const [AccountSection()],
+        1 => _integrationsTab(theme, discord),
+        2 => _appBehaviourTab(theme),
+        _ => _advancedTab(theme),
+      };
+    }
+    if (g == 1) {
+      return s == 0 ? _customisationTab(theme) : _nowPlayingTab(theme, prefs);
+    }
+    if (g == 2) {
+      return s == 0 ? _audioLabTab(theme) : _playbackTab(theme);
+    }
+    return switch (s) {
+      0 => _localMusicTab(theme),
+      1 => _storageTab(theme),
+      _ => _telemetryTab(theme, discord),
+    };
+  }
+
+  // ---------------- GROUP 0: ACCOUNT & SYSTEM ----------------
+
+  List<Widget> _accountTab(ThemeSettings theme, AppPrefs prefs, DiscordState discord) {
+    final discordCtrl = ref.read(discordRpcProvider.notifier);
+    final name = prefs.profileName.isNotEmpty
+        ? prefs.profileName
+        : (discord.displayName ?? 'Cadenza Listener');
+
+    return [
+      const Text('Account', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 14),
+      GlassSurface(
+        borderRadius: 20,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              height: 82,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [prefs.bannerColor, prefs.bannerColor.withValues(alpha: 0.35)],
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(14),
+                        child: SizedBox(
+                          width: 54,
+                          height: 54,
+                          child: discord.avatarUrl != null
+                              ? CachedNetworkImage(imageUrl: discord.avatarUrl!, fit: BoxFit.cover)
+                              : Container(
+                                  color: CadenzaColors.surfaceElevated,
+                                  alignment: Alignment.center,
+                                  child: CadenzaMark(size: 28, arcColor: theme.accent),
+                                ),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(name, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+                            Text(
+                              discord.username != null ? '@${discord.username}' : 'Local Cadenza profile',
+                              style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (discord.hasTokens)
+                        OutlinedButton(
+                          onPressed: discordCtrl.disconnect,
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: CadenzaColors.coral,
+                            side: BorderSide(color: CadenzaColors.coral.withValues(alpha: 0.45)),
+                          ),
+                          child: const Text('Sign out'),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      if (discord.cadenzaId != null)
+                        _pillTag('Cadenza ID · ${discord.cadenzaId}', bold: true),
+                      for (final genre in prefs.tasteGenres.take(4)) _pillTag(genre),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 18),
+      _sectionHeader('Account Bindings'),
+      const Text(
+        'Bind Discord to sync your Cadenza ID, profile avatar & Discord Rich Presence.',
+        style: TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
+      ),
+      const SizedBox(height: 10),
+      GlassSurface(
+        borderRadius: 18,
+        child: ListTile(
+          leading: const Icon(Icons.forum_rounded, color: Color(0xFF8EA1E1)),
+          title: const Text('Discord', style: TextStyle(fontWeight: FontWeight.w700)),
+          subtitle: Text(
+            discord.username != null
+                ? 'Bound as @${discord.username} · Syncs avatar & Rich Presence'
+                : 'Connect through the official Discord app',
+            style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+          ),
+          trailing: FilledButton(
+            onPressed: discord.authorizing
+                ? null
+                : (discord.hasTokens ? discordCtrl.disconnect : discordCtrl.authorize),
+            style: FilledButton.styleFrom(
+              backgroundColor: discord.hasTokens ? CadenzaColors.coral.withValues(alpha: 0.2) : Colors.white,
+              foregroundColor: discord.hasTokens ? CadenzaColors.coral : Colors.black,
+            ),
+            child: Text(
+              discord.authorizing ? 'Opening…' : (discord.hasTokens ? 'Unbind' : 'Bind'),
+              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5),
+            ),
+          ),
+        ),
+      ),
+    ];
+  }
+
+  List<Widget> _integrationsTab(ThemeSettings theme, DiscordState discord) {
+    final integ = ref.watch(integrationsProvider);
+    final link = ref.watch(cadenzaLinkProvider);
+
+    return [
+      const Text('Integrations', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 14),
+      GlassSurface(
+        borderRadius: 18,
+        child: ListTile(
+          leading: const CadenzaIcon(CadenzaIcons.discord, size: 22, color: Color(0xFF8EA1E1)),
+          title: Row(
+            children: [
+              const Text('Discord', style: TextStyle(fontWeight: FontWeight.w700)),
+              if (discord.isConnected) ...[
+                const SizedBox(width: 7),
+                Container(width: 7, height: 7, decoration: const BoxDecoration(color: CadenzaColors.emerald, shape: BoxShape.circle)),
+              ],
+            ],
+          ),
+          subtitle: Text(
+            discord.hubSubtitle,
+            style: TextStyle(
+              fontSize: 12.5,
+              color: discord.isConnected ? CadenzaColors.emerald : CadenzaColors.textSecondary,
+            ),
+          ),
+          trailing: const Icon(Icons.chevron_right_rounded, color: CadenzaColors.textTertiary),
+          onTap: () => _openIntegration('discord'),
+        ),
+      ),
+      const SizedBox(height: 10),
+      GlassSurface(
+        borderRadius: 18,
+        child: ListTile(
+          leading: const CadenzaIcon(CadenzaIcons.spotify, size: 22, color: CadenzaColors.emerald),
+          title: const Text('Spotify', style: TextStyle(fontWeight: FontWeight.w700)),
+          subtitle: Text(
+            integ.importingSpotify ? 'Importing playlist...' : 'Import public Spotify playlists by link',
+            style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+          ),
+          trailing: integ.importingSpotify
+              ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+              : const Icon(Icons.chevron_right_rounded, color: CadenzaColors.textTertiary),
+          onTap: () => _openIntegration('spotify'),
+        ),
+      ),
+      const SizedBox(height: 10),
+      GlassSurface(
+        borderRadius: 18,
+        child: ListTile(
+          leading: const Icon(Icons.bar_chart_rounded, color: CadenzaColors.coral),
+          title: const Text('Last.fm', style: TextStyle(fontWeight: FontWeight.w700)),
+          subtitle: Text(
+            integ.lastFmEnabled ? 'Connected as ${integ.lastFmUsername}' : 'Not connected',
+            style: TextStyle(fontSize: 12, color: integ.lastFmEnabled ? CadenzaColors.emerald : CadenzaColors.textSecondary),
+          ),
+          trailing: const Icon(Icons.chevron_right_rounded, color: CadenzaColors.textTertiary),
+          onTap: () => _openIntegration('lastfm'),
+        ),
+      ),
+      const SizedBox(height: 10),
+      GlassSurface(
+        borderRadius: 18,
+        child: ListTile(
+          leading: const Icon(Icons.headphones_rounded, color: CadenzaColors.cyan),
+          title: const Text('ListenBrainz', style: TextStyle(fontWeight: FontWeight.w700)),
+          subtitle: Text(
+            integ.listenBrainzEnabled ? 'Scrobbling active' : 'Not connected',
+            style: TextStyle(fontSize: 12, color: integ.listenBrainzEnabled ? CadenzaColors.emerald : CadenzaColors.textSecondary),
+          ),
+          trailing: const Icon(Icons.chevron_right_rounded, color: CadenzaColors.textTertiary),
+          onTap: () => _openIntegration('listenbrainz'),
+        ),
+      ),
+      const SizedBox(height: 10),
+      GlassSurface(
+        borderRadius: 18,
+        child: ListTile(
+          leading: const Icon(Icons.devices_rounded, color: Colors.white),
+          title: const Text('Cadenza Link (PC Remote)', style: TextStyle(fontWeight: FontWeight.w700)),
+          subtitle: Text(
+            link.statusText,
+            style: TextStyle(fontSize: 12, color: link.connected ? CadenzaColors.emerald : CadenzaColors.textSecondary),
+          ),
+          trailing: const Icon(Icons.chevron_right_rounded, color: CadenzaColors.textTertiary),
+          onTap: () => _openCadenzaLinkDialog(context, link),
+        ),
+      ),
+    ];
+  }
+
+  void _openSpotifyImportDialog(BuildContext context) {
+    final tc = TextEditingController();
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: CadenzaColors.surface,
+        title: const Text('Import Spotify / CSV Playlist'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: tc,
+              decoration: const InputDecoration(hintText: 'https://open.spotify.com/playlist/...'),
+            ),
+            const SizedBox(height: 14),
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                onPressed: () async {
+                  Navigator.of(ctx).pop();
+                  final res = await FilePicker.platform.pickFiles(
+                    type: FileType.custom,
+                    allowedExtensions: ['csv'],
+                  );
+                  final path = res?.files.single.path;
+                  if (path == null || path.isEmpty) return;
+                  ref.read(toastProvider.notifier).show('Importing Exportify CSV playlist...');
+                  final msg = await ref.read(integrationsProvider.notifier).importExportifyCsv(path);
+                  ref.read(toastProvider.notifier).show(msg);
+                },
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: Colors.white,
+                  side: BorderSide(color: Colors.white.withValues(alpha: 0.20)),
+                ),
+                icon: const Icon(Icons.table_chart_outlined, size: 18),
+                label: const Text('Import Exportify .csv file'),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.black),
+            onPressed: () async {
+              final url = tc.text.trim();
+              Navigator.of(ctx).pop();
+              if (url.isEmpty) return;
+              ref.read(toastProvider.notifier).show('Importing Spotify playlist...');
+              final msg = await ref.read(integrationsProvider.notifier).importSpotifyPlaylist(url);
+              ref.read(toastProvider.notifier).show(msg);
+            },
+            child: const Text('Import URL', style: TextStyle(fontWeight: FontWeight.w800)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openListenBrainzDialog(BuildContext context, IntegrationsState integ) {
+    final tc = TextEditingController(text: integ.listenBrainzToken);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: CadenzaColors.surface,
+        title: const Text('ListenBrainz Token'),
+        content: TextField(
+          controller: tc,
+          decoration: const InputDecoration(hintText: 'Paste your ListenBrainz user token'),
+        ),
+        actions: [
+          if (integ.listenBrainzEnabled)
+            TextButton(
+              onPressed: () {
+                ref.read(integrationsProvider.notifier).saveListenBrainz('', false);
+                Navigator.of(ctx).pop();
+              },
+              child: const Text('Disconnect', style: TextStyle(color: CadenzaColors.coral)),
+            ),
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.black),
+            onPressed: () {
+              ref.read(integrationsProvider.notifier).saveListenBrainz(tc.text, true);
+              ref.read(toastProvider.notifier).show('ListenBrainz scrobbling enabled');
+              Navigator.of(ctx).pop();
+            },
+            child: const Text('Save', style: TextStyle(fontWeight: FontWeight.w800)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openLastFmDialog(BuildContext context, IntegrationsState integ) {
+    final userCtrl = TextEditingController(text: integ.lastFmUsername);
+    final keyCtrl = TextEditingController(text: integ.lastFmSessionKey);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: CadenzaColors.surface,
+        title: const Text('Last.fm Scrobbling'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(controller: userCtrl, decoration: const InputDecoration(hintText: 'Last.fm username')),
+            const SizedBox(height: 8),
+            TextField(controller: keyCtrl, decoration: const InputDecoration(hintText: 'Session key (optional)')),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.black),
+            onPressed: () {
+              ref.read(integrationsProvider.notifier).saveLastFm(userCtrl.text, keyCtrl.text, true);
+              ref.read(toastProvider.notifier).show('Last.fm settings saved');
+              Navigator.of(ctx).pop();
+            },
+            child: const Text('Save', style: TextStyle(fontWeight: FontWeight.w800)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _openCadenzaLinkDialog(BuildContext context, CadenzaLinkState link) {
+    final ipCtrl = TextEditingController(text: link.hostIp);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: CadenzaColors.surface,
+        title: const Text('Cadenza Link (LAN PC)'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: ipCtrl,
+              decoration: const InputDecoration(hintText: 'PC LAN IP (e.g. 192.168.1.229)'),
+            ),
+            const SizedBox(height: 12),
+            if (link.connected)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.skip_previous_rounded),
+                    onPressed: () => ref.read(cadenzaLinkProvider.notifier).sendCommand('prev'),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.play_arrow_rounded),
+                    onPressed: () => ref.read(cadenzaLinkProvider.notifier).sendCommand('toggle'),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.skip_next_rounded),
+                    onPressed: () => ref.read(cadenzaLinkProvider.notifier).sendCommand('next'),
+                  ),
+                ],
+              ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Close')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.black),
+            onPressed: () async {
+              final ok = await ref.read(cadenzaLinkProvider.notifier).connect(ipCtrl.text);
+              ref.read(toastProvider.notifier).show(ok ? 'Connected to Cadenza PC!' : 'Could not reach PC on :47801', isError: !ok);
+              if (ctx.mounted) Navigator.of(ctx).pop();
+            },
+            child: const Text('Pair PC', style: TextStyle(fontWeight: FontWeight.w800)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  List<Widget> _appBehaviourTab(ThemeSettings theme) {
+    final pb = ref.watch(playbackPrefsProvider);
+    final pbCtrl = ref.read(playbackPrefsProvider.notifier);
+    return [
+      const Text('App behaviour', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 14),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        child: Column(
+          children: [
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Hide explicit songs on Home & Search', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Off by default so Explicit studio tracks appear first', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: pb.hideExplicit,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setHideExplicit,
+            ),
+            const Divider(height: 1, color: Color(0x18FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Data saver', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Uses lower audio bitrate and disables animated backdrops', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: pb.dataSaver,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setDataSaver,
+            ),
+            const Divider(height: 1, color: Color(0x18FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Background restriction', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Trims image & animation memory when app is backgrounded', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: pb.backgroundRestriction,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setBackgroundRestriction,
+            ),
+            const Divider(height: 1, color: Color(0x18FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Pause & resume for other apps', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Pauses when TikTok, YouTube, or videos play and resumes when they stop', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: cadenzaAudioHandler.autoResumeAfterInterruption,
+              activeThumbColor: theme.accent,
+              onChanged: (v) async {
+                setState(() => cadenzaAudioHandler.autoResumeAfterInterruption = v);
+                final sp = await SharedPreferences.getInstance();
+                await sp.setBool('pb_auto_resume_focus', v);
+              },
+            ),
+            const Divider(height: 1, color: Color(0x18FFFFFF)),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Language', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
+                  const SizedBox(height: 2),
+                  const Text('App interface language', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final (code, label) in const [('system', 'System'), ('en', 'English'), ('ko', '한국어')])
+                        ChoiceChip(
+                          label: Text(label),
+                          selected: pb.language == code,
+                          selectedColor: Colors.white,
+                          backgroundColor: Colors.white.withValues(alpha: 0.08),
+                          side: BorderSide.none,
+                          labelStyle: TextStyle(
+                            color: pb.language == code ? Colors.black : Colors.white,
+                            fontWeight: FontWeight.w700,
+                            fontSize: 12,
+                          ),
+                          onSelected: (_) => pbCtrl.setLanguage(code),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  List<Widget> _advancedTab(ThemeSettings theme) {
+    final pb = ref.watch(playbackPrefsProvider);
+    final pbCtrl = ref.read(playbackPrefsProvider.notifier);
+    return [
+      const Text('Advanced', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 14),
+      _sectionHeader('Updates'),
+      GlassSurface(
+        borderRadius: 20,
+        child: Column(
+          children: [
+            ListTile(
+              leading: CadenzaMark(size: 30, arcColor: theme.accent, showBadge: true),
+              title: const Text('Cadenza 1.0.0', style: TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: const Text('Open-source (GPL-3.0)', style: TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary)),
+              trailing: OutlinedButton(
+                onPressed: () async {
+                  ref.read(toastProvider.notifier).show('Checking for updates...');
+                  final info = await UpdateService().checkLatest();
+                  if (info == null) {
+                    ref.read(toastProvider.notifier).show('You’re on the latest Cadenza (v${UpdateService.currentVersion})');
+                  } else if (info.hasUpdate) {
+                    ref.read(toastProvider.notifier).show('Update ${info.latestTag} available — opening release...');
+                    await launchUrl(Uri.parse(info.releaseUrl), mode: LaunchMode.externalApplication);
+                  } else {
+                    ref.read(toastProvider.notifier).show('Cadenza ${info.latestTag} is up to date!');
+                  }
+                },
+                style: OutlinedButton.styleFrom(foregroundColor: Colors.white),
+                child: const Text('Check'),
+              ),
+            ),
+            const Divider(height: 1, indent: 16, endIndent: 16, color: Color(0x18FFFFFF)),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Auto-check updates on launch', style: TextStyle(fontWeight: FontWeight.w600)),
+                value: pb.autoCheckUpdates,
+                activeThumbColor: theme.accent,
+                onChanged: pbCtrl.setAutoCheckUpdates,
+              ),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 16),
+      _sectionHeader('Recommendations Engine'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          children: [
+            _sliderRow('Taste decay window', '${pb.recDecayDays} days', pb.recDecayDays.toDouble(), 1, 90, (v) => pbCtrl.setRecDecayDays(v.round())),
+            _sliderRow('Like boost', '${pb.recLikeBoost.toStringAsFixed(1)}×', pb.recLikeBoost, 0.5, 3.0, pbCtrl.setRecLikeBoost),
+            _sliderRow('Max songs per artist', '${pb.recMaxPerArtist}', pb.recMaxPerArtist.toDouble(), 1, 5, (v) => pbCtrl.setRecMaxPerArtist(v.round())),
+            _sliderRow('Skip artist cooldown', '${pb.recSkipArtistLimit} skips', pb.recSkipArtistLimit.toDouble(), 1, 6, (v) => pbCtrl.setRecSkipArtistLimit(v.round())),
+          ],
+        ),
+      ),
+      const SizedBox(height: 16),
+      _sectionHeader('Custom Lyrics Source Order'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Column(
+          children: [
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Use my source order', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Override automatic word-sync ranking with your custom priority', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: pb.useCustomProviderOrder,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setUseCustomProviderOrder,
+            ),
+            if (pb.useCustomProviderOrder) ...[
+              const Divider(height: 1, color: Color(0x18FFFFFF)),
+              for (var i = 0; i < pb.lyricsProviderOrder.length; i++)
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: Text('${i + 1}', style: const TextStyle(fontWeight: FontWeight.w800, color: CadenzaColors.textSecondary)),
+                  title: Text(pb.lyricsProviderOrder[i], style: const TextStyle(fontWeight: FontWeight.w600)),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.arrow_upward_rounded, size: 17),
+                        onPressed: i == 0 ? null : () => pbCtrl.moveLyricsProvider(i, i - 1),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.arrow_downward_rounded, size: 17),
+                        onPressed: i + 1 >= pb.lyricsProviderOrder.length ? null : () => pbCtrl.moveLyricsProvider(i, i + 1),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ],
+        ),
+      ),
+      const SizedBox(height: 16),
+      _sectionHeader('Cloud Account Sync'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(14),
+        child: ListTile(
+          contentPadding: EdgeInsets.zero,
+          leading: const Icon(Icons.cloud_sync_outlined, color: Colors.white),
+          title: const Text('Configure Cloud Sync', style: TextStyle(fontWeight: FontWeight.w700)),
+          subtitle: const Text('Set backend URL & key for Google / CD-1 binding', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+          trailing: const Icon(Icons.chevron_right_rounded, color: CadenzaColors.textTertiary),
+          onTap: () => _openCloudConfigDialog(context),
+        ),
+      ),
+      const SizedBox(height: 16),
+      _sectionHeader('Diagnostics'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(14),
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: FilledButton(
+            onPressed: () {
+              ref.read(themeSettingsProvider.notifier).resetAll();
+              ref.read(toastProvider.notifier).show('All settings reset to default.');
+            },
+            style: FilledButton.styleFrom(
+              backgroundColor: CadenzaColors.coral.withValues(alpha: 0.22),
+              foregroundColor: CadenzaColors.coral,
+            ),
+            child: const Text('Reset all Settings to Default', style: TextStyle(fontWeight: FontWeight.w700)),
+          ),
+        ),
+      ),
+    ];
+  }
+
+  void _openCloudConfigDialog(BuildContext context) {
+    final acc = ref.read(accountProvider);
+    final urlCtrl = TextEditingController(text: acc.supabaseUrl);
+    final keyCtrl = TextEditingController(text: acc.supabaseAnonKey);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: CadenzaColors.surface,
+        title: const Text('Cloud Account Sync'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(controller: urlCtrl, decoration: const InputDecoration(hintText: 'Project URL (https://...)')),
+            const SizedBox(height: 8),
+            TextField(controller: keyCtrl, decoration: const InputDecoration(hintText: 'Anon / Publishable Key')),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.black),
+            onPressed: () {
+              ref.read(accountProvider.notifier).saveSupabaseConfig(urlCtrl.text, keyCtrl.text);
+              ref.read(toastProvider.notifier).show('Cloud sync configuration saved');
+              Navigator.of(ctx).pop();
+            },
+            child: const Text('Save', style: TextStyle(fontWeight: FontWeight.w800)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---------------- GROUP 1: APPEARANCE ----------------
+
+  List<Widget> _customisationTab(ThemeSettings theme) {
+    final tCtrl = ref.read(themeSettingsProvider.notifier);
+    final wpName = theme.wallpaperPath != null ? p.basename(theme.wallpaperPath!) : 'Default Studio Slate mesh';
+
+    return [
+      const Text('Customisation', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 14),
+      _sectionHeader('Theme & Wallpaper'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Accent color', style: TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final (name, col) in CadenzaColors.namedAccents)
+                  GestureDetector(
+                    onTap: () => tCtrl.setAccent(col),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                      decoration: BoxDecoration(
+                        color: theme.accent == col ? Colors.white : Colors.white.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(width: 10, height: 10, decoration: BoxDecoration(color: col, shape: BoxShape.circle)),
+                          const SizedBox(width: 6),
+                          Text(
+                            name,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                              color: theme.accent == col ? Colors.black : CadenzaColors.text,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 12),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Workspace wallpaper', style: TextStyle(fontWeight: FontWeight.w700)),
+                      Text(wpName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+                    ],
+                  ),
+                ),
+                FilledButton(
+                  onPressed: _pickWallpaper,
+                  style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.black, padding: const EdgeInsets.symmetric(horizontal: 14)),
+                  child: const Text('Change', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5)),
+                ),
+                if (theme.wallpaperPath != null) ...[
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: () => tCtrl.setWallpaper(null),
+                    style: FilledButton.styleFrom(backgroundColor: CadenzaColors.coral.withValues(alpha: 0.2), foregroundColor: CadenzaColors.coral, padding: const EdgeInsets.symmetric(horizontal: 12)),
+                    child: const Text('Clear', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5)),
+                  ),
+                ],
+              ],
+            ),
+            const SizedBox(height: 12),
+            _sliderRow('Wallpaper opacity', '${(theme.wallpaperOpacity * 100).round()}%', theme.wallpaperOpacity, 0.05, 1.0, tCtrl.setWallpaperOpacity),
+            _sliderRow('Wallpaper blur', '${theme.wallpaperBlur.round()} px', theme.wallpaperBlur, 0, 40, tCtrl.setWallpaperBlur),
+          ],
+        ),
+      ),
+      const SizedBox(height: 16),
+      _sectionHeader('Liquid Glass'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Column(
+          children: [
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Liquid Glass', style: TextStyle(fontWeight: FontWeight.w700)),
+              value: theme.liquidGlass,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.toggleLiquidGlass,
+            ),
+            if (theme.liquidGlass) ...[
+              _sliderRow('Liquid Glass intensity', '${theme.liquidIntensity}%', theme.liquidIntensity.toDouble(), 20, 100, (v) => tCtrl.setIntensity(v.round())),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Specular glass rim', style: TextStyle(fontWeight: FontWeight.w600)),
+                value: theme.liquidRim,
+                activeThumbColor: theme.accent,
+                onChanged: tCtrl.toggleRim,
+              ),
+            ],
+          ],
+        ),
+      ),
+      const SizedBox(height: 16),
+      _sectionHeader('Layout & Motion'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _sliderRow('Cover rounding', '${theme.coverRounding.round()} px', theme.coverRounding, 0, 24, tCtrl.setCoverRounding),
+            const SizedBox(height: 6),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Animated ambient backdrop', style: TextStyle(fontWeight: FontWeight.w600)),
+              value: theme.animatedBackdrop,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setAnimatedBackdrop,
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Blur & frosted chrome', style: TextStyle(fontWeight: FontWeight.w600)),
+              value: theme.blurEnabled,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setBlurEnabled,
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Motion & spring animations', style: TextStyle(fontWeight: FontWeight.w600)),
+              value: theme.animationsEnabled,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setAnimationsEnabled,
+            ),
+            const SizedBox(height: 6),
+            const Text('Blur quality', style: TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final (k, lbl) in const [('ultraLow', 'Ultra Low'), ('low', 'Low'), ('high', 'High')])
+                  ChoiceChip(
+                    label: Text(lbl),
+                    selected: theme.blurQuality == k,
+                    selectedColor: Colors.white,
+                    backgroundColor: Colors.white.withValues(alpha: 0.08),
+                    side: BorderSide.none,
+                    labelStyle: TextStyle(color: theme.blurQuality == k ? Colors.black : Colors.white, fontWeight: FontWeight.w700, fontSize: 12),
+                    onSelected: (_) => tCtrl.setBlurQuality(k),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            const Text('Ambient particles', style: TextStyle(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final (k, lbl) in const [('off', 'Off'), ('stardust', 'Stardust'), ('embers', 'Embers'), ('aurora', 'Aurora')])
+                  ChoiceChip(
+                    label: Text(lbl),
+                    selected: theme.ambientParticles == k,
+                    selectedColor: Colors.white,
+                    backgroundColor: Colors.white.withValues(alpha: 0.08),
+                    side: BorderSide.none,
+                    labelStyle: TextStyle(color: theme.ambientParticles == k ? Colors.black : Colors.white, fontWeight: FontWeight.w700, fontSize: 12),
+                    onSelected: (_) => tCtrl.setAmbientParticles(k),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  List<Widget> _nowPlayingTab(ThemeSettings theme, AppPrefs prefs) {
+    final tCtrl = ref.read(themeSettingsProvider.notifier);
+    final pCtrl = ref.read(appPrefsProvider.notifier);
+    final pb = ref.watch(playbackPrefsProvider);
+    final pbCtrl = ref.read(playbackPrefsProvider.notifier);
+
+    return [
+      const Text('Now playing', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 14),
+      _sectionHeader('Player style'),
+      Row(
+        children: [
+          Expanded(
+            child: _playerStyleCard('Edge to edge', prefs.edgeToEdgePlayer, () => pCtrl.setEdgeToEdge(true)),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: _playerStyleCard('Studio Square', !prefs.edgeToEdgePlayer, () => pCtrl.setEdgeToEdge(false)),
+          ),
+        ],
+      ),
+      const SizedBox(height: 12),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        child: SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('High Quality Song Cover', style: TextStyle(fontWeight: FontWeight.w600)),
+          subtitle: const Text(
+            'Loads crisp 1200px artwork on Now Playing (uses smooth 360px when off)',
+            style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+          ),
+          value: prefs.highQualityCover,
+          activeThumbColor: theme.accent,
+          onChanged: pCtrl.setHighQualityCover,
+        ),
+      ),
+      const SizedBox(height: 16),
+      _sectionHeader('Lyrics'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(height: 6),
+            const Text('Preferred lyrics engine', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5)),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final src in const ['Auto', 'BetterLyrics', 'Unison', 'YouLyPlus', 'SimpMusic', 'LRCLIB', 'Deezer'])
+                  ChoiceChip(
+                    label: Text(src),
+                    selected: pb.lyricsSource == src,
+                    selectedColor: Colors.white,
+                    backgroundColor: Colors.white.withValues(alpha: 0.08),
+                    side: BorderSide.none,
+                    labelStyle: TextStyle(
+                      color: pb.lyricsSource == src ? Colors.black : Colors.white,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 12,
+                    ),
+                    onSelected: (_) => pbCtrl.setLyricsSource(src),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Romanise non-Latin lyrics', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Show Hangul & Japanese pronunciation lines', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: pb.romanizeLyrics,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setRomanizeLyrics,
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Readings in Hangul', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Japanese & Chinese readings in Hangul', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: pb.hangulReadings,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setHangulReadings,
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Lyrics translation (Google)', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Show translated lyrics beneath each line', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: pb.lyricsTranslateEnabled,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setLyricsTranslateEnabled,
+            ),
+            if (pb.lyricsTranslateEnabled)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final (code, lbl) in const [
+                      ('en', 'English'),
+                      ('tl', 'Tagalog'),
+                      ('ko', 'Korean'),
+                      ('ja', 'Japanese'),
+                      ('es', 'Spanish'),
+                      ('fr', 'French'),
+                    ])
+                      ChoiceChip(
+                        label: Text(lbl),
+                        selected: pb.lyricsTranslateLang == code,
+                        selectedColor: Colors.white,
+                        backgroundColor: Colors.white.withValues(alpha: 0.08),
+                        side: BorderSide.none,
+                        labelStyle: TextStyle(
+                          color: pb.lyricsTranslateLang == code ? Colors.black : Colors.white,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 11.5,
+                        ),
+                        onSelected: (_) => pbCtrl.setLyricsTranslateLang(code),
+                      ),
+                  ],
+                ),
+              ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Distance blur', style: TextStyle(fontWeight: FontWeight.w600)),
+              value: theme.distanceBlur,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setDistanceBlur,
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('High quality bloom', style: TextStyle(fontWeight: FontWeight.w600)),
+              value: theme.highBloom,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setHighBloom,
+            ),
+            _sliderRow('Lyrics text size', '${(theme.lyricsTextScale * 100).round()}%', theme.lyricsTextScale, 0.75, 1.4, tCtrl.setLyricsTextScale),
+            _sliderRow('Lyrics timing offset', '${(theme.lyricsOffsetMs / 1000.0).toStringAsFixed(2)}s', theme.lyricsOffsetMs.toDouble(), -3000, 3000, (v) => tCtrl.setLyricsOffsetMs(v.round())),
+          ],
+        ),
+      ),
+      const SizedBox(height: 16),
+      _sectionHeader('Visuals & Animated Covers'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        child: Column(
+          children: [
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Audio visualizer', style: TextStyle(fontWeight: FontWeight.w600)),
+              value: theme.audioVisualizer,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setAudioVisualizer,
+            ),
+            const Divider(height: 1, color: Color(0x18FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Animated covers', style: TextStyle(fontWeight: FontWeight.w600)),
+              value: theme.animatedCovers,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setAnimatedCovers,
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('High quality animated covers', style: TextStyle(fontWeight: FontWeight.w600)),
+              value: theme.canvasHighQuality,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setCanvasHighQuality,
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Canvas background wash', style: TextStyle(fontWeight: FontWeight.w600)),
+              value: theme.canvasBackground,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setCanvasBackground,
+            ),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  Widget _playerStyleCard(String label, bool active, VoidCallback onTap) {
+    final isSquare = label == 'Studio Square';
+    final accent = ref.watch(themeSettingsProvider.select((t) => t.accent));
+    final cover = ref.watch(playerProvider.select((p) => p.current?.thumbnail ?? ''));
+    return SpringTap(
+      pressedScale: 0.96,
+      onTap: onTap,
+      child: GlassSurface(
+        borderRadius: 18,
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          children: [
+            // Portrait Mobile Phone Mockup Preview (`settings.rs:mobile_style_picture`)
+            Container(
+              height: 138,
+              width: 84,
+              decoration: BoxDecoration(
+                gradient: const LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Color(0xFF151926), Color(0xFF0B0E15)],
+                ),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: active ? accent.withValues(alpha: 0.85) : Colors.white.withValues(alpha: 0.18),
+                  width: active ? 1.4 : 1.0,
+                ),
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(13),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (!isSquare)
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        height: 84,
+                        child: ShaderMask(
+                          blendMode: BlendMode.dstIn,
+                          shaderCallback: (r) => const LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [Colors.white, Colors.white, Colors.transparent],
+                            stops: [0.0, 0.50, 1.0],
+                          ).createShader(r),
+                          child: cover.isNotEmpty
+                              ? CachedNetworkImage(imageUrl: cover, fit: BoxFit.cover, memCacheWidth: 160)
+                              : Container(color: accent.withValues(alpha: 0.45)),
+                        ),
+                      )
+                    else
+                      Positioned(
+                        top: 16,
+                        left: 13,
+                        right: 13,
+                        child: Container(
+                          height: 56,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(8),
+                            boxShadow: [
+                              BoxShadow(color: accent.withValues(alpha: 0.25), blurRadius: 12),
+                            ],
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(8),
+                            child: cover.isNotEmpty
+                                ? CachedNetworkImage(imageUrl: cover, fit: BoxFit.cover, memCacheWidth: 160)
+                                : Container(color: accent.withValues(alpha: 0.45)),
+                          ),
+                        ),
+                      ),
+                    // Top drag handle pill
+                    Positioned(
+                      top: 5,
+                      left: 28,
+                      right: 28,
+                      child: Container(
+                        height: 2.2,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.45),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    // Mini lyrics line + title + accent seekbar + play dot
+                    Positioned(
+                      left: 9,
+                      right: 9,
+                      bottom: 10,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Center(
+                            child: Container(
+                              width: 44,
+                              height: 3,
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.78),
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Container(
+                            width: 38,
+                            height: 3.5,
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.85),
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(2),
+                            child: LinearProgressIndicator(
+                              value: 0.58,
+                              minHeight: 2.5,
+                              backgroundColor: Colors.white.withValues(alpha: 0.18),
+                              valueColor: AlwaysStoppedAnimation<Color>(accent),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Center(
+                            child: Container(
+                              width: 12,
+                              height: 10,
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.88),
+                                borderRadius: BorderRadius.circular(3.5),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+                  ),
+                ),
+                Container(
+                  width: 20,
+                  height: 20,
+                  decoration: BoxDecoration(
+                    color: active ? Colors.white : Colors.white.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: active
+                      ? const Icon(Icons.check_rounded, color: Colors.black, size: 14)
+                      : null,
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ---------------- GROUP 2: AUDIO ----------------
+
+  List<Widget> _audioLabTab(ThemeSettings theme) {
+    final lab = ref.watch(audioLabProvider);
+    final labCtrl = ref.read(audioLabProvider.notifier);
+    final playing = ref.watch(playerProvider).playing;
+    const bandLabels = ['60Hz', '230Hz', '910Hz', '3.6k', '14k'];
+
+    return [
+      const Text('Audio Lab', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 14),
+
+      // 1. Audio Quality (Auto / High / Low)
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.high_quality_rounded, size: 19, color: Colors.white),
+                const SizedBox(width: 8),
+                const Text('Audio Quality', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+                const Spacer(),
+                Text(lab.audioQuality, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: theme.accent)),
+              ],
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Auto balances quality and speed; High picks maximum bitrate; Low saves mobile data.',
+              style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final q in const ['Auto', 'High', 'Low'])
+                  ChoiceChip(
+                    label: Text(q),
+                    selected: lab.audioQuality == q,
+                    selectedColor: Colors.white,
+                    backgroundColor: Colors.white.withValues(alpha: 0.08),
+                    side: BorderSide.none,
+                    labelStyle: TextStyle(
+                      color: lab.audioQuality == q ? Colors.black : Colors.white,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    onSelected: (_) => labCtrl.setAudioQuality(q),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 12),
+
+      // 2. Equalizer (5-Band Android Hardware EQ)
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.equalizer_rounded, size: 19, color: Colors.white),
+                const SizedBox(width: 8),
+                const Text('Equalizer', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+                const Spacer(),
+                Switch(
+                  value: lab.eqEnabled,
+                  activeThumbColor: theme.accent,
+                  onChanged: labCtrl.setEqEnabled,
+                ),
+              ],
+            ),
+            Wrap(
+              spacing: 7,
+              runSpacing: 7,
+              children: [
+                for (final preset in kEqPresets.keys)
+                  ChoiceChip(
+                    label: Text(preset),
+                    selected: lab.eqEnabled && lab.eqPreset == preset,
+                    selectedColor: Colors.white,
+                    backgroundColor: Colors.white.withValues(alpha: 0.08),
+                    side: BorderSide.none,
+                    labelStyle: TextStyle(
+                      color: (lab.eqEnabled && lab.eqPreset == preset) ? Colors.black : Colors.white,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 12,
+                    ),
+                    onSelected: (_) => labCtrl.setEqPreset(preset),
+                  ),
+              ],
+            ),
+            if (lab.eqEnabled) ...[
+              const SizedBox(height: 12),
+              for (var i = 0; i < lab.eqBandsDb.length && i < bandLabels.length; i++)
+                _sliderRow(
+                  bandLabels[i],
+                  '${lab.eqBandsDb[i] >= 0 ? '+' : ''}${lab.eqBandsDb[i].toStringAsFixed(1)} dB',
+                  lab.eqBandsDb[i],
+                  -10.0,
+                  10.0,
+                  (v) => labCtrl.setEqBand(i, v),
+                ),
+            ],
+          ],
+        ),
+      ),
+      const SizedBox(height: 12),
+
+      // 3. 8D Audio
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.surround_sound_rounded, size: 19, color: Colors.white),
+                const SizedBox(width: 8),
+                const Text('8D Audio', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+                const Spacer(),
+                Switch(
+                  value: lab.eightDEnabled,
+                  activeThumbColor: theme.accent,
+                  onChanged: (v) => labCtrl.setEightD(enabled: v),
+                ),
+              ],
+            ),
+            const Text(
+              'Spatial surround orbit around your headphones.',
+              style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+            ),
+            if (lab.eightDEnabled) ...[
+              const SizedBox(height: 10),
+              _sliderRow(
+                'Orbit speed',
+                '${lab.eightDSpeed.toStringAsFixed(2)} Hz',
+                lab.eightDSpeed,
+                0.08,
+                0.80,
+                (v) => labCtrl.setEightD(speed: v),
+              ),
+            ],
+          ],
+        ),
+      ),
+      const SizedBox(height: 12),
+
+      // 4. Peak Limiter & Meters
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.graphic_eq_rounded, size: 19, color: Colors.white),
+                const SizedBox(width: 8),
+                const Text('Peak Limiter & Meters', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+                const Spacer(),
+                Switch(
+                  value: lab.limiterEnabled,
+                  activeThumbColor: theme.accent,
+                  onChanged: (v) => labCtrl.setLimiter(enabled: v),
+                ),
+              ],
+            ),
+            if (lab.limiterEnabled) ...[
+              _sliderRow(
+                'Ceiling',
+                '${lab.ceilingDb.toStringAsFixed(1)} dB',
+                lab.ceilingDb,
+                -12.0,
+                0.0,
+                (v) => labCtrl.setLimiter(ceilingDb: v),
+              ),
+              const SizedBox(height: 8),
+              // Live L/R level meter bars
+              Row(
+                children: [
+                  const Text('L', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: CadenzaColors.textSecondary)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: LinearProgressIndicator(
+                        value: playing ? (0.62 + (lab.ceilingDb / 30.0)).clamp(0.15, 0.94) : 0.04,
+                        minHeight: 6,
+                        backgroundColor: Colors.white.withValues(alpha: 0.10),
+                        valueColor: AlwaysStoppedAnimation<Color>(CadenzaColors.emerald),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  const Text('R', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: CadenzaColors.textSecondary)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: LinearProgressIndicator(
+                        value: playing ? (0.58 + (lab.ceilingDb / 30.0)).clamp(0.15, 0.92) : 0.04,
+                        minHeight: 6,
+                        backgroundColor: Colors.white.withValues(alpha: 0.10),
+                        valueColor: AlwaysStoppedAnimation<Color>(CadenzaColors.emerald),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+      const SizedBox(height: 12),
+
+      // 5. Reverb
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.waves_rounded, size: 19, color: Colors.white),
+                const SizedBox(width: 8),
+                const Text('Reverb', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+                const Spacer(),
+                Switch(
+                  value: lab.reverbEnabled,
+                  activeThumbColor: theme.accent,
+                  onChanged: (v) => labCtrl.setReverb(enabled: v),
+                ),
+              ],
+            ),
+            if (lab.reverbEnabled) ...[
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final r in const ['Small Room', 'Studio', 'Concert Hall', 'Cathedral'])
+                    ChoiceChip(
+                      label: Text(r),
+                      selected: lab.reverbPreset == r,
+                      selectedColor: Colors.white,
+                      backgroundColor: Colors.white.withValues(alpha: 0.08),
+                      side: BorderSide.none,
+                      labelStyle: TextStyle(
+                        color: lab.reverbPreset == r ? Colors.black : Colors.white,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 12,
+                      ),
+                      onSelected: (_) => labCtrl.setReverb(preset: r),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              _sliderRow(
+                'Wet Mix',
+                '${(lab.reverbMix * 100).round()}%',
+                lab.reverbMix,
+                0.05,
+                0.85,
+                (v) => labCtrl.setReverb(mix: v),
+              ),
+            ],
+          ],
+        ),
+      ),
+      const SizedBox(height: 12),
+
+      // 6. Speed & Vibe (pure pitch-preserved playback speed)
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _sliderRow(
+              'Speed & Vibe',
+              '${lab.playbackSpeed.toStringAsFixed(2)}×',
+              lab.playbackSpeed,
+              0.50,
+              2.00,
+              labCtrl.setCustomSpeed,
+            ),
+            const Text(
+              'Adjusts playback speed cleanly while keeping the original vocal pitch intact.',
+              style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final e in const [
+                  ('0.75×', 0.75),
+                  ('0.85×', 0.85),
+                  ('1.0× Normal', 1.0),
+                  ('1.15×', 1.15),
+                  ('1.25×', 1.25),
+                  ('1.5×', 1.50),
+                ])
+                  ChoiceChip(
+                    label: Text(e.$1),
+                    selected: (lab.playbackSpeed - e.$2).abs() < 0.02,
+                    selectedColor: Colors.white,
+                    backgroundColor: Colors.white.withValues(alpha: 0.08),
+                    side: BorderSide.none,
+                    labelStyle: TextStyle(
+                      color: (lab.playbackSpeed - e.$2).abs() < 0.02 ? Colors.black : Colors.white,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 12,
+                    ),
+                    onSelected: (_) => labCtrl.setCustomSpeed(e.$2),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  List<Widget> _playbackTab(ThemeSettings theme) {
+    final lab = ref.watch(audioLabProvider);
+    final labCtrl = ref.read(audioLabProvider.notifier);
+    final pb = ref.watch(playbackPrefsProvider);
+    final pbCtrl = ref.read(playbackPrefsProvider.notifier);
+
+    return [
+      const Text('Playback', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 14),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        child: Column(
+          children: [
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Autoplay radio', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text(
+                'Automatically queue related studio tracks when your queue ends.',
+                style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+              ),
+              value: pb.autoplayRadio,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setAutoplayRadio,
+            ),
+            const Divider(height: 1, color: Color(0x18FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Even out songs', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Keep volume consistent across tracks', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: pb.evenOutSongs,
+              activeThumbColor: theme.accent,
+              onChanged: (v) {
+                pbCtrl.setEvenOutSongs(v);
+                labCtrl.setLimiter(enabled: v);
+              },
+            ),
+            const Divider(height: 1, color: Color(0x18FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Save last state', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Remember your queue & position across restarts', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: pb.saveLastState,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setSaveLastState,
+            ),
+            const Divider(height: 1, color: Color(0x18FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Keep shuffle on', style: TextStyle(fontWeight: FontWeight.w600)),
+              value: pb.keepShuffleOn,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setKeepShuffleOn,
+            ),
+            const Divider(height: 1, color: Color(0x18FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Skip silence', style: TextStyle(fontWeight: FontWeight.w600)),
+              value: pb.skipSilence,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setSkipSilence,
+            ),
+            const Divider(height: 1, color: Color(0x18FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Pause when muted', style: TextStyle(fontWeight: FontWeight.w600)),
+              value: pb.pauseWhenMuted,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setPauseWhenMuted,
+            ),
+            const Divider(height: 1, color: Color(0x18FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('SoundCloud fallback', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Stream via SoundCloud if YouTube stream is temporarily blocked', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: pb.soundcloudFallback,
+              activeThumbColor: theme.accent,
+              onChanged: pbCtrl.setSoundcloudFallback,
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 14),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('Transition', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final t in const ['Smooth Fade', 'Gapless', 'Crossfade'])
+                  ChoiceChip(
+                    label: Text(t),
+                    selected: lab.transitionMode == t,
+                    selectedColor: Colors.white,
+                    backgroundColor: Colors.white.withValues(alpha: 0.08),
+                    side: BorderSide.none,
+                    labelStyle: TextStyle(
+                      color: lab.transitionMode == t ? Colors.black : Colors.white,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    onSelected: (_) => labCtrl.setTransition(mode: t),
+                  ),
+              ],
+            ),
+            if (lab.transitionMode != 'Gapless') ...[
+              const SizedBox(height: 12),
+              _sliderRow(
+                'Fade Duration',
+                '${lab.fadeSeconds}s',
+                lab.fadeSeconds.toDouble(),
+                1,
+                12,
+                (v) => labCtrl.setTransition(fadeSeconds: v.round()),
+              ),
+            ],
+          ],
+        ),
+      ),
+    ];
+  }
+
+  // ---------------- GROUP 3: LIBRARY & DATA ----------------
+
+  List<Widget> _localMusicTab(ThemeSettings theme) {
+    final localTracks = ref.watch(localMusicProvider);
+    final localCtrl = ref.read(localMusicProvider.notifier);
+    final playerCtrl = ref.read(playerProvider.notifier);
+
+    return [
+      const Text('Local music', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 14),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Import MP3, FLAC, M4A, WAV, or OGG files stored on your phone for offline playback.',
+              style: TextStyle(fontSize: 13, color: CadenzaColors.textSecondary, height: 1.4),
+            ),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: Colors.white,
+                foregroundColor: Colors.black,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+              ),
+              onPressed: () async {
+                final count = await localCtrl.pickAudioFiles();
+                if (count > 0) {
+                  ref.read(toastProvider.notifier).show('Added $count local audio file${count == 1 ? '' : 's'}');
+                }
+              },
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('Add local audio files', style: TextStyle(fontWeight: FontWeight.w800)),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 14),
+      if (localTracks.isNotEmpty)
+        GlassSurface(
+          borderRadius: 20,
+          child: Column(
+            children: [
+              for (var i = 0; i < localTracks.length; i++) ...[
+                if (i > 0) const Divider(height: 1, indent: 56, color: Color(0x16FFFFFF)),
+                ListTile(
+                  leading: const Icon(Icons.audio_file_rounded, color: Colors.white),
+                  title: Text(localTracks[i].title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
+                  subtitle: Text(localTracks[i].artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.close_rounded, size: 17, color: CadenzaColors.textTertiary),
+                    onPressed: () => localCtrl.removeTrack(localTracks[i].localPath!),
+                  ),
+                  onTap: () => playerCtrl.playList(localTracks, i),
+                ),
+              ],
+            ],
+          ),
+        ),
+    ];
+  }
+
+  List<Widget> _storageTab(ThemeSettings theme) {
+    final lib = ref.watch(libraryProvider);
+    final acc = ref.watch(accountProvider);
+
+    return [
+      const Text('Storage & Telemetry', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 14),
+      Row(
+        children: [
+          Expanded(
+            child: GlassSurface(
+              borderRadius: 18,
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Liked Songs', style: TextStyle(fontSize: 11.5, color: CadenzaColors.textSecondary)),
+                  const SizedBox(height: 6),
+                  Text('${lib.likedSongs.length}', style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: GlassSurface(
+              borderRadius: 18,
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Offline Audio', style: TextStyle(fontSize: 11.5, color: CadenzaColors.textSecondary)),
+                  const SizedBox(height: 6),
+                  Text('${lib.downloads.length} tracks', style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: 14),
+      GlassSurface(
+        borderRadius: 20,
+        child: Column(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.cleaning_services_outlined, color: Colors.white),
+              title: const Text('Clear artwork cache', style: TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: const Text('Frees temporary cached album covers', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              onTap: () {
+                PaintingBinding.instance.imageCache.clear();
+                PaintingBinding.instance.imageCache.clearLiveImages();
+                ref.read(toastProvider.notifier).show('Artwork cache cleared');
+              },
+            ),
+            const Divider(height: 1, indent: 56, color: Color(0x18FFFFFF)),
+            ListTile(
+              leading: const Icon(Icons.delete_sweep_outlined, color: CadenzaColors.coral),
+              title: const Text('Clear all offline downloads', style: TextStyle(fontWeight: FontWeight.w700, color: CadenzaColors.coral)),
+              subtitle: Text('${lib.downloads.length} saved audio tracks on device', style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              onTap: lib.downloads.isEmpty
+                  ? null
+                  : () async {
+                      final tracks = List.of(lib.downloads);
+                      for (final s in tracks) {
+                        await ref.read(libraryProvider.notifier).toggleDownload(s);
+                      }
+                      ref.read(toastProvider.notifier).show('Cleared ${tracks.length} offline downloads');
+                    },
+            ),
+            const Divider(height: 1, indent: 56, color: Color(0x18FFFFFF)),
+            ListTile(
+              leading: const Icon(Icons.upload_file_rounded, color: Colors.white),
+              title: const Text('Export library backup (.json)', style: TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: const Text('Save liked songs & full playlists to device storage', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              onTap: () async {
+                try {
+                  final dir = await getApplicationDocumentsDirectory();
+                  final file = File('${dir.path}/cadenza_backup.json');
+                  final payload = {
+                    'cadenzaId': acc.activeCadenzaId,
+                    'exportedAt': DateTime.now().toIso8601String(),
+                    'liked': lib.likedSongs.map((s) => s.toJson()).toList(),
+                    'playlists': lib.playlists
+                        .map((pl) => {
+                              'id': pl.id,
+                              'name': pl.name,
+                              'description': pl.description,
+                              'coverPath': pl.coverPath,
+                              'isPinned': pl.isPinned,
+                              'songs': pl.songs.map((s) => s.toJson()).toList(),
+                            })
+                        .toList(),
+                  };
+                  await file.writeAsString(const JsonEncoder.withIndent('  ').convert(payload));
+                  ref.read(toastProvider.notifier).show('Backup saved to ${p.basename(file.path)}');
+                } catch (_) {
+                  ref.read(toastProvider.notifier).show('Backup export failed', isError: true);
+                }
+              },
+            ),
+            const Divider(height: 1, indent: 56, color: Color(0x18FFFFFF)),
+            ListTile(
+              leading: const Icon(Icons.download_for_offline_outlined, color: Colors.white),
+              title: const Text('Import library backup (.json)', style: TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: const Text('Restore liked songs & playlists from a Cadenza backup', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              onTap: () async {
+                try {
+                  final res = await FilePicker.platform.pickFiles(
+                    type: FileType.custom,
+                    allowedExtensions: ['json'],
+                  );
+                  final path = res?.files.single.path;
+                  if (path == null || path.isEmpty) return;
+                  final content = await File(path).readAsString();
+                  final msg = await ref.read(libraryProvider.notifier).importBackupJson(content);
+                  ref.read(toastProvider.notifier).show(msg);
+                } catch (_) {
+                  ref.read(toastProvider.notifier).show('Could not import backup file', isError: true);
+                }
+              },
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 18),
+      _sectionHeader('Telemetry (RA 10173)'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Enable anonymized telemetry', style: TextStyle(fontWeight: FontWeight.w700)),
+              value: ref.watch(playbackPrefsProvider).telemetryEnabled,
+              activeThumbColor: theme.accent,
+              onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetryEnabled,
+            ),
+            if (ref.watch(playbackPrefsProvider).telemetryEnabled) ...[
+              const Divider(height: 1, color: Color(0x18FFFFFF)),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('Sync completed plays', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                value: ref.watch(playbackPrefsProvider).telemetrySyncPlays,
+                activeThumbColor: theme.accent,
+                onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetrySyncPlays,
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('Sync skip signals', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                value: ref.watch(playbackPrefsProvider).telemetrySyncSkips,
+                activeThumbColor: theme.accent,
+                onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetrySyncSkips,
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('Include track title & artist', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                value: ref.watch(playbackPrefsProvider).telemetrySyncMetadata,
+                activeThumbColor: theme.accent,
+                onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetrySyncMetadata,
+              ),
+            ],
+            const Text(
+              'Strictly opt-in (off by default). Only shares your pseudonymous Cadenza ID and playback signals — never your name, email, or account credentials.',
+              style: TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary, height: 1.4),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text('ID · ${acc.activeCadenzaId}', style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: CadenzaColors.textSecondary)),
+                TextButton(
+                  onPressed: () async {
+                    final ok = await ref.read(accountProvider.notifier).deleteMyTelemetry();
+                    ref.read(toastProvider.notifier).show(
+                          ok ? 'Deleted all synced telemetry data' : 'No cloud telemetry rows found',
+                        );
+                  },
+                  child: const Text('Delete my telemetry', style: TextStyle(color: CadenzaColors.coral, fontWeight: FontWeight.w700)),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  List<Widget> _telemetryTab(ThemeSettings theme, DiscordState discord) {
+    return [
+      const Text('Telemetry', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+      const SizedBox(height: 14),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Enable anonymized telemetry', style: TextStyle(fontWeight: FontWeight.w700)),
+              value: ref.watch(playbackPrefsProvider).telemetryEnabled,
+              activeThumbColor: theme.accent,
+              onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetryEnabled,
+            ),
+            if (ref.watch(playbackPrefsProvider).telemetryEnabled) ...[
+              const Divider(height: 1, color: Color(0x18FFFFFF)),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('Sync completed plays', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                value: ref.watch(playbackPrefsProvider).telemetrySyncPlays,
+                activeThumbColor: theme.accent,
+                onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetrySyncPlays,
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('Sync skip signals', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                value: ref.watch(playbackPrefsProvider).telemetrySyncSkips,
+                activeThumbColor: theme.accent,
+                onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetrySyncSkips,
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('Include track title & artist', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                value: ref.watch(playbackPrefsProvider).telemetrySyncMetadata,
+                activeThumbColor: theme.accent,
+                onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetrySyncMetadata,
+              ),
+            ],
+            const Text(
+              'Telemetry is strictly opt-in (off by default) and only shares your anonymous Cadenza ID and playback signals — never your name, email, or account details.',
+              style: TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary, height: 1.4),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 12),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text('Cadenza ID', style: TextStyle(fontWeight: FontWeight.w700)),
+            Text(discord.cadenzaId ?? 'Guest', style: const TextStyle(color: CadenzaColors.textSecondary, fontWeight: FontWeight.w700)),
+          ],
+        ),
+      ),
+    ];
+  }
+
+  // ---------------- DISCORD DETAIL SUBPAGE ----------------
+
+  Widget _buildDiscordDetail(DiscordState discord, Color accent, double top) {
+    final ctrl = ref.read(discordRpcProvider.notifier);
+    final player = ref.watch(playerProvider);
+    final song = player.current;
+
+    return ListView(
+      padding: EdgeInsets.fromLTRB(CadenzaMetrics.gutter, top + 12, CadenzaMetrics.gutter, 150),
+      children: [
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            onPressed: _closeIntegration,
+            style: TextButton.styleFrom(
+              foregroundColor: CadenzaColors.textSecondary,
+              backgroundColor: Colors.white.withValues(alpha: 0.08),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+            ),
+            icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 14),
+            label: const Text('Integrations', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+          ),
+        ),
+        const SizedBox(height: 10),
+        const Text('Discord Rich Presence', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800)),
+        const SizedBox(height: 14),
+        // Live Discord Profile Preview Card (#111214)
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: const Color(0xFF111214),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('LISTENING TO CADENZA', style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, letterSpacing: 0.8, color: Color(0xFFB5BAC1))),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(10),
+                    child: SizedBox(
+                      width: 64,
+                      height: 64,
+                      child: (song != null && song.thumbnail.isNotEmpty)
+                          ? CachedNetworkImage(imageUrl: song.thumbnail, fit: BoxFit.cover)
+                          : Container(color: CadenzaColors.surfaceElevated, alignment: Alignment.center, child: CadenzaMark(size: 28, arcColor: accent)),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(song?.title ?? 'Song name', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700, color: Color(0xFFDBDEE1), fontSize: 14.5)),
+                        Text(song?.artist ?? 'Artist', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Color(0xFFB5BAC1), fontSize: 12.5)),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(2),
+                child: LinearProgressIndicator(
+                  value: song != null ? player.progress : 0.35,
+                  minHeight: 3.5,
+                  backgroundColor: Colors.white.withValues(alpha: 0.14),
+                  valueColor: const AlwaysStoppedAnimation<Color>(Colors.white),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        GlassSurface(
+          borderRadius: 20,
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                discord.isConnected
+                    ? 'Discord RPC Connected — showing on your profile.'
+                    : discord.hasTokens
+                        ? 'Authorized — connecting to Discord…'
+                        : 'Authorize Cadenza through the official Discord app to show what you’re listening to on your profile.',
+                style: TextStyle(fontSize: 13, color: discord.isConnected ? CadenzaColors.emerald : CadenzaColors.textSecondary, height: 1.4),
+              ),
+              if (discord.lastError != null && discord.lastError!.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Text(discord.lastError!, style: const TextStyle(fontSize: 12, color: CadenzaColors.coral)),
+              ],
+              const SizedBox(height: 14),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                children: [
+                  FilledButton(
+                    onPressed: discord.authorizing ? null : ctrl.authorize,
+                    style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.black),
+                    child: Text(
+                      discord.authorizing ? 'Opening Discord…' : (discord.hasTokens ? 'Re-authorize Discord' : 'Authorize with Discord'),
+                      style: const TextStyle(fontWeight: FontWeight.w800),
+                    ),
+                  ),
+                  if (discord.hasTokens)
+                    OutlinedButton(
+                      onPressed: ctrl.disconnect,
+                      style: OutlinedButton.styleFrom(foregroundColor: CadenzaColors.coral, side: BorderSide(color: CadenzaColors.coral.withValues(alpha: 0.45))),
+                      child: const Text('Disconnect'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        GlassSurface(
+          borderRadius: 20,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+          child: Column(
+            children: [
+              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Show on my profile', style: TextStyle(fontWeight: FontWeight.w600)), value: discord.enabled, activeThumbColor: accent, onChanged: ctrl.setEnabled),
+              const Divider(height: 1, color: Color(0x18FFFFFF)),
+              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Hide while paused', style: TextStyle(fontWeight: FontWeight.w600)), value: discord.hideWhenPaused, activeThumbColor: accent, onChanged: ctrl.setHideWhenPaused),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _sectionHeader(String text) => Padding(
+        padding: const EdgeInsets.only(bottom: 8, left: 2),
+        child: Text(text, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: CadenzaColors.textSecondary)),
+      );
+
+  Widget _pillTag(String label, {bool bold = false}) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: bold ? 0.14 : 0.08),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+        ),
+        child: Text(label, style: TextStyle(fontSize: 11.5, fontWeight: bold ? FontWeight.w700 : FontWeight.w500)),
+      );
+
+  Widget _sliderRow(String label, String valueLabel, double value, double min, double max, ValueChanged<double> onChanged) {
+    return Column(
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(label, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(7)),
+              child: Text(valueLabel, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+            ),
+          ],
+        ),
+        Slider(
+          value: value.clamp(min, max),
+          min: min,
+          max: max,
+          activeColor: Colors.white,
+          inactiveColor: Colors.white.withValues(alpha: 0.16),
+          onChanged: onChanged,
+        ),
+      ],
+    );
+  }
+}

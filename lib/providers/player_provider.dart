@@ -1,0 +1,193 @@
+import 'dart:async';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:just_audio/just_audio.dart';
+import '../models/song.dart';
+import '../services/audio_handler.dart';
+
+/// Global reference initialized in main() via AudioService.init
+late CadenzaAudioHandler cadenzaAudioHandler;
+
+class CadenzaPlayerState {
+  final SongItem? current;
+  final List<SongItem> queue;
+  final int index;
+  final bool playing;
+  final bool buffering;
+  final Duration position;
+  final Duration duration;
+  final bool shuffle;
+  final RepeatKind repeat;
+  final double speed;
+  final Set<String> likedIds;
+  final DateTime? sleepUntil;
+  final bool sleepAfterTrack;
+
+  const CadenzaPlayerState({
+    this.current,
+    this.queue = const [],
+    this.index = -1,
+    this.playing = false,
+    this.buffering = false,
+    this.position = Duration.zero,
+    this.duration = Duration.zero,
+    this.shuffle = false,
+    this.repeat = RepeatKind.off,
+    this.speed = 1.0,
+    this.likedIds = const {},
+    this.sleepUntil,
+    this.sleepAfterTrack = false,
+  });
+
+  double get progress {
+    final total = duration.inMilliseconds;
+    if (total <= 0) return 0.0;
+    return (position.inMilliseconds / total).clamp(0.0, 1.0);
+  }
+
+  bool get isCurrentLiked =>
+      current != null && likedIds.contains(current!.id);
+
+  CadenzaPlayerState copyWith({
+    SongItem? current,
+    bool clearCurrent = false,
+    List<SongItem>? queue,
+    int? index,
+    bool? playing,
+    bool? buffering,
+    Duration? position,
+    Duration? duration,
+    bool? shuffle,
+    RepeatKind? repeat,
+    double? speed,
+    Set<String>? likedIds,
+    DateTime? sleepUntil,
+    bool clearSleep = false,
+    bool? sleepAfterTrack,
+  }) =>
+      CadenzaPlayerState(
+        current: clearCurrent ? null : (current ?? this.current),
+        queue: queue ?? this.queue,
+        index: index ?? this.index,
+        playing: playing ?? this.playing,
+        buffering: buffering ?? this.buffering,
+        position: position ?? this.position,
+        duration: duration ?? this.duration,
+        shuffle: shuffle ?? this.shuffle,
+        repeat: repeat ?? this.repeat,
+        speed: speed ?? this.speed,
+        likedIds: likedIds ?? this.likedIds,
+        sleepUntil: clearSleep ? null : (sleepUntil ?? this.sleepUntil),
+        sleepAfterTrack: sleepAfterTrack ?? this.sleepAfterTrack,
+      );
+}
+
+class PlayerController extends Notifier<CadenzaPlayerState> {
+  final List<StreamSubscription<dynamic>> _subs = [];
+
+  final CadenzaPlayerState initialState;
+
+  @override
+  CadenzaPlayerState build() {
+    final h = cadenzaAudioHandler;
+    _subs.add(h.player.playingStream.listen((p) {
+      state = state.copyWith(playing: p);
+    }));
+    _subs.add(h.player.processingStateStream.listen((st) {
+      final buf = st == ProcessingState.loading || st == ProcessingState.buffering;
+      state = state.copyWith(buffering: buf);
+    }));
+    _subs.add(h.player.positionStream.listen((pos) {
+      final eff = (pos == Duration.zero && h.effectivePosition > Duration.zero)
+          ? h.effectivePosition
+          : pos;
+      state = state.copyWith(position: eff);
+    }));
+    _subs.add(h.player.durationStream.listen((dur) {
+      if (dur != null) {
+        state = state.copyWith(duration: dur);
+      }
+    }));
+    _subs.add(h.onMetaChanged.listen((_) {
+      final dur = h.player.duration ??
+          (h.currentSong?.durationSecs != null
+              ? Duration(seconds: h.currentSong!.durationSecs!)
+              : state.duration);
+      state = state.copyWith(
+        current: h.currentSong,
+        clearCurrent: h.currentSong == null,
+        queue: h.songs,
+        index: h.currentIndex,
+        position: h.effectivePosition,
+        duration: dur,
+        shuffle: h.shuffle,
+        repeat: h.repeat,
+        speed: h.speed,
+        sleepUntil: h.sleepUntil,
+        clearSleep: h.sleepUntil == null,
+        sleepAfterTrack: h.sleepAfterTrack,
+      );
+    }));
+    ref.onDispose(() {
+      for (final s in _subs) {
+        s.cancel();
+      }
+    });
+    return CadenzaPlayerState(
+      current: h.currentSong,
+      queue: h.songs,
+      index: h.currentIndex,
+      playing: h.player.playing,
+      position: h.effectivePosition,
+      duration: h.player.duration ??
+          (h.currentSong?.durationSecs != null
+              ? Duration(seconds: h.currentSong!.durationSecs!)
+              : Duration.zero),
+      shuffle: h.shuffle,
+      repeat: h.repeat,
+      speed: h.speed,
+      sleepUntil: h.sleepUntil,
+      sleepAfterTrack: h.sleepAfterTrack,
+    );
+  }
+
+  PlayerController() : initialState = const CadenzaPlayerState();
+
+  Future<void> playList(List<SongItem> songs, int startIndex) =>
+      cadenzaAudioHandler.playSongs(songs, startIndex);
+
+  Future<void> jumpTo(int index) => cadenzaAudioHandler.jumpToIndex(index);
+
+  Future<void> togglePlay() async {
+    if (state.playing) {
+      await cadenzaAudioHandler.pause();
+    } else {
+      await cadenzaAudioHandler.play();
+    }
+  }
+
+  Future<void> next() => cadenzaAudioHandler.skipToNext();
+  Future<void> previous() => cadenzaAudioHandler.skipToPrevious();
+  Future<void> seek(Duration pos) => cadenzaAudioHandler.seek(pos);
+  void toggleShuffle() => cadenzaAudioHandler.toggleShuffle();
+  void cycleRepeat() => cadenzaAudioHandler.cycleRepeat();
+  Future<void> setSpeed(double s) => cadenzaAudioHandler.setPlaybackSpeed(s);
+  void removeFromQueue(int idx) => cadenzaAudioHandler.removeAt(idx);
+  void playNext(SongItem song) => cadenzaAudioHandler.playNext(song);
+  void addToQueue(SongItem song) => cadenzaAudioHandler.addToQueue(song);
+  void reorderQueue(int oldIdx, int newIdx) => cadenzaAudioHandler.reorderQueue(oldIdx, newIdx);
+  void setSleepTimer(Duration? d, {bool afterTrack = false}) =>
+      cadenzaAudioHandler.setSleepTimer(d, afterTrack: afterTrack);
+
+  void toggleLike([String? songId]) {
+    final id = songId ?? state.current?.id;
+    if (id == null) return;
+    final next = Set<String>.from(state.likedIds);
+    if (!next.remove(id)) next.add(id);
+    state = state.copyWith(likedIds: next);
+  }
+}
+
+final playerProvider =
+    NotifierProvider<PlayerController, CadenzaPlayerState>(
+  PlayerController.new,
+);

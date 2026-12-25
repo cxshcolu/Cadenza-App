@@ -1,0 +1,47 @@
+<div align="center">
+
+  <img src="assets/cadenza_logo.png" width="112" height="112" alt="Cadenza Mobile icon"/>
+
+  <h1>Cadenza Mobile</h1>
+
+  <p>A smooth music player for Android.</p>
+
+  <p>
+    <img src="https://img.shields.io/badge/license-GPL--3.0-f5a623?style=flat-square" alt="License: GPL-3.0"/>
+    <img src="https://img.shields.io/badge/platform-Android-34d399?style=flat-square" alt="Platform: Android"/>
+  </p>
+
+</div>
+
+---
+
+## Features
+
+- **Music & Local Files:** Stream songs, play local audio files, browse Home and Daily Mixes, and download playlists for offline listening.
+- **Full Player:** Edge-to-Edge and Studio Square layouts, animated covers, high quality song covers, and sleep timer.
+- **Audio Lab:** Equalizer, 8D Audio, Reverb, Speed & Vibe, Peak Limiter with live music visualizer, and smooth song transitions.
+- **Synced Lyrics:** Word-by-word lyrics, ad-libs, duet layout, romanization, and timing offset.
+- **Custom Looks:** Liquid Glass style, accent colors, ambient particles, and custom image or video wallpapers.
+- **Sync & Integrations:** Link Discord or Google to sync playlists and likes with Desktop, show Discord Rich Presence, import from Spotify, and view your listening stats.
+
+---
+
+## Platforms
+
+- **Cadenza Desktop:** [github.com/cxshcolu/Cadenza](https://github.com/cxshcolu/Cadenza)
+- **Cadenza Mobile:** [github.com/cxshcolu/Cadenza-App](https://github.com/cxshcolu/Cadenza-App)
+
+---
+
+## Build from Source
+
+```bash
+flutter pub get
+flutter run --release
+```
+
+---
+
+## License
+
+Licensed under the **GNU General Public License v3.0**.
