@@ -1,6 +1,6 @@
 <div align="center">
-
-  <img src="assets/cadenza_logo.png" width="112" height="112" alt="Cadenza Mobile icon"/>
+  
+<img src="assets/cadenza-mark.svg" width="112" height="112" alt="Cadenza Mobile icon"/>
 
   <h1>Cadenza Mobile</h1>
 
@@ -10,6 +10,10 @@
     <img src="https://img.shields.io/badge/license-GPL--3.0-f5a623?style=flat-square" alt="License: GPL-3.0"/>
     <img src="https://img.shields.io/badge/platform-Android-34d399?style=flat-square" alt="Platform: Android"/>
   </p>
+
+  <br/>
+
+  <img src="assets/banner.jpg" width="100%" alt="Cadenza Mobile Banner"/>
 
 </div>
 
