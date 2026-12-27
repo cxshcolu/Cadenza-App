@@ -78,6 +78,36 @@
             </intent-filter>
         </receiver>
 
+        <receiver
+            android:name=".CadenzaNowPlayingWidget"
+            android:label="@string/cadenza_widget_now_playing_label"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.cxshcolu.cadenza_mobile.WIDGET_PLAY_PAUSE" />
+                <action android:name="com.cxshcolu.cadenza_mobile.WIDGET_NEXT" />
+                <action android:name="com.cxshcolu.cadenza_mobile.WIDGET_PREV" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/cadenza_widget_now_playing_info" />
+        </receiver>
+
+        <receiver
+            android:name=".CadenzaCompactWidget"
+            android:label="@string/cadenza_widget_compact_label"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.cxshcolu.cadenza_mobile.WIDGET_PLAY_PAUSE" />
+                <action android:name="com.cxshcolu.cadenza_mobile.WIDGET_NEXT" />
+                <action android:name="com.cxshcolu.cadenza_mobile.WIDGET_PREV" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/cadenza_widget_compact_info" />
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

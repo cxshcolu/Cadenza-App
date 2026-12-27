@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="cadenza_widget_now_playing_label">Cadenza Now Playing</string>
+    <string name="cadenza_widget_now_playing_desc">Controls Cadenza playback with cover art and codec badge</string>
+    <string name="cadenza_widget_compact_label">Cadenza Compact Pill</string>
+    <string name="cadenza_widget_compact_desc">Compact Now Playing pill for Cadenza</string>
+</resources>

@@ -45,6 +45,8 @@ import kotlin.math.sqrt
 class MainActivity : AudioServiceActivity() {
     private var discordChannel: MethodChannel? = null
     private var oauthChannel: MethodChannel? = null
+    private var widgetChannel: MethodChannel? = null
+    private var pendingWidgetAction: String? = null
     private var lyricShareHelper: LyricShareHelper? = null
     private var pendingOAuthUri: String? = null
     private var envReverb: EnvironmentalReverb? = null
@@ -162,6 +164,15 @@ class MainActivity : AudioServiceActivity() {
     }
 
     private fun handleOAuthIntent(intent: Intent?) {
+        val wAction = intent?.getStringExtra("cadenza_widget_action")
+        if (!wAction.isNullOrEmpty()) {
+            intent.removeExtra("cadenza_widget_action")
+            if (widgetChannel != null) {
+                runOnUiThread { widgetChannel?.invokeMethod("widgetAction", wAction) }
+            } else {
+                pendingWidgetAction = wAction
+            }
+        }
         val data = intent?.data ?: return
         if (data.scheme == "cadenza" && data.host == "callback") {
             val uriStr = data.toString()
@@ -382,6 +393,41 @@ class MainActivity : AudioServiceActivity() {
                         val enabled = call.argument<Boolean>("enabled") ?: true
                         runOnUiThread { enableHighRefreshRate(enabled) }
                         result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            } catch (_: Throwable) {
+                result.success(false)
+            }
+        }
+
+        val wCh = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.cxshcolu.cadenza/widget"
+        )
+        widgetChannel = wCh
+        CadenzaWidgetBridge.onAction = { action ->
+            runOnUiThread { wCh.invokeMethod("widgetAction", action) }
+        }
+        wCh.setMethodCallHandler { call, result ->
+            try {
+                when (call.method) {
+                    "updateWidget" -> {
+                        CadenzaWidgetBridge.updateState(
+                            context = applicationContext,
+                            title = call.argument<String>("title") ?: "",
+                            artist = call.argument<String>("artist") ?: "",
+                            playing = call.argument<Boolean>("playing") ?: false,
+                            codec = call.argument<String>("codec") ?: "",
+                            coverUrl = call.argument<String>("coverUrl") ?: "",
+                            accentArgb = (call.argument<Number>("accentArgb")?.toInt()) ?: 0xFFF5A623.toInt()
+                        )
+                        result.success(true)
+                    }
+                    "takePendingAction" -> {
+                        val a = pendingWidgetAction
+                        pendingWidgetAction = null
+                        result.success(a)
                     }
                     else -> result.notImplemented()
                 }
