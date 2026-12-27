@@ -10,6 +10,7 @@ import '../services/lyrics_service.dart';
 import '../services/romanize.dart';
 import '../theme/cadenza_theme.dart';
 import 'cadenza_motion.dart';
+import 'share_lyrics_sheet.dart';
 
 const double kBackingScale = 21.0 / 32.0;
 
@@ -589,6 +590,7 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
                       theme,
                       romanizeOn,
                       i < translatedLines.length ? translatedLines[i] : null,
+                      translatedLines,
                     ),
                     if (widget.lyrics.synced && i == activeIdx && i + 1 < widget.lyrics.lines.length)
                       _buildPauseDotsIfNeeded(widget.lyrics.lines[i], widget.lyrics.lines[i + 1], pos),
@@ -661,6 +663,7 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     ThemeSettings theme,
     bool romanizeOn,
     String? translatedLine,
+    List<String> allTranslatedLines,
   ) {
     final active = i == activeIdx && !inInstrumentalPause;
     final past = widget.lyrics.synced && activeIdx >= 0 && (i < activeIdx || (i == activeIdx && inInstrumentalPause));
@@ -832,6 +835,15 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
               _userScrolledAt = DateTime.fromMillisecondsSinceEpoch(0);
               widget.onSeek(line.time);
             }
+          : null,
+      onLongPress: widget.song != null
+          ? () => showShareLyricsSheet(
+                context,
+                song: widget.song!,
+                lyrics: widget.lyrics,
+                initialLineIndex: i,
+                translatedLines: allTranslatedLines,
+              )
           : null,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 4),

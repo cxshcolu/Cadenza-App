@@ -37,12 +37,21 @@
             </intent-filter>
         </activity>
 
-        <!-- Official Discord Social SDK OAuth2 redirect handler (scheme-only so single-slash :/authorize/callback matches) -->
+        <!-- Official Discord Social SDK OAuth2 redirect handler (supports both single-slash :/authorize/callback and double-slash ://authorize/callback) -->
         <activity
             android:name="com.discord.socialsdk.AuthenticationActivity"
             android:exported="true"
             android:launchMode="singleTask"
             tools:node="merge">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="discord-1584181067437580381"
+                    android:host="authorize"
+                    android:pathPrefix="/callback" />
+            </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -69,6 +78,16 @@
             </intent-filter>
         </receiver>
 
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
@@ -76,6 +95,12 @@
 
     <queries>
         <package android:name="com.discord" />
+        <package android:name="com.instagram.android" />
+        <package android:name="com.facebook.katana" />
+        <package android:name="com.facebook.orca" />
+        <package android:name="com.whatsapp" />
+        <package android:name="com.zhiliaoapp.musically" />
+        <package android:name="com.ss.android.ugc.trill" />
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />

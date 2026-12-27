@@ -27,6 +27,7 @@ import kotlin.math.sqrt
 class MainActivity : AudioServiceActivity() {
     private var discordChannel: MethodChannel? = null
     private var oauthChannel: MethodChannel? = null
+    private var lyricShareHelper: LyricShareHelper? = null
     private var pendingOAuthUri: String? = null
     private var envReverb: EnvironmentalReverb? = null
     private var virtualizer: Virtualizer? = null
@@ -187,6 +188,15 @@ class MainActivity : AudioServiceActivity() {
         pendingOAuthUri?.let { uri ->
             pendingOAuthUri = null
             runOnUiThread { oauthCh.invokeMethod("callback", uri) }
+        }
+
+        val shareHelper = LyricShareHelper(this)
+        lyricShareHelper = shareHelper
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            "com.cxshcolu.cadenza/lyric_share"
+        ).setMethodCallHandler { call, result ->
+            shareHelper.handle(call, result)
         }
 
         // Native Android AudioFX channel:

@@ -156,8 +156,13 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
 
   @override
   Widget build(BuildContext context) {
-    final safeBottom = MediaQuery.of(context).padding.bottom;
-    final bottomPad = (safeBottom - 8.0).clamp(12.0, 40.0);
+    final mq = MediaQuery.of(context);
+    final safeBottom = mq.padding.bottom > mq.viewPadding.bottom
+        ? mq.padding.bottom
+        : mq.viewPadding.bottom;
+    final bottomPad = safeBottom >= 34.0
+        ? safeBottom + 10.0
+        : (safeBottom + 4.0).clamp(12.0, 40.0);
     // Select ONLY current song & playing state so ShellScreen NEVER rebuilds on 200ms position ticks!
     final currentSong = ref.watch(playerProvider.select((p) => p.current));
     final isPlaying = ref.watch(playerProvider.select((p) => p.playing));
