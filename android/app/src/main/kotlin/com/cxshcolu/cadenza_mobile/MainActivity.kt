@@ -190,12 +190,13 @@ class MainActivity : AudioServiceActivity() {
             runOnUiThread { oauthCh.invokeMethod("callback", uri) }
         }
 
-        val shareHelper = LyricShareHelper(this)
-        lyricShareHelper = shareHelper
-        MethodChannel(
+        val shareCh = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "com.cxshcolu.cadenza/lyric_share"
-        ).setMethodCallHandler { call, result ->
+        )
+        val shareHelper = LyricShareHelper(this, shareCh)
+        lyricShareHelper = shareHelper
+        shareCh.setMethodCallHandler { call, result ->
             shareHelper.handle(call, result)
         }
 

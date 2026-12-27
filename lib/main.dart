@@ -24,6 +24,9 @@ import 'widgets/glass_surface.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // Cap decoded image memory for smoother scrolling and zero GC/OOM jank
+  PaintingBinding.instance.imageCache.maximumSize = 180;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 75 << 20;
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(

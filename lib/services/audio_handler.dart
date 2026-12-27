@@ -362,8 +362,18 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   Future<void> _loadAndPlay(SongItem song) async {
     final gen = ++_loadGeneration;
     _fadeTimer?.cancel();
+    // Reset previous track playback immediately so switching tracks never stays stuck at an old timestamp
+    final restoringThisSong = _pendingRestoreSongId == song.id && _pendingRestorePos != null;
+    if (!restoringThisSong) {
+      _pendingRestorePos = null;
+      _pendingRestoreSongId = null;
+      try {
+        await _player.stop();
+      } catch (_) {}
+    }
     mediaItem.add(_toMediaItem(song));
     _broadcastState(_player.playbackEvent);
+    _stateController.add(null);
 
     for (var attempt = 0; attempt < 3; attempt++) {
       if (gen != _loadGeneration) return;

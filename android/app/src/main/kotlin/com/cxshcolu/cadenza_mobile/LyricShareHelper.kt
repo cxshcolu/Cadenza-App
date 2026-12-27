@@ -9,6 +9,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
@@ -20,8 +21,13 @@ import android.text.TextPaint
 import androidx.core.content.FileProvider
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URL
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import kotlin.math.cos
@@ -29,7 +35,10 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
-class LyricShareHelper(private val activity: Activity) {
+class LyricShareHelper(
+    private val activity: Activity,
+    private val channel: MethodChannel
+) {
     private val executor = Executors.newSingleThreadExecutor()
 
     fun handle(call: MethodCall, result: MethodChannel.Result) {
@@ -71,27 +80,52 @@ class LyricShareHelper(private val activity: Activity) {
         }
     }
 
-    private fun isPkgInstalled(pkg: String): Boolean {
+    private fun getInstalledAppIcon(pkg: String): ByteArray? {
         return try {
+            val pm = activity.packageManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                activity.packageManager.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
+                pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0))
             } else {
                 @Suppress("DEPRECATION")
-                activity.packageManager.getPackageInfo(pkg, 0)
+                pm.getPackageInfo(pkg, 0)
             }
-            true
+            val drawable = pm.getApplicationIcon(pkg)
+            val size = 96
+            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(canvas)
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.PNG, 92, out)
+            bmp.recycle()
+            out.toByteArray()
         } catch (_: Throwable) {
-            false
+            null
         }
     }
 
-    private fun getInstalledApps(): Map<String, Boolean> = mapOf(
-        "instagram" to isPkgInstalled("com.instagram.android"),
-        "facebook" to isPkgInstalled("com.facebook.katana"),
-        "discord" to isPkgInstalled("com.discord"),
-        "whatsapp" to isPkgInstalled("com.whatsapp"),
-        "tiktok" to (isPkgInstalled("com.zhiliaoapp.musically") || isPkgInstalled("com.ss.android.ugc.trill"))
-    )
+    private fun getInstalledApps(): Map<String, ByteArray> {
+        val candidates = listOf(
+            "instagram" to listOf("com.instagram.android"),
+            "facebook" to listOf("com.facebook.katana"),
+            "discord" to listOf("com.discord"),
+            "whatsapp" to listOf("com.whatsapp"),
+            "tiktok" to listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill"),
+            "messenger" to listOf("com.facebook.orca"),
+            "telegram" to listOf("org.telegram.messenger", "org.telegram.messenger.web")
+        )
+        val result = LinkedHashMap<String, ByteArray>()
+        for ((key, pkgs) in candidates) {
+            for (pkg in pkgs) {
+                val bytes = getInstalledAppIcon(pkg)
+                if (bytes != null && bytes.isNotEmpty()) {
+                    result[key] = bytes
+                    break
+                }
+            }
+        }
+        return result
+    }
 
     private fun uriForFile(file: File): Uri {
         val authority = "${activity.packageName}.fileprovider"
@@ -136,6 +170,21 @@ class LyricShareHelper(private val activity: Activity) {
                 "facebook" -> shareViaPackage(uri, mime, "com.facebook.katana")
                 "discord" -> shareViaPackage(uri, mime, "com.discord")
                 "whatsapp" -> shareViaPackage(uri, mime, "com.whatsapp")
+                "messenger" -> shareViaPackage(uri, mime, "com.facebook.orca")
+                "telegram" -> {
+                    if (getInstalledAppIcon("org.telegram.messenger") != null) {
+                        shareViaPackage(uri, mime, "org.telegram.messenger")
+                    } else {
+                        shareViaPackage(uri, mime, "org.telegram.messenger.web")
+                    }
+                }
+                "tiktok" -> {
+                    if (getInstalledAppIcon("com.zhiliaoapp.musically") != null) {
+                        shareViaPackage(uri, mime, "com.zhiliaoapp.musically")
+                    } else {
+                        shareViaPackage(uri, mime, "com.ss.android.ugc.trill")
+                    }
+                }
                 else -> {
                     val intent = Intent(Intent.ACTION_SEND).apply {
                         type = mime
@@ -217,7 +266,119 @@ class LyricShareHelper(private val activity: Activity) {
         val words: List<WordItem>
     )
 
+    private fun notifyProgress(progress: Double, stage: String) {
+        activity.runOnUiThread {
+            try {
+                channel.invokeMethod("exportProgress", mapOf("progress" to progress, "stage" to stage))
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun blurBitmap(src: Bitmap, smallSize: Int = 56, passes: Int = 3): Bitmap {
+        val small = Bitmap.createScaledBitmap(src, smallSize, smallSize, true)
+        val w = small.width
+        val h = small.height
+        val pix = IntArray(w * h)
+        val tmp = IntArray(w * h)
+        small.getPixels(pix, 0, w, 0, 0, w, h)
+        val r = 4
+        val div = r * 2 + 1
+        repeat(passes) {
+            // Horizontal pass
+            for (y in 0 until h) {
+                val row = y * w
+                for (x in 0 until w) {
+                    var sr = 0; var sg = 0; var sb = 0
+                    for (k in -r..r) {
+                        val c = pix[row + (x + k).coerceIn(0, w - 1)]
+                        sr += (c shr 16) and 0xFF
+                        sg += (c shr 8) and 0xFF
+                        sb += c and 0xFF
+                    }
+                    tmp[row + x] = (0xFF shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
+                }
+            }
+            // Vertical pass
+            for (x in 0 until w) {
+                for (y in 0 until h) {
+                    var sr = 0; var sg = 0; var sb = 0
+                    for (k in -r..r) {
+                        val c = tmp[(y + k).coerceIn(0, h - 1) * w + x]
+                        sr += (c shr 16) and 0xFF
+                        sg += (c shr 8) and 0xFF
+                        sb += c and 0xFF
+                    }
+                    pix[y * w + x] = (0xFF shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
+                }
+            }
+        }
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(pix, 0, w, 0, 0, w, h)
+        if (small != src) small.recycle()
+        return out
+    }
+
+    private fun loadAnimatedCoverFrames(rawUrl: String?): Pair<List<Bitmap>, Long> {
+        if (rawUrl.isNullOrBlank()) return Pair(emptyList(), 0L)
+        return try {
+            var mediaUrl = rawUrl
+            if (mediaUrl.contains(".m3u8")) {
+                val conn = (URL(mediaUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 6000
+                    readTimeout = 6000
+                    setRequestProperty("Origin", "https://music.apple.com")
+                    setRequestProperty("Referer", "https://music.apple.com/")
+                    setRequestProperty("User-Agent", "Mozilla/5.0")
+                }
+                val body = conn.inputStream.bufferedReader().readText()
+                conn.disconnect()
+                val base = URI(mediaUrl)
+                val seg = body.lines().map { it.trim() }
+                    .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                if (seg != null) {
+                    mediaUrl = base.resolve(seg).toString()
+                }
+            }
+            val cacheDir = File(activity.cacheDir, "share_exports").apply { mkdirs() }
+            val clipFile = File(cacheDir, "anim_cover_${mediaUrl.hashCode().toUInt()}.mp4")
+            if (!clipFile.exists() || clipFile.length() < 10_000L) {
+                val conn = (URL(mediaUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 10_000
+                    setRequestProperty("Origin", "https://music.apple.com")
+                    setRequestProperty("Referer", "https://music.apple.com/")
+                    setRequestProperty("User-Agent", "Mozilla/5.0")
+                }
+                conn.inputStream.use { inp ->
+                    FileOutputStream(clipFile).use { out -> inp.copyTo(out) }
+                }
+                conn.disconnect()
+            }
+            val retriever = MediaMetadataRetriever()
+            retriever.setDataSource(clipFile.absolutePath)
+            val durMs = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 4000L)
+                .coerceIn(1000L, 12_000L)
+            val sampleFps = 12
+            val count = ((durMs * sampleFps) / 1000L).toInt().coerceIn(8, 72)
+            val frames = ArrayList<Bitmap>(count)
+            for (i in 0 until count) {
+                val tUs = (i.toLong() * durMs * 1000L) / count.toLong()
+                val f = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    retriever.getScaledFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST, 540, 540)
+                } else {
+                    retriever.getFrameAtTime(tUs, MediaMetadataRetriever.OPTION_CLOSEST)
+                }
+                if (f != null) frames.add(f)
+            }
+            retriever.release()
+            Pair(frames, durMs)
+        } catch (_: Throwable) {
+            Pair(emptyList(), 0L)
+        }
+    }
+
     private fun exportKaraokeVideo(args: Map<*, *>): String {
+        notifyProgress(0.02, "Preparing artwork & audio…")
         val width = (args["width"] as? Number)?.toInt() ?: 720
         val height = (args["height"] as? Number)?.toInt() ?: 1280
         val fps = 30
@@ -231,9 +392,11 @@ class LyricShareHelper(private val activity: Activity) {
         val solidArgb = (args["solidColor"] as? Number)?.toInt() ?: 0xFF151926.toInt()
         val coverPath = args["coverPath"] as? String
         val customBgPath = args["customBgPath"] as? String
+        val animatedCoverUrl = args["animatedCoverUrl"] as? String
         val audioSource = args["audioSource"] as? String
         val startMs = (args["startMs"] as? Number)?.toLong() ?: 0L
         val endMs = max(startMs + 2000L, (args["endMs"] as? Number)?.toLong() ?: (startMs + 6000L))
+        val audioStartMs = (args["audioStartMs"] as? Number)?.toLong() ?: startMs
         val durationMs = (endMs - startMs).coerceIn(2000L, 45_000L)
 
         @Suppress("UNCHECKED_CAST")
@@ -257,11 +420,19 @@ class LyricShareHelper(private val activity: Activity) {
         }
 
         val coverBmp = coverPath?.let { p -> if (File(p).exists()) BitmapFactory.decodeFile(p) else null }
-        val bgBmp = when {
+        val rawBgBmp = when {
             bgMode == "custom_image" && customBgPath != null && File(customBgPath).exists() ->
                 BitmapFactory.decodeFile(customBgPath)
             coverBmp != null -> coverBmp
             else -> null
+        }
+        val isFlowBg = bgMode == "flowing"
+        val bgBmp = if (rawBgBmp != null && isFlowBg) blurBitmap(rawBgBmp, 56, 3) else rawBgBmp
+        val (animFrames, animDurMs) = if (bgMode == "animated_cover") {
+            notifyProgress(0.05, "Loading moving cover…")
+            loadAnimatedCoverFrames(animatedCoverUrl)
+        } else {
+            Pair(emptyList(), 0L)
         }
 
         val exportDir = File(activity.cacheDir, "share_exports").apply { mkdirs() }
@@ -282,32 +453,53 @@ class LyricShareHelper(private val activity: Activity) {
 
         val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-        // Probe optional audio source for direct muxing (AAC/M4A/MP4 audio tracks)
+        // Probe optional audio source for direct muxing (download HTTP streams locally first so seekTo is 100% exact!)
         var audioExtractor: MediaExtractor? = null
         var audioSrcTrack = -1
         var audioFormat: MediaFormat? = null
+        var tempAudioFile: File? = null
         if (!audioSource.isNullOrBlank()) {
             try {
-                val ex = MediaExtractor()
+                var localAudioPath: String? = null
                 if (audioSource.startsWith("http://") || audioSource.startsWith("https://")) {
-                    ex.setDataSource(audioSource, mapOf("User-Agent" to "Cadenza"))
-                } else if (File(audioSource).exists()) {
-                    ex.setDataSource(audioSource)
-                }
-                for (i in 0 until ex.trackCount) {
-                    val fmt = ex.getTrackFormat(i)
-                    val m = fmt.getString(MediaFormat.KEY_MIME) ?: ""
-                    if (m.startsWith("audio/mp4a") || m == "audio/mpeg") {
-                        audioSrcTrack = i
-                        audioFormat = fmt
-                        break
+                    notifyProgress(0.04, "Caching audio for exact sync…")
+                    val cachedTmp = File(exportDir, "audio_src_${audioSource.hashCode().toUInt()}.m4a")
+                    if (!cachedTmp.exists() || cachedTmp.length() < 8000L) {
+                        val conn = (URL(audioSource).openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 8000
+                            readTimeout = 15000
+                            setRequestProperty("User-Agent", "Cadenza")
+                        }
+                        conn.inputStream.use { inp ->
+                            FileOutputStream(cachedTmp).use { out -> inp.copyTo(out) }
+                        }
+                        conn.disconnect()
                     }
+                    if (cachedTmp.exists() && cachedTmp.length() > 8000L) {
+                        localAudioPath = cachedTmp.absolutePath
+                        tempAudioFile = cachedTmp
+                    }
+                } else if (File(audioSource).exists()) {
+                    localAudioPath = audioSource
                 }
-                if (audioSrcTrack >= 0) {
-                    ex.selectTrack(audioSrcTrack)
-                    audioExtractor = ex
-                } else {
-                    ex.release()
+                if (localAudioPath != null) {
+                    val ex = MediaExtractor()
+                    ex.setDataSource(localAudioPath)
+                    for (i in 0 until ex.trackCount) {
+                        val fmt = ex.getTrackFormat(i)
+                        val m = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                        if (m.startsWith("audio/mp4a") || m == "audio/mpeg") {
+                            audioSrcTrack = i
+                            audioFormat = fmt
+                            break
+                        }
+                    }
+                    if (audioSrcTrack >= 0) {
+                        ex.selectTrack(audioSrcTrack)
+                        audioExtractor = ex
+                    } else {
+                        ex.release()
+                    }
                 }
             } catch (_: Throwable) {
                 try { audioExtractor?.release() } catch (_: Throwable) {}
@@ -319,6 +511,7 @@ class LyricShareHelper(private val activity: Activity) {
         var videoTrack = -1
         var audioTrack = -1
         var muxerStarted = false
+        var writtenVideoFrames = 0L
         val bufferInfo = MediaCodec.BufferInfo()
         val totalFrames = max(1, ((durationMs * fps) / 1000L).toInt())
 
@@ -333,7 +526,7 @@ class LyricShareHelper(private val activity: Activity) {
                         videoTrack = muxer.addTrack(encoder.outputFormat)
                         if (audioFormat != null) {
                             try {
-                                audioTrack = muxer.addTrack(audioFormat!!)
+                                audioTrack = muxer.addTrack(audioFormat)
                             } catch (_: Throwable) {
                                 audioTrack = -1
                             }
@@ -345,6 +538,9 @@ class LyricShareHelper(private val activity: Activity) {
                     val encoded = encoder.getOutputBuffer(outIdx)
                     if (encoded != null && bufferInfo.size > 0 && muxerStarted) {
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            // Normalize PTS strictly to frame index so MP4 duration matches clip exactly!
+                            bufferInfo.presentationTimeUs = (writtenVideoFrames * 1_000_000L) / fps.toLong()
+                            writtenVideoFrames++
                             encoded.position(bufferInfo.offset)
                             encoded.limit(bufferInfo.offset + bufferInfo.size)
                             muxer.writeSampleData(videoTrack, encoded, bufferInfo)
@@ -358,6 +554,10 @@ class LyricShareHelper(private val activity: Activity) {
 
         try {
             for (fi in 0 until totalFrames) {
+                if (fi % 4 == 0) {
+                    val pct = 0.06 + (fi.toDouble() / totalFrames.toDouble()) * 0.82
+                    notifyProgress(pct, "Rendering karaoke frames…")
+                }
                 val tSec = fi.toFloat() / fps.toFloat()
                 val songMs = startMs + ((fi.toLong() * 1000L) / fps.toLong())
                 val canvas = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -366,6 +566,13 @@ class LyricShareHelper(private val activity: Activity) {
                     inputSurface.lockCanvas(null)
                 }
                 try {
+                    val frameBgBmp = if (bgMode == "animated_cover" && animFrames.isNotEmpty() && animDurMs > 0L) {
+                        val loopMs = (fi.toLong() * 1000L / fps.toLong()) % animDurMs
+                        val fIdx = ((loopMs * animFrames.size) / animDurMs).toInt().coerceIn(0, animFrames.size - 1)
+                        animFrames[fIdx]
+                    } else {
+                        bgBmp
+                    }
                     drawKaraokeFrame(
                         canvas = canvas,
                         w = width.toFloat(),
@@ -376,7 +583,7 @@ class LyricShareHelper(private val activity: Activity) {
                         artist = artist,
                         lines = lines,
                         coverBmp = coverBmp,
-                        bgBmp = bgBmp,
+                        bgBmp = frameBgBmp,
                         style = style,
                         bgMode = bgMode,
                         brightness = brightness,
@@ -390,33 +597,42 @@ class LyricShareHelper(private val activity: Activity) {
                 drainEncoder(false)
             }
             drainEncoder(true)
+            notifyProgress(0.92, "Syncing audio track…")
 
-            // Mux synced audio slice [startMs..endMs]
+            // Mux synced audio slice [audioStartMs..audioStartMs+durationMs] with exact millisecond alignment to video t=0
             if (muxerStarted && audioTrack >= 0 && audioExtractor != null) {
-                val ex = audioExtractor!!
-                val startUs = startMs * 1000L
-                val endUs = (startMs + durationMs) * 1000L
-                ex.seekTo(startUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                val ex = audioExtractor
+                val startUs = audioStartMs * 1000L
+                val endUs = (audioStartMs + durationMs) * 1000L
+                ex.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                while (true) {
+                    val st = ex.sampleTime
+                    if (st < 0L || st >= startUs) break
+                    if (!ex.advance()) break
+                }
                 val buf = ByteBuffer.allocate(256 * 1024)
                 val aInfo = MediaCodec.BufferInfo()
-                var baseUs = -1L
+                var lastPtsUs = -1L
                 while (true) {
                     buf.clear()
                     val sz = ex.readSampleData(buf, 0)
                     if (sz < 0) break
                     val sampleUs = ex.sampleTime
-                    if (sampleUs > endUs) break
-                    if (sampleUs >= startUs - 50_000L) {
-                        if (baseUs < 0L) baseUs = sampleUs
+                    if (sampleUs < 0L || sampleUs >= endUs) break
+                    if (sampleUs >= startUs) {
+                        var ptsUs = sampleUs - startUs
+                        if (ptsUs <= lastPtsUs) ptsUs = lastPtsUs + 1L
+                        lastPtsUs = ptsUs
                         aInfo.offset = 0
                         aInfo.size = sz
-                        aInfo.presentationTimeUs = max(0L, sampleUs - baseUs)
+                        aInfo.presentationTimeUs = ptsUs
                         aInfo.flags = ex.sampleFlags
                         muxer.writeSampleData(audioTrack, buf, aInfo)
                     }
-                    ex.advance()
+                    if (!ex.advance()) break
                 }
             }
+            notifyProgress(1.0, "Ready!")
         } finally {
             try { encoder.stop() } catch (_: Throwable) {}
             try { encoder.release() } catch (_: Throwable) {}
@@ -424,8 +640,11 @@ class LyricShareHelper(private val activity: Activity) {
             try { if (muxerStarted) muxer.stop() } catch (_: Throwable) {}
             try { muxer.release() } catch (_: Throwable) {}
             try { audioExtractor?.release() } catch (_: Throwable) {}
+            try { tempAudioFile?.delete() } catch (_: Throwable) {}
             coverBmp?.recycle()
-            if (bgBmp != null && bgBmp != coverBmp) bgBmp.recycle()
+            for (f in animFrames) f.recycle()
+            if (rawBgBmp != null && rawBgBmp != coverBmp) rawBgBmp.recycle()
+            if (bgBmp != null && bgBmp != coverBmp && bgBmp != rawBgBmp) bgBmp.recycle()
         }
 
         return outFile.absolutePath
@@ -483,57 +702,66 @@ class LyricShareHelper(private val activity: Activity) {
                 gy += step
             }
         } else if (bgBmp != null) {
-            // Flowing warped cover art or custom image
-            val zoom = if (bgMode == "flowing") 1.32f + 0.06f * sin(tSec * 0.9f) else 1.08f
-            val dx = if (bgMode == "flowing") sin(tSec * 0.7f) * 34f * sc else 0f
-            val dy = if (bgMode == "flowing") cos(tSec * 0.55f) * 34f * sc else 0f
+            // Flowing warped cover art (blurred & swirling) vs Moving Cover / Custom Photo (sharp center-crop)
+            val isFlow = bgMode == "flowing"
+            val zoom = if (isFlow) 1.56f + 0.08f * sin(tSec * 1.1f) else 1.02f
+            val dx = if (isFlow) sin(tSec * 0.9f) * 58f * sc else 0f
+            val dy = if (isFlow) cos(tSec * 0.72f) * 58f * sc else 0f
+            val rotDeg = if (isFlow) sin(tSec * 0.55f) * 9.0f else 0f
             val scale = max(w / bgBmp.width, h / bgBmp.height) * zoom
             val dw = bgBmp.width * scale
             val dh = bgBmp.height * scale
             val left = (w - dw) * 0.5f + dx
             val top = (h - dh) * 0.5f + dy
             val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            canvas.save()
+            if (isFlow) canvas.rotate(rotDeg, w * 0.5f, h * 0.5f)
             canvas.drawBitmap(bgBmp, null, RectF(left, top, left + dw, top + dh), bmpPaint)
-            // Soft ambient accent wash
-            paint.shader = RadialGradient(
-                w * 0.5f, h * 0.45f, w * 0.9f,
-                intArrayOf(
-                    Color.argb(55, Color.red(accentArgb), Color.green(accentArgb), Color.blue(accentArgb)),
-                    Color.argb(145, 8, 10, 16)
-                ),
-                floatArrayOf(0f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawRect(0f, 0f, w, h, paint)
-            paint.shader = null
+            canvas.restore()
+            if (isFlow) {
+                // Soft drifting ambient accent wash for Flowing Cover
+                val acx = w * 0.5f + cos(tSec * 0.85f) * w * 0.24f
+                val acy = h * 0.45f + sin(tSec * 0.7f) * h * 0.18f
+                paint.shader = RadialGradient(
+                    acx, acy, w * 0.92f,
+                    intArrayOf(
+                        Color.argb(72, Color.red(accentArgb), Color.green(accentArgb), Color.blue(accentArgb)),
+                        Color.argb(110, 8, 10, 16)
+                    ),
+                    floatArrayOf(0f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(0f, 0f, w, h, paint)
+                paint.shader = null
+            }
         }
 
-        // Brightness / legibility dim veil
-        val dimAlpha = ((1f - brightness * 0.85f) * 235f).toInt().coerceIn(30, 215)
+        // Brightness / legibility dim veil (exact match to Flutter preview)
+        val dimAlpha = ((1f - brightness * 0.85f) * 255f).toInt().coerceIn(25, 210)
         canvas.drawColor(Color.argb(dimAlpha, 7, 9, 14))
 
-        // 2. Layout Container (Liquid Card vs Cinematic Full vs Studio)
-        val padX = if (style == "liquid_card") 56f * sc else 52f * sc
-        val cardLeft = if (style == "liquid_card") 34f * sc else 0f
-        val cardRight = if (style == "liquid_card") w - 34f * sc else w
-        val cardTop = if (style == "liquid_card") h * 0.14f else h * 0.12f
-        val cardBottom = if (style == "liquid_card") h * 0.86f else h * 0.88f
+        // 2. Layout Container — exact 1:1 proportions with Flutter preview!
+        val cardLeft = if (style == "liquid_card") 38f * sc else 0f
+        val cardRight = if (style == "liquid_card") w - 38f * sc else w
+        val cardTop = if (style == "liquid_card") 44f * sc else 0f
+        val cardBottom = if (style == "liquid_card") h - 44f * sc else h
+        val padX = if (style == "liquid_card") cardLeft + 40f * sc else 48f * sc
 
         if (style == "liquid_card") {
             val rect = RectF(cardLeft, cardTop, cardRight, cardBottom)
-            val cardAlpha = if (liquidGlass) 142 else 226
-            paint.color = Color.argb(cardAlpha, 16, 20, 30)
-            canvas.drawRoundRect(rect, 34f * sc, 34f * sc, paint)
+            val cardAlpha = if (liquidGlass) 142 else 224
+            paint.color = Color.argb(cardAlpha, 16, 20, 31)
+            canvas.drawRoundRect(rect, 44f * sc, 44f * sc, paint)
             paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 1.8f * sc
-            paint.color = Color.argb(if (liquidGlass) 62 else 36, 255, 255, 255)
-            canvas.drawRoundRect(rect, 34f * sc, 34f * sc, paint)
+            paint.strokeWidth = 2.0f * sc
+            paint.color = Color.argb(if (liquidGlass) 58 else 26, 255, 255, 255)
+            canvas.drawRoundRect(rect, 44f * sc, 44f * sc, paint)
             paint.style = Paint.Style.FILL
         }
 
         // 3. Header: Album cover + Title & Artist
-        val headerY = cardTop + 42f * sc
-        val artSz = 78f * sc
+        val headerY = cardTop + 44f * sc
+        val artSz = 88f * sc
         if (coverBmp != null) {
             val artRect = RectF(padX, headerY, padX + artSz, headerY + artSz)
             canvas.save()
@@ -556,11 +784,48 @@ class LyricShareHelper(private val activity: Activity) {
         canvas.drawText(ellipsize(title, titlePaint, cardRight - tx - 26f * sc), tx, headerY + 34f * sc, titlePaint)
         canvas.drawText(ellipsize(artist, artistPaint, cardRight - tx - 26f * sc), tx, headerY + 64f * sc, artistPaint)
 
-        // 4. Karaoke Lyrics Block (word-by-word or line-by-line synced to songMs!)
+        // 4. Karaoke Lyrics Block — fixed in place, evenly spaced across full card height (1:1 with preview!)
         val maxTextW = (cardRight - padX * 2f).toInt().coerceAtLeast(200)
-        val lineFontSize = (if (lines.size <= 3) 40f else if (lines.size <= 4) 35f else 30f) * sc
-        val subFontSize = 19f * sc
-        var curY = headerY + artSz + 58f * sc
+        val lineFontSize = (if (lines.size <= 2) 54f else if (lines.size == 3) 48f else if (lines.size == 4) 44f else 37f) * sc
+        val subFontSize = 23f * sc
+        val boldTypeface = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Typeface.create(Typeface.SANS_SERIF, 800, false)
+        } else {
+            Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        }
+        val measurePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = lineFontSize
+            typeface = boldTypeface
+            letterSpacing = -0.02f
+        }
+        val subMeasurePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = subFontSize
+        }
+        val itemHeights = FloatArray(lines.size)
+        var totalTextH = 0f
+        for (idx in lines.indices) {
+            val line = lines[idx]
+            val lay = StaticLayout.Builder.obtain(line.text, 0, line.text.length, measurePaint, maxTextW)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(4f * sc, 1.16f)
+                .build()
+            var hItem = lay.height.toFloat()
+            if (line.sub != null) {
+                val sl = StaticLayout.Builder.obtain(line.sub, 0, line.sub.length, subMeasurePaint, maxTextW).build()
+                hItem += sl.height + 6f * sc
+            }
+            itemHeights[idx] = hItem
+            totalTextH += hItem
+        }
+        val areaTop = headerY + artSz + 36f * sc
+        val areaBottom = cardBottom - 104f * sc
+        val availH = max(0f, areaBottom - areaTop)
+        // MainAxisAlignment.spaceEvenly: equal gap above first, between every line, and below last!
+        val evenGap = if (lines.isNotEmpty()) max(12f * sc, (availH - totalTextH) / (lines.size + 1).toFloat()) else 0f
+        var curY = areaTop + evenGap
+
+        canvas.save()
+        canvas.clipRect(cardLeft, areaTop - 10f * sc, cardRight, areaBottom + 10f * sc)
 
         for (line in lines) {
             val isActive = songMs >= line.startMs && songMs <= line.endMs
@@ -568,75 +833,31 @@ class LyricShareHelper(private val activity: Activity) {
 
             val lp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 textSize = lineFontSize
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                typeface = boldTypeface
+                letterSpacing = -0.02f
                 color = when {
                     isActive -> Color.WHITE
-                    isPast -> Color.argb(195, 248, 250, 252)
+                    isPast -> Color.argb(215, 248, 250, 252)
                     else -> Color.argb(95, 235, 240, 252)
                 }
             }
 
             if (isActive) {
-                // Smooth left-to-right karaoke fill-up sweep matching SmoothKaraokeLine in the music player
-                val frac: Float = if (line.words.isNotEmpty()) {
-                    var litChars = 0f
-                    var totalChars = 0f
-                    for (w in line.words) {
-                        val len = max(1, w.text.length).toFloat()
-                        totalChars += len
-                        if (songMs >= w.endMs) {
-                            litChars += len
-                        } else if (songMs > w.startMs) {
-                            val wp = (songMs - w.startMs).toFloat() / max(1L, w.endMs - w.startMs).toFloat()
-                            litChars += len * wp.coerceIn(0f, 1f)
-                        }
-                    }
-                    (litChars / max(1f, totalChars)).coerceIn(0f, 1f)
-                } else {
-                    ((songMs - line.startMs).toFloat() / max(1L, line.endMs - line.startMs).toFloat()).coerceIn(0f, 1f)
-                }
-
+                // Desktop Cadenza wavy per-letter rise + held-note swell + feathered left-to-right fill!
                 val layoutFull = StaticLayout.Builder.obtain(line.text, 0, line.text.length, lp, maxTextW)
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setLineSpacing(4f * sc, 1.12f)
+                    .setLineSpacing(4f * sc, 1.16f)
                     .build()
-
-                val lineCount = layoutFull.lineCount.coerceAtLeast(1)
-                val lineProg = frac * lineCount
-
-                canvas.save()
-                canvas.translate(padX, curY)
-                // Draw each visual wrapped line with a smooth left-to-right feathered LinearGradient fill!
-                for (rowIdx in 0 until lineCount) {
-                    val rStart = layoutFull.getLineStart(rowIdx)
-                    val rEnd = layoutFull.getLineEnd(rowIdx)
-                    val rText = line.text.substring(rStart, rEnd).trimEnd('\n')
-                    val rTop = layoutFull.getLineTop(rowIdx).toFloat()
-                    val rBase = layoutFull.getLineBaseline(rowIdx).toFloat()
-                    val rW = layoutFull.getLineWidth(rowIdx).coerceAtLeast(1f)
-                    val rowFill = (lineProg - rowIdx).coerceIn(0f, 1f)
-
-                    val rowPaint = TextPaint(lp).apply {
-                        if (rowFill <= 0.001f) {
-                            color = Color.argb(95, 240, 244, 252)
-                        } else if (rowFill >= 0.999f) {
-                            color = Color.WHITE
-                            setShadowLayer(12f * sc, 0f, 0f, accentArgb)
-                        } else {
-                            val edge = rowFill
-                            val feather = 0.08f
-                            shader = LinearGradient(
-                                0f, rTop, rW, rTop,
-                                intArrayOf(Color.WHITE, Color.WHITE, Color.argb(95, 240, 244, 252)),
-                                floatArrayOf(0f, (edge - feather).coerceIn(0f, 1f), (edge + feather).coerceIn(0f, 1f)),
-                                Shader.TileMode.CLAMP
-                            )
-                            setShadowLayer(10f * sc, 0f, 0f, accentArgb)
-                        }
-                    }
-                    canvas.drawText(rText, 0f, rBase, rowPaint)
-                }
-                canvas.restore()
+                drawWavyKaraokeLine(
+                    canvas = canvas,
+                    layout = layoutFull,
+                    line = line,
+                    lp = lp,
+                    padX = padX,
+                    curY = curY,
+                    songMs = songMs,
+                    sc = sc
+                )
                 curY += layoutFull.height + 10f * sc
             } else {
                 val layout = StaticLayout.Builder.obtain(line.text, 0, line.text.length, lp, maxTextW)
@@ -660,10 +881,11 @@ class LyricShareHelper(private val activity: Activity) {
                 canvas.translate(padX, curY - 4f * sc)
                 subLayout.draw(canvas)
                 canvas.restore()
-                curY += subLayout.height + 8f * sc
+                curY += subLayout.height + 6f * sc
             }
-            curY += 12f * sc
+            curY += evenGap - 10f * sc
         }
+        canvas.restore()
 
         // 5. Footer: Authentic Cadenza open 270° resonance arc + 3 waveform bars + "Cadenza"
         val footY = cardBottom - 54f * sc
@@ -674,6 +896,191 @@ class LyricShareHelper(private val activity: Activity) {
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
         canvas.drawText("Cadenza", padX + 42f * sc, footY + 7f * sc, brandPaint)
+    }
+
+    private fun smoothstep(t: Float): Float {
+        val c = t.coerceIn(0f, 1f)
+        return c * c * (3f - 2f * c)
+    }
+
+    private fun noteEnvelope(startSec: Float, endSec: Float, nowSec: Float, attack: Float, release: Float): Float {
+        if (endSec <= startSec || nowSec < startSec || nowSec > endSec) return 0f
+        val p = (nowSec - startSec) / (endSec - startSec)
+        val a = if (attack > 0f) p / attack else 1f
+        val r = if (release > 0f) (1f - p) / release else 1f
+        return smoothstep(min(a, r).coerceIn(0f, 1f))
+    }
+
+    private data class MappedWord(
+        val startChar: Int,
+        val endChar: Int,
+        val letters: Int,
+        val startSec: Float,
+        val endSec: Float,
+        val hold: Float,
+        val glideSpace: Boolean
+    )
+
+    private fun buildEffectiveWords(line: LineItem): List<MappedWord> {
+        val rawWords: List<WordItem> = if (line.words.isNotEmpty()) {
+            line.words
+        } else {
+            val parts = line.text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (parts.isEmpty()) emptyList() else {
+                val weights = parts.map { it.length.coerceIn(1, 40).toFloat() }
+                val totalW = weights.sum().coerceAtLeast(1f)
+                val span = (line.endMs - line.startMs).coerceIn(450L, 9000L).toFloat()
+                var cur = line.startMs.toFloat()
+                parts.mapIndexed { idx, w ->
+                    val dur = span * (weights[idx] / totalW)
+                    val s = cur.toLong()
+                    cur += dur
+                    val e = cur.toLong()
+                    WordItem(w, s, e)
+                }
+            }
+        }
+        val out = ArrayList<MappedWord>(rawWords.size)
+        var cursor = 0
+        for (i in rawWords.indices) {
+            val w = rawWords[i]
+            val clean = w.text.trim()
+            if (clean.isEmpty()) continue
+            val found = line.text.indexOf(clean, cursor)
+            val sIdx = if (found >= 0) found else cursor.coerceIn(0, line.text.length)
+            val eIdx = (sIdx + clean.length).coerceIn(sIdx, line.text.length)
+            cursor = eIdx
+            val sSec = w.startMs / 1000f
+            val eSec = max(sSec + 0.06f, w.endMs / 1000f)
+            val nextStart = if (i + 1 < rawWords.size) rawWords[i + 1].startMs / 1000f else eSec + 1f
+            val secPerChar = (eSec - sSec) / max(1, clean.length).toFloat()
+            val hold = smoothstep((secPerChar - 0.10f) / (0.34f - 0.10f))
+            out.add(
+                MappedWord(
+                    startChar = sIdx,
+                    endChar = eIdx,
+                    letters = max(1, eIdx - sIdx),
+                    startSec = sSec,
+                    endSec = eSec,
+                    hold = hold,
+                    glideSpace = (nextStart - eSec) <= 0.03f
+                )
+            )
+        }
+        return out
+    }
+
+    private fun drawWavyKaraokeLine(
+        canvas: Canvas,
+        layout: StaticLayout,
+        line: LineItem,
+        lp: TextPaint,
+        padX: Float,
+        curY: Float,
+        songMs: Long,
+        sc: Float
+    ) {
+        val words = buildEffectiveWords(line)
+        val nowSec = songMs / 1000f
+        val fontSize = lp.textSize
+        val soft = 0.60f
+        val dropEm = 0.094f
+        val heldZoom = 0.075f
+        val heldLiftEm = 0.08f
+        val unsungColor = Color.argb(108, 255, 255, 255)
+
+        canvas.save()
+        canvas.translate(padX, curY)
+
+        for (w in words) {
+            val rawP = ((nowSec - w.startSec) / max(0.01f, w.endSec - w.startSec)).coerceIn(0f, 1f)
+            val p = if (w.glideSpace && w.letters > 0) {
+                ((rawP * (w.letters + 0.40f)) / w.letters).coerceIn(0f, 1f)
+            } else {
+                rawP
+            }
+            val head = -soft + p * (w.letters + 2f * soft)
+            val wordRise = (p / 0.85f).coerceIn(0f, 1f)
+            val swellEnv = if (w.hold > 0f) w.hold * noteEnvelope(w.startSec, w.endSec, nowSec, 0.20f, 0.12f) else 0f
+            val glowEnv = if (w.hold > 0f) w.hold * noteEnvelope(w.startSec, w.endSec, nowSec, 0.35f, 0.30f) else 0f
+
+            var meanSwell = 0f
+            if (swellEnv > 0.002f) {
+                for (c in 0 until w.letters) {
+                    meanSwell += swellEnv * smoothstep(((head - c + 0.35f) / 1.40f).coerceIn(0f, 1f))
+                }
+                meanSwell /= w.letters.toFloat()
+            }
+
+            // Compute laid horizontal center of the word
+            val startRow = layout.getLineForOffset(w.startChar.coerceIn(0, max(0, line.text.length - 1)))
+            val wordLeft = layout.getPrimaryHorizontal(w.startChar.coerceIn(0, line.text.length))
+            val wordRight = if (w.endChar <= layout.getLineEnd(startRow)) {
+                layout.getPrimaryHorizontal(w.endChar.coerceIn(0, line.text.length))
+            } else {
+                wordLeft + lp.measureText(line.text, w.startChar, w.endChar)
+            }
+            val wordCenterX = (wordLeft + wordRight) * 0.5f
+
+            for (c in 0 until w.letters) {
+                val charIdx = w.startChar + c
+                if (charIdx >= line.text.length) break
+                val ch = line.text.substring(charIdx, charIdx + 1)
+                val rowIdx = layout.getLineForOffset(charIdx)
+                val gx = layout.getPrimaryHorizontal(charIdx)
+                val gw = lp.measureText(ch).coerceAtLeast(1f)
+                val baseY = layout.getLineBaseline(rowIdx).toFloat()
+                val topY = layout.getLineTop(rowIdx).toFloat()
+
+                val lit = ((head + soft - c) / (2f * soft)).coerceIn(0f, 1f)
+                val litEnd = ((head + soft - (c + 1f)) / (2f * soft)).coerceIn(0f, 1f)
+                val letterRise = ((head - c + 0.50f) / 2.50f).coerceIn(0f, 1f)
+                val rise = smoothstep(wordRise * 0.45f + letterRise * 0.55f)
+                val rawSwell = swellEnv * smoothstep(((head - c + 0.35f) / 1.40f).coerceIn(0f, 1f))
+                val swell = if (rawSwell < 0.002f) 0f else rawSwell
+
+                val scale = 1f + heldZoom * swell
+                val gCenterX = gx + gw * 0.5f
+                val dx = (gCenterX - wordCenterX) * heldZoom * meanSwell
+                val dy = dropEm * fontSize * (1f - rise) - heldLiftEm * fontSize * swell
+
+                val glowAlpha = ((lit * (if (litEnd < 0.99f) 0.44f else 0.16f) + glowEnv * 0.42f) * 255f)
+                    .toInt().coerceIn(0, 200)
+
+                val cp = TextPaint(lp)
+                if (lit <= 0.001f) {
+                    cp.color = unsungColor
+                } else if (lit >= 0.999f && litEnd >= 0.999f) {
+                    cp.color = Color.WHITE
+                    if (glowAlpha > 14) {
+                        cp.setShadowLayer((8f + glowEnv * 12f) * sc, 0f, 0f, Color.argb(glowAlpha, 255, 255, 255))
+                    }
+                } else {
+                    val stopA = (head - soft - c).coerceIn(0f, 1f)
+                    val stopB = (head + soft - c).coerceIn(stopA, 1f)
+                    cp.shader = LinearGradient(
+                        0f, topY, gw, topY,
+                        intArrayOf(Color.WHITE, Color.WHITE, unsungColor, unsungColor),
+                        floatArrayOf(0f, stopA, stopB, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                    if (glowAlpha > 14) {
+                        cp.setShadowLayer((11f + glowEnv * 10f) * sc, 0f, 0f, Color.argb(glowAlpha, 255, 255, 255))
+                    }
+                }
+
+                canvas.save()
+                val pivotX = gx + gw * 0.5f + dx
+                val pivotY = baseY - fontSize * 0.32f + dy
+                canvas.translate(pivotX, pivotY)
+                if (kotlin.math.abs(scale - 1f) > 0.001f) {
+                    canvas.scale(scale, scale)
+                }
+                canvas.drawText(ch, -gw * 0.5f, fontSize * 0.32f, cp)
+                canvas.restore()
+            }
+        }
+        canvas.restore()
     }
 
     private fun drawCadenzaMark(canvas: Canvas, cx: Float, cy: Float, r: Float, accentArgb: Int) {

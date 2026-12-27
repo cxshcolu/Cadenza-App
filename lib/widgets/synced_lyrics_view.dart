@@ -155,6 +155,199 @@ List<LyricWord> effectiveWordSpans(LyricLine line, Duration lineEnd) {
   return out;
 }
 
+const double _kDropEm = 0.094;
+const double _kRiseDoneAt = 0.85;
+const double _kLetterShare = 0.55;
+const double _kLetterLead = 0.50;
+const double _kLetterSpan = 2.50;
+const double _kSoft = 0.60;
+const double _kFastSecPerChar = 0.10;
+const double _kSlowSecPerChar = 0.34;
+const double _kHeldZoom = 0.075;
+const double _kHeldLiftEm = 0.08;
+const double _kUnsungAlpha = 0.42;
+
+double _heldWeight(double startSec, double endSec, String word) {
+  final span = (endSec - startSec).clamp(0.0, 30.0);
+  var wLen = 0;
+  for (final u in word.runes) {
+    final isSyl = (u >= 0x3040 && u <= 0x30FF) ||
+        (u >= 0x4E00 && u <= 0x9FFF) ||
+        (u >= 0x3400 && u <= 0x4DBF) ||
+        (u >= 0xAC00 && u <= 0xD7AF);
+    wLen += isSyl ? 3 : 1;
+  }
+  final secPerChar = span / math.max(1, wLen);
+  return _smoothstep((secPerChar - _kFastSecPerChar) / (_kSlowSecPerChar - _kFastSecPerChar));
+}
+
+double _noteEnvelope(double startSec, double endSec, double nowSec, double attack, double release) {
+  if (endSec <= startSec || nowSec < startSec || nowSec > endSec) return 0.0;
+  final p = (nowSec - startSec) / (endSec - startSec);
+  final a = attack > 0 ? p / attack : 1.0;
+  final r = release > 0 ? (1.0 - p) / release : 1.0;
+  return _smoothstep(math.min(a, r).clamp(0.0, 1.0));
+}
+
+class _MappedWord {
+  final int startChar;
+  final int endChar;
+  final int letters;
+  final double startSec;
+  final double endSec;
+  final double hold;
+  final bool glideSpace;
+
+  const _MappedWord({
+    required this.startChar,
+    required this.endChar,
+    required this.letters,
+    required this.startSec,
+    required this.endSec,
+    required this.hold,
+    required this.glideSpace,
+  });
+}
+
+List<_MappedWord> _mapWordsToText(String fullText, List<LyricWord> spans) {
+  final out = <_MappedWord>[];
+  var cursor = 0;
+  for (var i = 0; i < spans.length; i++) {
+    final w = spans[i];
+    final clean = w.text.trim();
+    if (clean.isEmpty) continue;
+    final found = fullText.indexOf(clean, cursor);
+    final startIdx = found >= 0 ? found : cursor.clamp(0, fullText.length);
+    final endIdx = (startIdx + clean.length).clamp(startIdx, fullText.length);
+    cursor = endIdx;
+    final startSec = w.start.inMilliseconds / 1000.0;
+    final endSec = math.max(startSec + 0.06, w.end.inMilliseconds / 1000.0);
+    final nextStart = i + 1 < spans.length ? spans[i + 1].start.inMilliseconds / 1000.0 : endSec + 1.0;
+    out.add(_MappedWord(
+      startChar: startIdx,
+      endChar: endIdx,
+      letters: math.max(1, endIdx - startIdx),
+      startSec: startSec,
+      endSec: endSec,
+      hold: _heldWeight(startSec, endSec, clean),
+      glideSpace: (nextStart - endSec) <= 0.03,
+    ));
+  }
+  return out;
+}
+
+class _CachedGlyph {
+  final String ch;
+  final double left;
+  final double top;
+  final double width;
+  final double height;
+  final TextPainter unsungTp;
+  final TextPainter sungTp;
+
+  const _CachedGlyph({
+    required this.ch,
+    required this.left,
+    required this.top,
+    required this.width,
+    required this.height,
+    required this.unsungTp,
+    required this.sungTp,
+  });
+}
+
+class _LineLayoutCache {
+  final String key;
+  final double height;
+  final List<_CachedGlyph?> glyphs;
+  final Map<int, double> wordCenterX;
+
+  const _LineLayoutCache({
+    required this.key,
+    required this.height,
+    required this.glyphs,
+    required this.wordCenterX,
+  });
+}
+
+final Map<String, _LineLayoutCache> _karaokeLayoutCache = {};
+
+_LineLayoutCache _getOrBuildLayoutCache({
+  required String text,
+  required TextStyle style,
+  required TextAlign textAlign,
+  required double maxWidth,
+  required int? maxLines,
+  required List<_MappedWord> words,
+}) {
+  final key = '$text|${style.fontSize?.toStringAsFixed(2)}|${maxWidth.toStringAsFixed(1)}|$textAlign|$maxLines';
+  final hit = _karaokeLayoutCache[key];
+  if (hit != null) return hit;
+
+  if (_karaokeLayoutCache.length > 96) {
+    _karaokeLayoutCache.clear();
+  }
+
+  final fullTp = TextPainter(
+    text: TextSpan(text: text, style: style),
+    textAlign: textAlign,
+    textDirection: TextDirection.ltr,
+    maxLines: maxLines,
+  )..layout(maxWidth: maxWidth);
+
+  final unsungStyle = style.copyWith(color: Colors.white.withValues(alpha: _kUnsungAlpha));
+  final sungStyle = style.copyWith(color: Colors.white);
+
+  final glyphs = List<_CachedGlyph?>.filled(text.length, null);
+  final wordCenterX = <int, double>{};
+
+  for (var wi = 0; wi < words.length; wi++) {
+    final w = words[wi];
+    final wordBoxes = fullTp.getBoxesForSelection(
+      TextSelection(baseOffset: w.startChar, extentOffset: w.endChar),
+    );
+    if (wordBoxes.isNotEmpty) {
+      wordCenterX[wi] = (wordBoxes.first.left + wordBoxes.last.right) * 0.5;
+    }
+    for (var c = 0; c < w.letters; c++) {
+      final charIdx = w.startChar + c;
+      if (charIdx >= text.length) break;
+      final boxes = fullTp.getBoxesForSelection(
+        TextSelection(baseOffset: charIdx, extentOffset: charIdx + 1),
+      );
+      if (boxes.isEmpty) continue;
+      final box = boxes.first;
+      final ch = text[charIdx];
+      final uTp = TextPainter(
+        text: TextSpan(text: ch, style: unsungStyle),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      final sTp = TextPainter(
+        text: TextSpan(text: ch, style: sungStyle),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      glyphs[charIdx] = _CachedGlyph(
+        ch: ch,
+        left: box.left,
+        top: box.top,
+        width: (box.right - box.left).clamp(1.0, 200.0),
+        height: (box.bottom - box.top).clamp(1.0, 200.0),
+        unsungTp: uTp,
+        sungTp: sTp,
+      );
+    }
+  }
+
+  final built = _LineLayoutCache(
+    key: key,
+    height: fullTp.height,
+    glyphs: glyphs,
+    wordCenterX: wordCenterX,
+  );
+  _karaokeLayoutCache[key] = built;
+  return built;
+}
+
 class SmoothKaraokeLine extends StatelessWidget {
   final LyricLine line;
   final Duration lineEnd;
@@ -179,100 +372,200 @@ class SmoothKaraokeLine extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final fullText = line.text;
     final spans = effectiveWordSpans(line, lineEnd);
-    if (spans.isEmpty) {
-      return Text(
-        line.text,
-        textAlign: textAlign,
-        maxLines: maxLines,
-        overflow: maxLines != null ? TextOverflow.ellipsis : null,
-        style: TextStyle(
-          fontSize: fontSize,
-          fontWeight: FontWeight.w800,
-          height: 1.26,
-          letterSpacing: -0.35,
-          color: Colors.white,
-        ),
-      );
-    }
-
-    final posMs = position.inMilliseconds.toDouble();
-    final wrapAlign = switch (textAlign) {
-      TextAlign.center => WrapAlignment.center,
-      TextAlign.right || TextAlign.end => WrapAlignment.end,
-      _ => WrapAlignment.start,
-    };
-
-    return Wrap(
-      alignment: wrapAlign,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        for (final w in spans) _buildFillingWord(w, posMs),
-      ],
-    );
-  }
-
-  Widget _buildFillingWord(LyricWord w, double posMs) {
-    final startMs = w.start.inMilliseconds.toDouble();
-    final endMs = w.end.inMilliseconds.toDouble();
-    final durMs = (endMs - startMs).clamp(65.0, 8000.0);
-    final rawP = ((posMs - startMs) / durMs).clamp(0.0, 1.0);
-    // Smoothstep lift as the sweep passes over the word
-    final lift = rawP * rawP * (3.0 - 2.0 * rawP);
-    final isFilling = rawP > 0.0 && rawP < 1.0;
-
-    // Soft feathered sweep edge gliding from left (-0.16) to right (1.16)
-    final sweep = -0.16 + rawP * 1.32;
-    final stopA = (sweep - 0.14).clamp(0.0, 1.0);
-    final stopB = (sweep + 0.14).clamp(0.0, 1.0);
-
-    final textStyle = TextStyle(
+    final baseStyle = TextStyle(
       fontSize: fontSize,
       fontWeight: FontWeight.w800,
       height: 1.26,
       letterSpacing: -0.35,
       color: Colors.white,
-      shadows: bloom && rawP > 0.02
-          ? [
-              Shadow(
-                color: Colors.white.withValues(alpha: isFilling ? 0.42 : 0.18),
-                blurRadius: isFilling ? 14 : 7,
-              ),
-            ]
-          : null,
     );
 
-    final Widget filled;
-    if (rawP <= 0.001) {
-      filled = Text(
-        w.text,
-        style: textStyle.copyWith(color: Colors.white.withValues(alpha: 0.34)),
-      );
-    } else if (rawP >= 0.999) {
-      filled = Text(w.text, style: textStyle);
-    } else {
-      filled = ShaderMask(
-        blendMode: BlendMode.srcIn,
-        shaderCallback: (bounds) => LinearGradient(
-          begin: Alignment.centerLeft,
-          end: Alignment.centerRight,
-          colors: [
-            Colors.white,
-            Colors.white,
-            Colors.white.withValues(alpha: 0.34),
-            Colors.white.withValues(alpha: 0.34),
-          ],
-          stops: [0.0, stopA, stopB, 1.0],
-        ).createShader(bounds),
-        child: Text(w.text, style: textStyle),
+    if (spans.isEmpty || fullText.isEmpty) {
+      return Text(
+        fullText,
+        textAlign: textAlign,
+        maxLines: maxLines,
+        overflow: maxLines != null ? TextOverflow.ellipsis : null,
+        style: baseStyle,
       );
     }
 
-    return Transform.translate(
-      offset: Offset(0, -1.8 * lift),
-      child: filled,
+    final mapped = _mapWordsToText(fullText, spans);
+    final nowSec = position.inMilliseconds / 1000.0;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final maxW = constraints.maxWidth.isFinite ? constraints.maxWidth : 300.0;
+        final cache = _getOrBuildLayoutCache(
+          text: fullText,
+          style: baseStyle,
+          textAlign: textAlign,
+          maxWidth: maxW,
+          maxLines: maxLines,
+          words: mapped,
+        );
+
+        return SizedBox(
+          width: maxW,
+          height: cache.height,
+          child: CustomPaint(
+            painter: _WavyKaraokePainter(
+              cache: cache,
+              style: baseStyle,
+              words: mapped,
+              nowSec: nowSec,
+              bloom: bloom,
+            ),
+          ),
+        );
+      },
     );
   }
+}
+
+class _WavyKaraokePainter extends CustomPainter {
+  final _LineLayoutCache cache;
+  final TextStyle style;
+  final List<_MappedWord> words;
+  final double nowSec;
+  final bool bloom;
+
+  const _WavyKaraokePainter({
+    required this.cache,
+    required this.style,
+    required this.words,
+    required this.nowSec,
+    required this.bloom,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final fontSize = style.fontSize ?? 22.0;
+
+    for (var wi = 0; wi < words.length; wi++) {
+      final w = words[wi];
+      final rawP = ((nowSec - w.startSec) / math.max(0.01, w.endSec - w.startSec)).clamp(0.0, 1.0);
+      final p = (w.glideSpace && w.letters > 0)
+          ? ((rawP * (w.letters + 0.40)) / w.letters).clamp(0.0, 1.0)
+          : rawP;
+      final head = -_kSoft + p * (w.letters + 2.0 * _kSoft);
+      final wordRise = (p / _kRiseDoneAt).clamp(0.0, 1.0);
+      final swellEnv = w.hold > 0.0
+          ? w.hold * _noteEnvelope(w.startSec, w.endSec, nowSec, 0.20, 0.12)
+          : 0.0;
+      final glowEnv = w.hold > 0.0
+          ? w.hold * _noteEnvelope(w.startSec, w.endSec, nowSec, 0.35, 0.30)
+          : 0.0;
+
+      final wordCenterX = cache.wordCenterX[wi] ?? 0.0;
+
+      double meanSwell = 0.0;
+      if (swellEnv > 0.002) {
+        for (var c = 0; c < w.letters; c++) {
+          meanSwell += swellEnv * _smoothstep(((head - c + 0.35) / 1.40).clamp(0.0, 1.0));
+        }
+        meanSwell /= w.letters;
+      }
+
+      for (var c = 0; c < w.letters; c++) {
+        final charIdx = w.startChar + c;
+        if (charIdx >= cache.glyphs.length) break;
+        final g = cache.glyphs[charIdx];
+        if (g == null) continue;
+
+        final lit = ((head + _kSoft - c) / (2.0 * _kSoft)).clamp(0.0, 1.0);
+        final litEnd = ((head + _kSoft - (c + 1.0)) / (2.0 * _kSoft)).clamp(0.0, 1.0);
+        final letterRise = ((head - c + _kLetterLead) / _kLetterSpan).clamp(0.0, 1.0);
+        final rise = _smoothstep(wordRise * (1.0 - _kLetterShare) + letterRise * _kLetterShare);
+        final rawSwell = swellEnv * _smoothstep(((head - c + 0.35) / 1.40).clamp(0.0, 1.0));
+        final swell = rawSwell < 0.002 ? 0.0 : rawSwell;
+
+        final scale = 1.0 + _kHeldZoom * swell;
+        final gCenterX = g.left + g.width * 0.5;
+        final dx = (gCenterX - wordCenterX) * _kHeldZoom * meanSwell;
+        final dy = _kDropEm * fontSize * (1.0 - rise) - _kHeldLiftEm * fontSize * swell;
+
+        final TextPainter ctp;
+        if (lit <= 0.001) {
+          ctp = g.unsungTp;
+        } else if (lit >= 0.999 && litEnd >= 0.999) {
+          if (bloom && glowEnv > 0.04) {
+            ctp = TextPainter(
+              text: TextSpan(
+                text: g.ch,
+                style: style.copyWith(
+                  color: Colors.white,
+                  shadows: [
+                    Shadow(
+                      color: Colors.white.withValues(alpha: (0.16 + glowEnv * 0.44).clamp(0.0, 0.78)),
+                      blurRadius: 8.0 + glowEnv * 12.0,
+                    ),
+                  ],
+                ),
+              ),
+              textDirection: TextDirection.ltr,
+            )..layout();
+          } else {
+            ctp = g.sungTp;
+          }
+        } else {
+          final stopA = (head - _kSoft - c).clamp(0.0, 1.0);
+          final stopB = (head + _kSoft - c).clamp(stopA, 1.0);
+          final gradPaint = Paint()
+            ..shader = LinearGradient(
+              begin: Alignment.centerLeft,
+              end: Alignment.centerRight,
+              colors: [
+                Colors.white,
+                Colors.white,
+                Colors.white.withValues(alpha: _kUnsungAlpha),
+                Colors.white.withValues(alpha: _kUnsungAlpha),
+              ],
+              stops: [0.0, stopA, stopB, 1.0],
+            ).createShader(Rect.fromLTWH(0, 0, g.width, g.height));
+          ctp = TextPainter(
+            text: TextSpan(
+              text: g.ch,
+              style: style.copyWith(
+                color: null,
+                foreground: gradPaint,
+                shadows: bloom
+                    ? [
+                        Shadow(
+                          color: Colors.white.withValues(alpha: (0.36 + glowEnv * 0.35).clamp(0.0, 0.75)),
+                          blurRadius: 11.0 + glowEnv * 10.0,
+                        ),
+                      ]
+                    : null,
+              ),
+            ),
+            textDirection: TextDirection.ltr,
+          )..layout();
+        }
+
+        // Paint anchored to exact box.left / box.top so characters NEVER overlap!
+        canvas.save();
+        if ((scale - 1.0).abs() > 0.001) {
+          final cx = g.left + g.width * 0.5 + dx;
+          final cy = g.top + g.height * 0.5 + dy;
+          canvas.translate(cx, cy);
+          canvas.scale(scale, scale);
+          ctp.paint(canvas, Offset(-g.width * 0.5, -g.height * 0.5));
+        } else {
+          ctp.paint(canvas, Offset(g.left + dx, g.top + dy));
+        }
+        canvas.restore();
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _WavyKaraokePainter old) =>
+      old.nowSec != nowSec ||
+      old.cache.key != cache.key ||
+      old.bloom != bloom;
 }
 
 class SyncedLyricsView extends ConsumerStatefulWidget {
@@ -316,6 +609,8 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
   Duration _anchorPos = Duration.zero;
   DateTime _anchorTime = DateTime.now();
   Duration _smoothPos = Duration.zero;
+  int? _holdingIndex;
+  int? _longPressedIndex;
 
   @override
   void initState() {
@@ -364,9 +659,11 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
             _scrollToLine(active, instant: false);
           }
         });
-      } else if (active >= 0) {
-        // Keep liquid border smoothly tracking ad-lib height expansion/collapse
-        _measureAndSyncPill(active);
+      } else if (active >= 0 && active < widget.lyrics.lines.length) {
+        final curLine = widget.lyrics.lines[active];
+        if (curLine.backing != null || curLine.text.trimRight().endsWith(')')) {
+          _measureAndSyncPill(active);
+        }
       }
     }
   }
@@ -521,6 +818,12 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     }
     final showLiquidBorder =
         widget.lyrics.synced && activeIdx >= 0 && _pillMeasured && !inInstrumentalPause;
+    // Compute distinct duet singers ONCE per build instead of O(N^2) inside _buildLine!
+    final distinctAgents = widget.lyrics.lines
+        .where((l) => !l.isBackground && l.agent != null && l.agent!.isNotEmpty)
+        .map((l) => l.agent!)
+        .toSet()
+        .toList();
 
     return NotificationListener<UserScrollNotification>(
       onNotification: (_) {
@@ -591,6 +894,7 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
                       romanizeOn,
                       i < translatedLines.length ? translatedLines[i] : null,
                       translatedLines,
+                      distinctAgents,
                     ),
                     if (widget.lyrics.synced && i == activeIdx && i + 1 < widget.lyrics.lines.length)
                       _buildPauseDotsIfNeeded(widget.lyrics.lines[i], widget.lyrics.lines[i + 1], pos),
@@ -664,6 +968,7 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     bool romanizeOn,
     String? translatedLine,
     List<String> allTranslatedLines,
+    List<String> distinctAgents,
   ) {
     final active = i == activeIdx && !inInstrumentalPause;
     final past = widget.lyrics.synced && activeIdx >= 0 && (i < activeIdx || (i == activeIdx && inInstrumentalPause));
@@ -694,12 +999,6 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
         ? backingPresence(backingLine.time, backingLine.end ?? lineEnd, pos)
         : 0.0;
 
-    // Duet alignment: if the song has >= 2 distinct singers, align secondary voice right
-    final distinctAgents = widget.lyrics.lines
-        .where((l) => !l.isBackground && l.agent != null && l.agent!.isNotEmpty)
-        .map((l) => l.agent!)
-        .toSet()
-        .toList();
     final isSecondaryVoice = distinctAgents.length >= 2 &&
         line.agent != null &&
         line.agent != distinctAgents.first;
@@ -724,9 +1023,7 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
         textAlign: align,
         style: TextStyle(
           fontSize: 22.5 * scale * bgScale,
-          fontWeight: line.isBackground
-              ? FontWeight.w600
-              : (active ? FontWeight.w800 : FontWeight.w700),
+          fontWeight: line.isBackground ? FontWeight.w600 : FontWeight.w800,
           height: 1.26,
           letterSpacing: -0.35,
           color: Colors.white.withValues(alpha: line.isBackground ? 0.72 : 1.0),
@@ -802,25 +1099,51 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
             ],
           );
 
+    final isHolding = _holdingIndex == i;
+    final isLongPressed = _longPressedIndex == i;
+    final borderOn = isHolding || isLongPressed;
     // Constant layout geometry + GPU Transform.scale only -> ZERO layout reflow jumps!
-    final targetScale = active ? 1.02 : (past ? 0.93 : 0.96);
+    final targetScale = isLongPressed ? 1.03 : (isHolding ? 1.015 : (active ? 1.02 : (past ? 0.93 : 0.96)));
     Widget content = AnimatedScale(
       scale: targetScale,
       alignment: isSecondaryVoice ? Alignment.centerRight : Alignment.centerLeft,
-      duration: const Duration(milliseconds: 480),
+      duration: Duration(milliseconds: isHolding ? 460 : 260),
       curve: CadenzaCurves.ios,
       child: AnimatedOpacity(
-        opacity: opacity,
-        duration: const Duration(milliseconds: 480),
+        opacity: borderOn ? 1.0 : opacity,
+        duration: Duration(milliseconds: isHolding ? 460 : 260),
         curve: CadenzaCurves.ios,
-        child: Padding(
+        child: AnimatedContainer(
+          duration: Duration(milliseconds: isHolding ? 480 : 240),
+          curve: Curves.easeOutCubic,
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          decoration: BoxDecoration(
+            color: borderOn
+                ? widget.accent.withValues(alpha: isLongPressed ? 0.18 : 0.10)
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: borderOn
+                  ? widget.accent.withValues(alpha: isLongPressed ? 0.92 : 0.65)
+                  : Colors.transparent,
+              width: 1.6,
+            ),
+            boxShadow: borderOn
+                ? [
+                    BoxShadow(
+                      color: widget.accent.withValues(alpha: isLongPressed ? 0.34 : 0.18),
+                      blurRadius: 18,
+                      spreadRadius: 1,
+                    ),
+                  ]
+                : null,
+          ),
           child: SizedBox(width: double.infinity, child: bodyWithRoman),
         ),
       ),
     );
 
-    if (blurSigma > 0.2) {
+    if (blurSigma > 0.2 && !borderOn) {
       content = ImageFiltered(
         imageFilter: ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
         child: content,
@@ -830,6 +1153,13 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     return GestureDetector(
       key: _keys[i],
       behavior: HitTestBehavior.opaque,
+      onTapDown: widget.song != null ? (_) => setState(() => _holdingIndex = i) : null,
+      onTapUp: (_) {
+        if (_holdingIndex == i) setState(() => _holdingIndex = null);
+      },
+      onTapCancel: () {
+        if (_holdingIndex == i) setState(() => _holdingIndex = null);
+      },
       onTap: widget.lyrics.synced
           ? () {
               _userScrolledAt = DateTime.fromMillisecondsSinceEpoch(0);
@@ -837,13 +1167,22 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
             }
           : null,
       onLongPress: widget.song != null
-          ? () => showShareLyricsSheet(
+          ? () async {
+              setState(() {
+                _holdingIndex = null;
+                _longPressedIndex = i;
+              });
+              await showShareLyricsSheet(
                 context,
                 song: widget.song!,
                 lyrics: widget.lyrics,
                 initialLineIndex: i,
                 translatedLines: allTranslatedLines,
-              )
+              );
+              if (mounted) {
+                setState(() => _longPressedIndex = null);
+              }
+            }
           : null,
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: 4),

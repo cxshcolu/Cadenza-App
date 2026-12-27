@@ -6,12 +6,38 @@ import 'lyrics_service.dart';
 
 class LyricShareService {
   static const _channel = MethodChannel('com.cxshcolu.cadenza/lyric_share');
+  static void Function(double progress, String stage)? _progressListener;
+  static bool _handlerBound = false;
 
-  static Future<Map<String, bool>> getInstalledApps() async {
+  static void setExportProgressListener(void Function(double progress, String stage)? listener) {
+    _progressListener = listener;
+    if (!_handlerBound) {
+      _handlerBound = true;
+      _channel.setMethodCallHandler((call) async {
+        if (call.method == 'exportProgress') {
+          final args = call.arguments;
+          if (args is Map) {
+            final p = (args['progress'] as num?)?.toDouble() ?? 0.0;
+            final s = (args['stage'] as String?) ?? 'Rendering…';
+            _progressListener?.call(p.clamp(0.0, 1.0), s);
+          }
+        }
+      });
+    }
+  }
+
+  /// Returns ONLY installed social apps mapped to their real Android launcher icon PNG bytes.
+  static Future<Map<String, Uint8List>> getInstalledAppIcons() async {
     try {
       final raw = await _channel.invokeMapMethod<String, dynamic>('getInstalledApps');
       if (raw == null) return const {};
-      return raw.map((k, v) => MapEntry(k, v == true));
+      final out = <String, Uint8List>{};
+      raw.forEach((k, v) {
+        if (v is Uint8List && v.isNotEmpty) {
+          out[k] = v;
+        }
+      });
+      return out;
     } catch (_) {
       return const {};
     }
@@ -61,8 +87,10 @@ class LyricShareService {
     required List<String?> subLines,
     required int startMs,
     required int endMs,
+    int? audioStartMs,
     String? coverPath,
     String? customBgPath,
+    String? animatedCoverUrl,
     String? audioSource,
   }) async {
     final serializedLines = <Map<String, dynamic>>[];
@@ -99,9 +127,11 @@ class LyricShareService {
       'solidColor': solidArgb,
       'coverPath': coverPath,
       'customBgPath': customBgPath,
+      'animatedCoverUrl': animatedCoverUrl,
       'audioSource': audioSource,
       'startMs': startMs,
       'endMs': endMs,
+      'audioStartMs': audioStartMs ?? startMs,
       'lines': serializedLines,
     });
   }
