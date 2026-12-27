@@ -21,6 +21,7 @@ class CadenzaPlayerState {
   final Set<String> likedIds;
   final DateTime? sleepUntil;
   final bool sleepAfterTrack;
+  final String? codec;
 
   const CadenzaPlayerState({
     this.current,
@@ -36,6 +37,7 @@ class CadenzaPlayerState {
     this.likedIds = const {},
     this.sleepUntil,
     this.sleepAfterTrack = false,
+    this.codec,
   });
 
   double get progress {
@@ -63,6 +65,8 @@ class CadenzaPlayerState {
     DateTime? sleepUntil,
     bool clearSleep = false,
     bool? sleepAfterTrack,
+    String? codec,
+    bool clearCodec = false,
   }) =>
       CadenzaPlayerState(
         current: clearCurrent ? null : (current ?? this.current),
@@ -78,6 +82,7 @@ class CadenzaPlayerState {
         likedIds: likedIds ?? this.likedIds,
         sleepUntil: clearSleep ? null : (sleepUntil ?? this.sleepUntil),
         sleepAfterTrack: sleepAfterTrack ?? this.sleepAfterTrack,
+        codec: clearCodec ? null : (codec ?? this.codec),
       );
 }
 
@@ -89,20 +94,20 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
   @override
   CadenzaPlayerState build() {
     final h = cadenzaAudioHandler;
-    _subs.add(h.player.playingStream.listen((p) {
+    _subs.add(h.playingStream.listen((p) {
       state = state.copyWith(playing: p);
     }));
-    _subs.add(h.player.processingStateStream.listen((st) {
+    _subs.add(h.processingStateStream.listen((st) {
       final buf = st == ProcessingState.loading || st == ProcessingState.buffering;
       state = state.copyWith(buffering: buf);
     }));
-    _subs.add(h.player.positionStream.listen((pos) {
+    _subs.add(h.positionStream.listen((pos) {
       final eff = (pos == Duration.zero && h.effectivePosition > Duration.zero)
           ? h.effectivePosition
           : pos;
       state = state.copyWith(position: eff);
     }));
-    _subs.add(h.player.durationStream.listen((dur) {
+    _subs.add(h.durationStream.listen((dur) {
       if (dur != null) {
         state = state.copyWith(duration: dur);
       }
@@ -125,6 +130,8 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
         sleepUntil: h.sleepUntil,
         clearSleep: h.sleepUntil == null,
         sleepAfterTrack: h.sleepAfterTrack,
+        codec: h.currentCodec,
+        clearCodec: h.currentCodec == null,
       );
     }));
     ref.onDispose(() {
@@ -147,6 +154,7 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
       speed: h.speed,
       sleepUntil: h.sleepUntil,
       sleepAfterTrack: h.sleepAfterTrack,
+      codec: h.currentCodec,
     );
   }
 

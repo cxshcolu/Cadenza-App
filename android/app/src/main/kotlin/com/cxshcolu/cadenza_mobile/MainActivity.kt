@@ -1,6 +1,10 @@
 package com.cxshcolu.cadenza_mobile
 
+import android.app.Dialog
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaExtractor
@@ -10,6 +14,20 @@ import android.media.audiofx.EnvironmentalReverb
 import android.media.audiofx.Virtualizer
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.Surface
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.TextView
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -76,7 +94,42 @@ class MainActivity : AudioServiceActivity() {
         handleOAuthIntent(intent)
     }
 
-    private fun enableHighRefreshRate() {
+    private var highRefreshEnabled: Boolean = true
+
+    override fun onResume() {
+        super.onResume()
+        enableHighRefreshRate(highRefreshEnabled)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            enableHighRefreshRate(highRefreshEnabled)
+        }
+    }
+
+    private fun applySurfaceFrameRate(view: View?, rate: Float) {
+        if (view == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (view is SurfaceView) {
+            try {
+                val s = view.holder.surface
+                if (s != null && s.isValid) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        s.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ALWAYS)
+                    } else {
+                        s.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+                    }
+                }
+            } catch (_: Throwable) {}
+        } else if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                applySurfaceFrameRate(view.getChildAt(i), rate)
+            }
+        }
+    }
+
+    private fun enableHighRefreshRate(highHz: Boolean = true) {
+        highRefreshEnabled = highHz
         try {
             val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 display
@@ -85,13 +138,19 @@ class MainActivity : AudioServiceActivity() {
                 windowManager.defaultDisplay
             } ?: return
             val active = currentDisplay.mode
-            val best = currentDisplay.supportedModes
+            val sameRes = currentDisplay.supportedModes
                 .filter { it.physicalWidth == active.physicalWidth && it.physicalHeight == active.physicalHeight }
-                .maxByOrNull { it.refreshRate }
-            if (best != null && best.modeId != active.modeId) {
+            val picked = if (highHz) {
+                sameRes.maxByOrNull { it.refreshRate }
+            } else {
+                sameRes.minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
+            }
+            if (picked != null) {
                 val lp = window.attributes
-                lp.preferredDisplayModeId = best.modeId
+                lp.preferredDisplayModeId = picked.modeId
+                lp.preferredRefreshRate = picked.refreshRate
                 window.attributes = lp
+                applySurfaceFrameRate(window.decorView, picked.refreshRate)
             }
         } catch (_: Throwable) {}
     }
@@ -314,6 +373,15 @@ class MainActivity : AudioServiceActivity() {
                             true
                         }
                         result.success(supported)
+                    }
+                    "verifyLossless" -> {
+                        val url = call.argument<String>("url") ?: "https://monochrome.st/challenge"
+                        showLosslessVerifyDialog(url, result)
+                    }
+                    "setHighRefreshRate" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: true
+                        runOnUiThread { enableHighRefreshRate(enabled) }
+                        result.success(true)
                     }
                     else -> result.notImplemented()
                 }
@@ -564,6 +632,116 @@ class MainActivity : AudioServiceActivity() {
         envReverb = null
         virtualizer = null
         dynamics = null
+    }
+
+    private fun showLosslessVerifyDialog(url: String, result: MethodChannel.Result) {
+        runOnUiThread {
+            var replied = false
+            val handler = Handler(Looper.getMainLooper())
+            val d = resources.displayMetrics.density
+
+            val card = FrameLayout(this).apply {
+                val bg = GradientDrawable().apply {
+                    setColor(Color.parseColor("#161924"))
+                    cornerRadius = 18f * d
+                    setStroke((1f * d).toInt().coerceAtLeast(1), Color.parseColor("#38FFFFFF"))
+                }
+                background = bg
+                clipToOutline = true
+                elevation = 14f * d
+                val pad = (6 * d).toInt()
+                setPadding(pad, pad, pad, pad)
+                translationY = -160f * d
+                alpha = 0f
+            }
+
+            val webView = WebView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    (310 * d).toInt(),
+                    (74 * d).toInt()
+                )
+                setBackgroundColor(Color.parseColor("#161924"))
+                isVerticalScrollBarEnabled = false
+                isHorizontalScrollBarEnabled = false
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                webViewClient = WebViewClient()
+                loadUrl(url)
+            }
+            card.addView(webView)
+
+            val dialog = Dialog(this).apply {
+                requestWindowFeature(Window.FEATURE_NO_TITLE)
+                setContentView(card)
+                setCanceledOnTouchOutside(true)
+                window?.apply {
+                    setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                    clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                    addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
+                    val lp = attributes
+                    lp.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                    lp.y = (36 * d).toInt()
+                    lp.width = WindowManager.LayoutParams.WRAP_CONTENT
+                    lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+                    attributes = lp
+                }
+            }
+
+            val closeBtn = TextView(this).apply {
+                text = "✕"
+                textSize = 11f
+                setTextColor(Color.parseColor("#AAFFFFFF"))
+                gravity = Gravity.CENTER
+                val sz = (22 * d).toInt()
+                layoutParams = FrameLayout.LayoutParams(sz, sz, Gravity.TOP or Gravity.END)
+                setOnClickListener { dialog.dismiss() }
+            }
+            card.addView(closeBtn)
+
+            val poller = object : Runnable {
+                override fun run() {
+                    if (replied || !dialog.isShowing) return
+                    webView.evaluateJavascript(
+                        "(function(){var e=document.querySelector('[name=\"cf-turnstile-response\"]');return e?e.value:'';})()"
+                    ) { raw ->
+                        val token = raw?.trim()?.removePrefix("\"")?.removeSuffix("\"") ?: ""
+                        if (!replied && token.length > 10) {
+                            replied = true
+                            handler.removeCallbacks(this)
+                            card.animate()
+                                .translationY(-160f * d)
+                                .alpha(0f)
+                                .setDuration(200)
+                                .withEndAction {
+                                    try { dialog.dismiss() } catch (_: Throwable) {}
+                                    try { webView.destroy() } catch (_: Throwable) {}
+                                    result.success(token)
+                                }
+                                .start()
+                        } else if (!replied && dialog.isShowing) {
+                            handler.postDelayed(this, 350)
+                        }
+                    }
+                }
+            }
+
+            dialog.setOnDismissListener {
+                handler.removeCallbacks(poller)
+                try { webView.destroy() } catch (_: Throwable) {}
+                if (!replied) {
+                    replied = true
+                    result.success(null)
+                }
+            }
+            dialog.show()
+            card.animate()
+                .translationY(0f)
+                .alpha(1f)
+                .setDuration(300)
+                .setInterpolator(DecelerateInterpolator(2f))
+                .start()
+            handler.postDelayed(poller, 600)
+        }
     }
 
     override fun onDestroy() {

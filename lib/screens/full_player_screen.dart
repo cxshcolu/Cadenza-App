@@ -751,18 +751,58 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                         ),
                       ),
                       const SizedBox(height: 3),
-                      SpringTap(
-                        pressedScale: 0.985,
-                        onTap: () => _navigateToArtist(context, song),
-                        child: Text(
-                          song.artist,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 15.5,
-                            color: Colors.white.withValues(alpha: 0.68),
+                      Row(
+                        children: [
+                          Flexible(
+                            child: SpringTap(
+                              pressedScale: 0.985,
+                              onTap: () => _navigateToArtist(context, song),
+                              child: Text(
+                                song.artist,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 15.5,
+                                  color: Colors.white.withValues(alpha: 0.68),
+                                ),
+                              ),
+                            ),
                           ),
-                        ),
+                          Consumer(
+                            builder: (_, cRef, _) {
+                              final codec = cRef.watch(playerProvider.select((p) => p.codec));
+                              if (codec == null || codec.isEmpty) return const SizedBox.shrink();
+                              final isLossless = codec.contains('FLAC') || codec == 'ALAC' || codec == 'WAV';
+                              final fg = isLossless ? accent : Colors.white.withValues(alpha: 0.84);
+                              final bg = isLossless
+                                  ? accent.withValues(alpha: 0.22)
+                                  : Colors.white.withValues(alpha: 0.10);
+                              final border = isLossless
+                                  ? accent.withValues(alpha: 0.55)
+                                  : Colors.white.withValues(alpha: 0.26);
+                              return Padding(
+                                padding: const EdgeInsets.only(left: 8),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: bg,
+                                    borderRadius: BorderRadius.circular(6),
+                                    border: Border.all(color: border, width: 1),
+                                  ),
+                                  child: Text(
+                                    codec,
+                                    style: TextStyle(
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w800,
+                                      letterSpacing: 0.6,
+                                      color: fg,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -1626,7 +1666,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
               ListTile(
                 dense: true,
                 leading: const Icon(Icons.tune_rounded),
-                title: const Text('Sound Lab settings'),
+                title: const Text('Sound Deck'),
                 onTap: () {
                   Navigator.of(context).pop();
                   _openAudioLabModal(context);
@@ -2034,20 +2074,24 @@ class _InlineKaraokeTickerState extends State<_InlineKaraokeTicker>
       _activeIdx = _computeActiveIdx();
       _glideCtrl.value = 1.0;
     } else if (old.position != widget.position) {
-      final jumpedFar = (old.position - widget.position).abs() > const Duration(seconds: 3);
-      _anchorPos = widget.position;
-      _anchorTime = DateTime.now();
-      _smoothPos = widget.position;
-      final newIdx = _computeActiveIdx();
-      if (newIdx != _activeIdx) {
-        if (jumpedFar) {
-          _leavingIdx = -1;
-          _activeIdx = newIdx;
-          _glideCtrl.value = 1.0;
-        } else {
-          _leavingIdx = _activeIdx;
-          _activeIdx = newIdx;
-          _glideCtrl.forward(from: 0.0);
+      final deltaMs = widget.position.inMilliseconds - _smoothPos.inMilliseconds;
+      final jumpedFar = deltaMs.abs() > 2200;
+      // Ignore tiny backward ExoPlayer jitter (< 220ms) while playing so karaoke sweep never stutters
+      if (jumpedFar || !widget.playing || deltaMs >= -20 || deltaMs < -220) {
+        _anchorPos = widget.position;
+        _anchorTime = DateTime.now();
+        _smoothPos = widget.position;
+        final newIdx = _computeActiveIdx();
+        if (newIdx != _activeIdx) {
+          if (jumpedFar) {
+            _leavingIdx = -1;
+            _activeIdx = newIdx;
+            _glideCtrl.value = 1.0;
+          } else {
+            _leavingIdx = _activeIdx;
+            _activeIdx = newIdx;
+            _glideCtrl.forward(from: 0.0);
+          }
         }
       }
     }
@@ -2062,7 +2106,7 @@ class _InlineKaraokeTickerState extends State<_InlineKaraokeTicker>
   int _computeActiveIdx() => _computeActiveIdxFor(_smoothPos);
 
   int _computeActiveIdxFor(Duration basePos) {
-    final pos = basePos + Duration(milliseconds: widget.offsetMs + 100);
+    final pos = basePos + Duration(milliseconds: widget.offsetMs);
     final lines = widget.lyrics.lines;
     int idx = -1;
     for (var i = 0; i < lines.length; i++) {
@@ -2084,7 +2128,7 @@ class _InlineKaraokeTickerState extends State<_InlineKaraokeTicker>
 
   @override
   Widget build(BuildContext context) {
-    final pos = _smoothPos + Duration(milliseconds: widget.offsetMs + 100);
+    final pos = _smoothPos + Duration(milliseconds: widget.offsetMs);
     final lines = widget.lyrics.lines;
     final activeIdx = _activeIdx;
 
@@ -2093,7 +2137,6 @@ class _InlineKaraokeTickerState extends State<_InlineKaraokeTicker>
         .map((l) => l.agent!)
         .toSet()
         .toList();
-    final isDuet = distinctAgents.length >= 2;
 
     final bool inIntro = activeIdx == -1 &&
         lines.isNotEmpty &&
@@ -2149,17 +2192,8 @@ class _InlineKaraokeTickerState extends State<_InlineKaraokeTicker>
         ? backingPresence(backingLine.time, backingLine.end ?? lineEnd, pos)
         : 0.0;
 
-    TextAlign alignFor(LyricLine l) {
-      if (!isDuet) return TextAlign.center;
-      final secondary = l.agent != null && l.agent != distinctAgents.first;
-      return secondary ? TextAlign.right : TextAlign.left;
-    }
-
-    CrossAxisAlignment crossFor(LyricLine l) {
-      if (!isDuet) return CrossAxisAlignment.center;
-      final secondary = l.agent != null && l.agent != distinctAgents.first;
-      return secondary ? CrossAxisAlignment.end : CrossAxisAlignment.start;
-    }
+    TextAlign alignFor(LyricLine l) => lyricAlignFor(l, distinctAgents, centerSolo: true);
+    CrossAxisAlignment crossFor(LyricLine l) => lyricCrossAlignFor(alignFor(l));
 
     final curAlign = alignFor(cur);
     final curCross = crossFor(cur);
@@ -2208,50 +2242,46 @@ class _InlineKaraokeTickerState extends State<_InlineKaraokeTicker>
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Opacity(
-                        opacity: (0.42 + 0.58 * t).clamp(0.0, 1.0),
-                        child: Transform.scale(
-                          scale: 0.94 + 0.06 * t,
-                          alignment: isDuet
-                              ? (curAlign == TextAlign.right ? Alignment.centerRight : Alignment.centerLeft)
-                              : Alignment.center,
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: curCross,
-                            children: [
-                              SmoothKaraokeLine(
-                                line: displayCur,
-                                lineEnd: lineEnd,
-                                position: pos,
-                                fontSize: (displayCur.text.length > 46 ? 14.8 : 16.6) * bgScale,
-                                textAlign: curAlign,
-                                bloom: widget.bloom && !cur.isBackground,
-                                accent: widget.accent,
-                                maxLines: 2,
-                              ),
-                              AnimatedSize(
-                                duration: const Duration(milliseconds: 240),
-                                curve: Curves.easeOutCubic,
-                                child: bPres > 0.01 && backingLine != null
-                                    ? Padding(
-                                        padding: EdgeInsets.only(top: 3 * bPres),
-                                        child: Opacity(
-                                          opacity: bPres.clamp(0.0, 1.0),
-                                          child: SmoothKaraokeLine(
-                                            line: backingLine,
-                                            lineEnd: backingLine.end ?? lineEnd,
-                                            position: pos,
-                                            fontSize: 12.6,
-                                            textAlign: curAlign,
-                                            bloom: false,
-                                            accent: widget.accent,
-                                            maxLines: 1,
-                                          ),
+                        opacity: (0.48 + 0.52 * t).clamp(0.0, 1.0),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: curCross,
+                          children: [
+                            SmoothKaraokeLine(
+                              key: ValueKey('inline-$activeIdx'),
+                              line: displayCur,
+                              lineEnd: lineEnd,
+                              position: pos,
+                              fontSize: (displayCur.text.length > 46 ? 14.8 : 16.6) * bgScale,
+                              textAlign: curAlign,
+                              bloom: widget.bloom && !cur.isBackground,
+                              accent: widget.accent,
+                              maxLines: 2,
+                            ),
+                            AnimatedSize(
+                              duration: const Duration(milliseconds: 240),
+                              curve: Curves.easeOutCubic,
+                              child: bPres > 0.01 && backingLine != null
+                                  ? Padding(
+                                      padding: EdgeInsets.only(top: 3 * bPres),
+                                      child: Opacity(
+                                        opacity: bPres.clamp(0.0, 1.0),
+                                        child: SmoothKaraokeLine(
+                                          key: ValueKey('inline-bg-$activeIdx'),
+                                          line: backingLine,
+                                          lineEnd: backingLine.end ?? lineEnd,
+                                          position: pos,
+                                          fontSize: 12.6,
+                                          textAlign: curAlign,
+                                          bloom: false,
+                                          accent: widget.accent,
+                                          maxLines: 1,
                                         ),
-                                      )
-                                    : const SizedBox.shrink(),
-                              ),
-                            ],
-                          ),
+                                      ),
+                                    )
+                                  : const SizedBox.shrink(),
+                            ),
+                          ],
                         ),
                       ),
                       if (nextLine != null)

@@ -1,6 +1,10 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+const _displayChannel = MethodChannel('com.cxshcolu.cadenza/audio_fx');
 
 class CadenzaColors {
   static const bg = Color(0xFF0D0F14);
@@ -63,20 +67,23 @@ class ThemeSettings {
   final bool animatedCovers;
   final bool canvasHighQuality;
   final bool canvasBackground;
+  final String performanceMode; // 'performance' | 'balanced' | 'quality'
+  final bool highRefreshRate;
+  final bool lowMemoryCache;
 
   const ThemeSettings({
     this.liquidGlass = true,
     this.liquidIntensity = 45,
     this.liquidRim = true,
-    this.liquidCards = true,
+    this.liquidCards = false,
     this.accent = CadenzaColors.defaultAccent,
     this.coverRounding = 16.0,
-    this.ambientParticles = 'embers',
+    this.ambientParticles = 'off',
     this.wallpaperPath,
     this.wallpaperOpacity = 0.52,
     this.wallpaperBlur = 0.0,
     this.blurQuality = 'low',
-    this.distanceBlur = true,
+    this.distanceBlur = false,
     this.highBloom = true,
     this.lyricsTextScale = 1.0,
     this.lyricsOffsetMs = 0,
@@ -87,6 +94,9 @@ class ThemeSettings {
     this.animatedCovers = true,
     this.canvasHighQuality = true,
     this.canvasBackground = true,
+    this.performanceMode = 'balanced',
+    this.highRefreshRate = true,
+    this.lowMemoryCache = false,
   });
 
   double get liquidStrength => (liquidIntensity.clamp(20, 100)) / 100.0;
@@ -134,6 +144,9 @@ class ThemeSettings {
     bool? animatedCovers,
     bool? canvasHighQuality,
     bool? canvasBackground,
+    String? performanceMode,
+    bool? highRefreshRate,
+    bool? lowMemoryCache,
   }) =>
       ThemeSettings(
         liquidGlass: liquidGlass ?? this.liquidGlass,
@@ -158,6 +171,9 @@ class ThemeSettings {
         animatedCovers: animatedCovers ?? this.animatedCovers,
         canvasHighQuality: canvasHighQuality ?? this.canvasHighQuality,
         canvasBackground: canvasBackground ?? this.canvasBackground,
+        performanceMode: performanceMode ?? this.performanceMode,
+        highRefreshRate: highRefreshRate ?? this.highRefreshRate,
+        lowMemoryCache: lowMemoryCache ?? this.lowMemoryCache,
       );
 }
 
@@ -174,15 +190,15 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
       liquidGlass: p.getBool('pref_liquid_glass') ?? true,
       liquidIntensity: p.getInt('pref_liquid_intensity') ?? 45,
       liquidRim: p.getBool('pref_liquid_rim') ?? true,
-      liquidCards: p.getBool('pref_liquid_cards') ?? true,
+      liquidCards: p.getBool('pref_liquid_cards') ?? false,
       accent: Color(p.getInt('pref_accent') ?? CadenzaColors.defaultAccent.toARGB32()),
       coverRounding: p.getDouble('pref_cover_rounding') ?? 16.0,
-      ambientParticles: p.getString('pref_particles') ?? 'embers',
+      ambientParticles: p.getString('pref_particles') ?? 'off',
       wallpaperPath: p.getString('pref_wallpaper_path'),
       wallpaperOpacity: p.getDouble('pref_wallpaper_opacity') ?? 0.52,
       wallpaperBlur: p.getDouble('pref_wallpaper_blur') ?? 0.0,
       blurQuality: p.getString('pref_blur_quality') ?? 'low',
-      distanceBlur: p.getBool('pref_distance_blur') ?? true,
+      distanceBlur: p.getBool('pref_distance_blur') ?? false,
       highBloom: p.getBool('pref_high_bloom') ?? true,
       lyricsTextScale: p.getDouble('pref_lyrics_scale') ?? 1.0,
       lyricsOffsetMs: p.getInt('pref_lyrics_offset_ms') ?? 0,
@@ -193,7 +209,27 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
       animatedCovers: p.getBool('pref_anim_covers') ?? true,
       canvasHighQuality: p.getBool('pref_canvas_hq') ?? true,
       canvasBackground: p.getBool('pref_canvas_bg') ?? true,
+      performanceMode: p.getString('pref_perf_mode') ?? 'balanced',
+      highRefreshRate: p.getBool('pref_high_hz') ?? true,
+      lowMemoryCache: p.getBool('pref_low_mem') ?? false,
     );
+    _applyRuntimePerformance();
+  }
+
+  void _applyRuntimePerformance() {
+    if (state.lowMemoryCache) {
+      PaintingBinding.instance.imageCache.maximumSize = 64;
+      PaintingBinding.instance.imageCache.maximumSizeBytes = 32 << 20;
+    } else if (state.performanceMode == 'balanced') {
+      PaintingBinding.instance.imageCache.maximumSize = 140;
+      PaintingBinding.instance.imageCache.maximumSizeBytes = 60 << 20;
+    } else {
+      PaintingBinding.instance.imageCache.maximumSize = 180;
+      PaintingBinding.instance.imageCache.maximumSizeBytes = 75 << 20;
+    }
+    if (Platform.isAndroid) {
+      _displayChannel.invokeMethod('setHighRefreshRate', {'enabled': state.highRefreshRate}).catchError((_) {});
+    }
   }
 
   Future<void> _save() async {
@@ -224,6 +260,74 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
     await p.setBool('pref_anim_covers', state.animatedCovers);
     await p.setBool('pref_canvas_hq', state.canvasHighQuality);
     await p.setBool('pref_canvas_bg', state.canvasBackground);
+    await p.setString('pref_perf_mode', state.performanceMode);
+    await p.setBool('pref_high_hz', state.highRefreshRate);
+    await p.setBool('pref_low_mem', state.lowMemoryCache);
+  }
+
+  void applyPerformancePreset(String mode) {
+    if (mode == 'performance') {
+      state = state.copyWith(
+        performanceMode: 'performance',
+        liquidGlass: false,
+        liquidCards: false,
+        blurEnabled: false,
+        animatedBackdrop: false,
+        animatedCovers: false,
+        distanceBlur: false,
+        highBloom: false,
+        ambientParticles: 'off',
+        audioVisualizer: false,
+        lowMemoryCache: true,
+      );
+    } else if (mode == 'quality') {
+      state = state.copyWith(
+        performanceMode: 'quality',
+        liquidGlass: true,
+        liquidCards: true,
+        blurEnabled: true,
+        animatedBackdrop: true,
+        animatedCovers: true,
+        distanceBlur: true,
+        highBloom: true,
+        ambientParticles: 'embers',
+        audioVisualizer: true,
+        lowMemoryCache: false,
+      );
+    } else {
+      state = state.copyWith(
+        performanceMode: 'balanced',
+        liquidGlass: true,
+        liquidCards: false,
+        blurEnabled: true,
+        animatedBackdrop: true,
+        animatedCovers: true,
+        distanceBlur: false,
+        highBloom: true,
+        ambientParticles: 'off',
+        audioVisualizer: true,
+        lowMemoryCache: false,
+      );
+    }
+    _applyRuntimePerformance();
+    _save();
+  }
+
+  void setHighRefreshRate(bool v) {
+    state = state.copyWith(highRefreshRate: v);
+    _applyRuntimePerformance();
+    _save();
+  }
+
+  void setLowMemoryCache(bool v) {
+    state = state.copyWith(lowMemoryCache: v);
+    _applyRuntimePerformance();
+    _save();
+  }
+
+  void trimImageMemoryNow() {
+    PaintingBinding.instance.imageCache.clear();
+    PaintingBinding.instance.imageCache.clearLiveImages();
   }
 
   void toggleLiquidGlass(bool v) { state = state.copyWith(liquidGlass: v); _save(); }

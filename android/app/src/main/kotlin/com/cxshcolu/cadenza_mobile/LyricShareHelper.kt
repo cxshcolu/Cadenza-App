@@ -517,8 +517,9 @@ class LyricShareHelper(
 
         fun drainEncoder(endOfStream: Boolean) {
             if (endOfStream) encoder.signalEndOfInputStream()
+            val timeoutUs = if (endOfStream) 10_000L else 0L
             while (true) {
-                val outIdx = encoder.dequeueOutputBuffer(bufferInfo, 10_000L)
+                val outIdx = encoder.dequeueOutputBuffer(bufferInfo, timeoutUs)
                 if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
                     if (!endOfStream) break
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -740,12 +741,58 @@ class LyricShareHelper(
         val dimAlpha = ((1f - brightness * 0.85f) * 255f).toInt().coerceIn(25, 210)
         canvas.drawColor(Color.argb(dimAlpha, 7, 9, 14))
 
-        // 2. Layout Container — exact 1:1 proportions with Flutter preview!
+        // 2. Measure lyrics first so Liquid Card hugs its content & centers vertically (1:1 with Flutter preview!)
         val cardLeft = if (style == "liquid_card") 38f * sc else 0f
         val cardRight = if (style == "liquid_card") w - 38f * sc else w
-        val cardTop = if (style == "liquid_card") 44f * sc else 0f
-        val cardBottom = if (style == "liquid_card") h - 44f * sc else h
         val padX = if (style == "liquid_card") cardLeft + 40f * sc else 48f * sc
+        val artSz = 88f * sc
+
+        val maxTextW = (cardRight - padX * 2f).toInt().coerceAtLeast(200)
+        val lineFontSize = (if (lines.size <= 2) 52f else if (lines.size == 3) 46f else if (lines.size == 4) 42f else 36f) * sc
+        val subFontSize = 22f * sc
+        val lineGap = (if (lines.size <= 3) 32f else if (lines.size == 4) 26f else 21f) * sc
+        val boldTypeface = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            Typeface.create(Typeface.SANS_SERIF, 800, false)
+        } else {
+            Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        }
+        val measurePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = lineFontSize
+            typeface = boldTypeface
+            letterSpacing = -0.02f
+        }
+        val subMeasurePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = subFontSize
+        }
+        var totalTextH = 0f
+        for (idx in lines.indices) {
+            val line = lines[idx]
+            val lay = StaticLayout.Builder.obtain(line.text, 0, line.text.length, measurePaint, maxTextW)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setLineSpacing(4f * sc, 1.16f)
+                .build()
+            totalTextH += lay.height.toFloat()
+            if (line.sub != null) {
+                val sl = StaticLayout.Builder.obtain(line.sub, 0, line.sub.length, subMeasurePaint, maxTextW).build()
+                totalTextH += sl.height + 6f * sc
+            }
+            if (idx + 1 < lines.size) totalTextH += lineGap
+        }
+
+        val cardTop: Float
+        val cardBottom: Float
+        if (style == "liquid_card") {
+            val padV = 44f * sc
+            val hdrGap = 36f * sc
+            val ftrGap = 40f * sc
+            val ftrH = 36f * sc
+            val wantedH = (padV * 2f + artSz + hdrGap + totalTextH + ftrGap + ftrH).coerceIn(300f * sc, h - 88f * sc)
+            cardTop = (h - wantedH) * 0.5f
+            cardBottom = cardTop + wantedH
+        } else {
+            cardTop = 0f
+            cardBottom = h
+        }
 
         if (style == "liquid_card") {
             val rect = RectF(cardLeft, cardTop, cardRight, cardBottom)
@@ -761,7 +808,6 @@ class LyricShareHelper(
 
         // 3. Header: Album cover + Title & Artist
         val headerY = cardTop + 44f * sc
-        val artSz = 88f * sc
         if (coverBmp != null) {
             val artRect = RectF(padX, headerY, padX + artSz, headerY + artSz)
             canvas.save()
@@ -784,45 +830,12 @@ class LyricShareHelper(
         canvas.drawText(ellipsize(title, titlePaint, cardRight - tx - 26f * sc), tx, headerY + 34f * sc, titlePaint)
         canvas.drawText(ellipsize(artist, artistPaint, cardRight - tx - 26f * sc), tx, headerY + 64f * sc, artistPaint)
 
-        // 4. Karaoke Lyrics Block — fixed in place, evenly spaced across full card height (1:1 with preview!)
-        val maxTextW = (cardRight - padX * 2f).toInt().coerceAtLeast(200)
-        val lineFontSize = (if (lines.size <= 2) 54f else if (lines.size == 3) 48f else if (lines.size == 4) 44f else 37f) * sc
-        val subFontSize = 23f * sc
-        val boldTypeface = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            Typeface.create(Typeface.SANS_SERIF, 800, false)
-        } else {
-            Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-        }
-        val measurePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = lineFontSize
-            typeface = boldTypeface
-            letterSpacing = -0.02f
-        }
-        val subMeasurePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = subFontSize
-        }
-        val itemHeights = FloatArray(lines.size)
-        var totalTextH = 0f
-        for (idx in lines.indices) {
-            val line = lines[idx]
-            val lay = StaticLayout.Builder.obtain(line.text, 0, line.text.length, measurePaint, maxTextW)
-                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                .setLineSpacing(4f * sc, 1.16f)
-                .build()
-            var hItem = lay.height.toFloat()
-            if (line.sub != null) {
-                val sl = StaticLayout.Builder.obtain(line.sub, 0, line.sub.length, subMeasurePaint, maxTextW).build()
-                hItem += sl.height + 6f * sc
-            }
-            itemHeights[idx] = hItem
-            totalTextH += hItem
-        }
+        // 4. Karaoke Lyrics Block — centered cleanly inside card (1:1 with preview!)
         val areaTop = headerY + artSz + 36f * sc
-        val areaBottom = cardBottom - 104f * sc
+        val areaBottom = cardBottom - 88f * sc
         val availH = max(0f, areaBottom - areaTop)
-        // MainAxisAlignment.spaceEvenly: equal gap above first, between every line, and below last!
-        val evenGap = if (lines.isNotEmpty()) max(12f * sc, (availH - totalTextH) / (lines.size + 1).toFloat()) else 0f
-        var curY = areaTop + evenGap
+        var curY = areaTop + max(0f, (availH - totalTextH) * 0.5f)
+        val evenGap = lineGap
 
         canvas.save()
         canvas.clipRect(cardLeft, areaTop - 10f * sc, cardRight, areaBottom + 10f * sc)

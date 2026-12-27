@@ -24,7 +24,12 @@ enum RepeatKind { off, all, one }
 class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   late final AndroidEqualizer _equalizer;
   late final AndroidLoudnessEnhancer _loudness;
-  late final AudioPlayer _player;
+  late AudioPlayer _player;
+  final List<StreamSubscription<dynamic>> _playerSubs = [];
+  final _playingCtrl = StreamController<bool>.broadcast();
+  final _processingCtrl = StreamController<ProcessingState>.broadcast();
+  final _positionCtrl = StreamController<Duration>.broadcast();
+  final _durationCtrl = StreamController<Duration?>.broadcast();
   StreamUrlResolver? streamResolver;
   Future<ResolvedStream?> Function(SongItem song)? losslessUpgrader;
   LocalStreamProxy? streamProxy;
@@ -78,7 +83,10 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   bool _keepShuffleOn = false;
   bool _skipSilence = false;
   bool dataSaver = false;
+  bool instantLosslessFallback = true;
   bool autoResumeAfterInterruption = true;
+  String? _currentCodec;
+  final Map<String, (ResolvedStream, DateTime)> _warmFlacCache = {};
   bool _wasPlayingBeforeInterruption = false;
   Timer? _persistTimer;
   Timer? _preloadNextTimer;
@@ -94,6 +102,10 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
 
   final _stateController = StreamController<void>.broadcast();
   Stream<void> get onMetaChanged => _stateController.stream;
+  Stream<bool> get playingStream => _playingCtrl.stream;
+  Stream<ProcessingState> get processingStateStream => _processingCtrl.stream;
+  Stream<Duration> get positionStream => _positionCtrl.stream;
+  Stream<Duration?> get durationStream => _durationCtrl.stream;
 
   AudioPlayer get player => _player;
   AndroidEqualizer get equalizer => _equalizer;
@@ -108,6 +120,26 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   double get pitch => _pitch;
   DateTime? get sleepUntil => _sleepUntil;
   bool get sleepAfterTrack => _sleepAfterTrack;
+  String? get currentCodec => _currentCodec;
+
+  String? _codecFromStream({String? mime, String? path}) {
+    final m = (mime ?? '').toLowerCase();
+    if (m.contains('flac') && m.contains('hires')) return 'HI-RES FLAC';
+    if (m.contains('flac')) return 'FLAC';
+    if (m.contains('opus') || m.contains('webm')) return 'OPUS';
+    if (m.contains('mp4') || m.contains('aac') || m.contains('m4a')) return 'AAC';
+    if (m.contains('mpeg') || m.contains('mp3')) return 'MP3';
+    if (m.contains('wav')) return 'WAV';
+    if (m.contains('alac')) return 'ALAC';
+    final p = (path ?? '').toLowerCase();
+    if (p.endsWith('.flac')) return 'FLAC';
+    if (p.endsWith('.opus') || p.endsWith('.webm')) return 'OPUS';
+    if (p.endsWith('.m4a') || p.endsWith('.aac') || p.endsWith('.mp4')) return 'AAC';
+    if (p.endsWith('.mp3')) return 'MP3';
+    if (p.endsWith('.wav')) return 'WAV';
+    if (p.endsWith('.alac')) return 'ALAC';
+    return null;
+  }
 
   CadenzaAudioHandler() {
     _equalizer = AndroidEqualizer();
@@ -122,32 +154,42 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
           )
         : AudioPlayer();
     _initSession();
-    _player.playbackEventStream.listen(
-      _broadcastState,
-      onError: (_) {
-        // Prevent uncaught PlatformException(0, Source error) from crashing Dart VM
-      },
-    );
-    if (Platform.isAndroid) {
-      _player.androidAudioSessionIdStream.listen((sid) {
-        if (sid != null && sid > 0) {
-          _reapplyAllAndroidFx();
-        }
-      });
-    }
-    _player.processingStateStream.listen((st) {
-      if (st == ProcessingState.completed) {
-        _handleTrackCompleted();
-      }
-    });
-    _player.playingStream.listen((playing) {
-      if (!playing) {
-        _persistSessionNow();
-      }
-    });
+    _bindPlayer(_player);
     _persistTimer = Timer.periodic(const Duration(seconds: 3), (_) {
       if (_player.playing) _persistSessionNow();
     });
+  }
+
+  void _bindPlayer(AudioPlayer p) {
+    for (final s in _playerSubs) {
+      s.cancel();
+    }
+    _playerSubs.clear();
+    _playerSubs.add(p.playbackEventStream.listen(
+      _broadcastState,
+      onError: (_) {},
+    ));
+    if (Platform.isAndroid) {
+      _playerSubs.add(p.androidAudioSessionIdStream.listen((sid) {
+        if (sid != null && sid > 0) {
+          _reapplyAllAndroidFx();
+        }
+      }));
+    }
+    _playerSubs.add(p.processingStateStream.listen((st) {
+      _processingCtrl.add(st);
+      if (st == ProcessingState.completed) {
+        _handleTrackCompleted();
+      }
+    }));
+    _playerSubs.add(p.playingStream.listen((playing) {
+      _playingCtrl.add(playing);
+      if (!playing) {
+        _persistSessionNow();
+      }
+    }));
+    _playerSubs.add(p.positionStream.listen(_positionCtrl.add));
+    _playerSubs.add(p.durationStream.listen(_durationCtrl.add));
   }
 
   void configureBehavior({
@@ -362,6 +404,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   Future<void> _loadAndPlay(SongItem song) async {
     final gen = ++_loadGeneration;
     _fadeTimer?.cancel();
+    _currentCodec = null;
     // Reset previous track playback immediately so switching tracks never stays stuck at an old timestamp
     final restoringThisSong = _pendingRestoreSongId == song.id && _pendingRestorePos != null;
     if (!restoringThisSong) {
@@ -379,12 +422,82 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
       if (gen != _loadGeneration) return;
       try {
         if (song.isLocal) {
+          _currentCodec = _codecFromStream(path: song.localPath) ?? 'LOCAL';
           await _player.setFilePath(song.localPath!);
+        } else if (attempt == 0 &&
+            InnerTubeService.preferredQuality == 'Lossless' &&
+            !dataSaver &&
+            _warmFlacFor(song.id) != null) {
+          // Song was already upgraded to FLAC recently -> play directly in FLAC without dropping back to AAC/OPUS
+          final cachedFlacPath = await MediaCacheService.instance.existingCachedAudio(song.id);
+          if (cachedFlacPath != null && cachedFlacPath.toLowerCase().endsWith('.flac')) {
+            _currentCodec = 'FLAC';
+            await _player.setFilePath(cachedFlacPath);
+          } else {
+            final flac = _warmFlacFor(song.id)!;
+            _currentCodec = _codecFromStream(mime: flac.mimeType) ?? 'FLAC';
+            MediaCacheService.instance.cacheStreamInBackground(song.id, flac);
+            await _player.setAudioSource(
+              AudioSource.uri(
+                Uri.parse(flac.url),
+                headers: {
+                  if (flac.userAgent.isNotEmpty) 'User-Agent': flac.userAgent,
+                },
+              ),
+            );
+          }
+        } else if (attempt == 0 &&
+            InnerTubeService.preferredQuality == 'Lossless' &&
+            !instantLosslessFallback &&
+            !dataSaver &&
+            losslessUpgrader != null) {
+          final flac = await losslessUpgrader!(song);
+          if (gen != _loadGeneration) return;
+          if (flac != null && flac.url.isEmpty == false) {
+            _rememberWarmFlac(song.id, flac);
+            _currentCodec = _codecFromStream(mime: flac.mimeType) ?? 'FLAC';
+            MediaCacheService.instance.cacheStreamInBackground(song.id, flac);
+            await _player.setAudioSource(
+              AudioSource.uri(
+                Uri.parse(flac.url),
+                headers: {
+                  if (flac.userAgent.isNotEmpty) 'User-Agent': flac.userAgent,
+                },
+              ),
+            );
+          } else if (streamResolver != null) {
+            final resolved = await streamResolver!(song, forceRefresh: false);
+            if (gen != _loadGeneration) return;
+            if (resolved == null || resolved.url.isEmpty) continue;
+            _currentCodec = _codecFromStream(
+                  mime: resolved.mimeType,
+                  path: resolved.isLocalFile ? resolved.url : null,
+                ) ??
+                'OPUS';
+            if (resolved.isLocalFile) {
+              await _player.setFilePath(resolved.url);
+            } else if (streamProxy != null && streamProxy!.port > 0) {
+              final proxyUri = streamProxy!.registerSongUrl(song);
+              await _player.setAudioSource(AudioSource.uri(proxyUri));
+            } else {
+              await _player.setAudioSource(
+                AudioSource.uri(
+                  Uri.parse(resolved.url),
+                  headers: {
+                    if (resolved.userAgent.isNotEmpty) 'User-Agent': resolved.userAgent,
+                  },
+                ),
+              );
+            }
+          } else {
+            return;
+          }
         } else if (attempt == 2 && losslessUpgrader != null) {
           // Final failover: try lossless mirror if YouTube & SoundCloud both failed
           final flac = await losslessUpgrader!(song);
           if (gen != _loadGeneration) return;
           if (flac == null || flac.url.isEmpty) return;
+          _currentCodec = 'FLAC';
           await _player.setAudioSource(
             AudioSource.uri(
               Uri.parse(flac.url),
@@ -400,6 +513,11 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
             if (attempt < 2) continue;
             return;
           }
+          _currentCodec = _codecFromStream(
+                mime: resolved.mimeType,
+                path: resolved.isLocalFile ? resolved.url : null,
+              ) ??
+              'OPUS';
           if (resolved.isLocalFile) {
             try {
               await _player.setFilePath(resolved.url);
@@ -457,6 +575,13 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
           await _player.setVolume(1.0);
           unawaited(_player.play().catchError((_) {}));
         }
+        _stateController.add(null);
+        if (!song.isLocal &&
+            InnerTubeService.preferredQuality == 'Lossless' &&
+            instantLosslessFallback &&
+            _currentCodec != 'FLAC') {
+          _maybeUpgradeToLossless(song, gen);
+        }
         _scheduleNextTrackPreload();
         return;
       } catch (_) {
@@ -468,45 +593,192 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     }
   }
 
+  ResolvedStream? _warmFlacFor(String songId) {
+    final hit = _warmFlacCache[songId];
+    if (hit == null) return null;
+    if (DateTime.now().difference(hit.$2) > const Duration(minutes: 15)) {
+      _warmFlacCache.remove(songId);
+      return null;
+    }
+    return hit.$1;
+  }
+
+  void _rememberWarmFlac(String songId, ResolvedStream flac) {
+    if (_warmFlacCache.length > 100) {
+      _warmFlacCache.remove(_warmFlacCache.keys.first);
+    }
+    _warmFlacCache[songId] = (flac, DateTime.now());
+  }
+
+  void triggerLosslessUpgrade() {
+    final song = currentSong;
+    if (song == null || song.isLocal) return;
+    if (_currentCodec != null && _currentCodec!.contains('FLAC')) return;
+    _maybeUpgradeToLossless(song, _loadGeneration);
+  }
+
   void _maybeUpgradeToLossless(SongItem song, int gen) {
     if (dataSaver || song.isLocal || losslessUpgrader == null) return;
-    if (InnerTubeService.preferredQuality != 'High') return;
+    if (InnerTubeService.preferredQuality != 'Lossless') return;
     unawaited(() async {
+      AudioPlayer? standby;
       try {
-        final flac = await losslessUpgrader!(song);
+        final flac = _warmFlacFor(song.id) ?? await losslessUpgrader!(song);
         if (flac == null || flac.url.isEmpty) return;
+        _rememberWarmFlac(song.id, flac);
         if (gen != _loadGeneration || currentSong?.id != song.id) return;
-        final pos = _player.position;
-        final wasPlaying = _player.playing;
         MediaCacheService.instance.cacheStreamInBackground(song.id, flac);
-        await _player.setAudioSource(
+
+        // Pre-load & buffer FLAC on a silent standby player while the current track keeps playing uninterrupted
+        standby = AudioPlayer();
+        await standby.setVolume(0.0);
+        await standby.setAudioSource(
           AudioSource.uri(
             Uri.parse(flac.url),
             headers: {
               if (flac.userAgent.isNotEmpty) 'User-Agent': flac.userAgent,
             },
           ),
-          initialPosition: pos,
         );
-        if (gen != _loadGeneration) return;
-        await _player.setSpeed(_speed);
-        await _player.setPitch(_pitch);
-        _reapplyAllAndroidFx();
-        if (wasPlaying) {
-          unawaited(_player.play().catchError((_) {}));
+        if (gen != _loadGeneration || currentSong?.id != song.id) {
+          await standby.dispose();
+          return;
         }
-      } catch (_) {}
+        final mainDur = _player.duration;
+        final flacDur = standby.duration;
+        if (mainDur != null && flacDur != null && mainDur.inSeconds > 5 && flacDur.inSeconds > 5) {
+          if ((mainDur.inMilliseconds - flacDur.inMilliseconds).abs() > 5500) {
+            await standby.dispose();
+            return;
+          }
+        }
+
+        final wasPlaying = _player.playing;
+        await standby.setSpeed(_speed);
+        await standby.setPitch(_pitch);
+
+        if (wasPlaying) {
+          // Clock-locked alignment: seek standby ahead, wait for main player to reach that exact moment, then start together
+          var startLatencyMs = 45;
+          var aligned = false;
+          for (var attempt = 0; attempt < 3; attempt++) {
+            if (gen != _loadGeneration || currentSong?.id != song.id || !_player.playing) {
+              await standby.dispose();
+              return;
+            }
+            await standby.pause();
+            final leadMs = 550 + attempt * 200;
+            final targetPos = _player.position + Duration(milliseconds: leadMs);
+            if (flacDur != null && targetPos >= flacDur - const Duration(seconds: 2)) {
+              await standby.dispose();
+              return;
+            }
+            await standby.seek(targetPos);
+            // Wait until standby is buffered at targetPos
+            for (var w = 0; w < 60; w++) {
+              if (gen != _loadGeneration) {
+                await standby.dispose();
+                return;
+              }
+              if (standby.processingState == ProcessingState.ready) break;
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+            }
+            // If main already passed targetPos while standby was seeking, retry with larger lead
+            if (_player.position >= targetPos - Duration(milliseconds: startLatencyMs)) {
+              continue;
+            }
+            // Wait tightly until main player hits (targetPos - startLatencyMs)
+            while (_player.position < targetPos - Duration(milliseconds: startLatencyMs)) {
+              if (gen != _loadGeneration || !_player.playing) {
+                await standby.dispose();
+                return;
+              }
+              final remMs = (targetPos - Duration(milliseconds: startLatencyMs) - _player.position).inMilliseconds;
+              await Future<void>.delayed(Duration(milliseconds: remMs > 24 ? 12 : 4));
+            }
+            unawaited(standby.play().catchError((_) {}));
+            // Let AudioTrack settle briefly and measure exact clock drift
+            await Future<void>.delayed(const Duration(milliseconds: 55));
+            if (gen != _loadGeneration || !_player.playing) {
+              await standby.dispose();
+              return;
+            }
+            final driftMs = (standby.position - _player.position).inMilliseconds;
+            if (driftMs.abs() <= 38) {
+              aligned = true;
+              break;
+            }
+            // Adjust latency compensation by half the measured error and retry
+            startLatencyMs = (startLatencyMs - (driftMs ~/ 2)).clamp(0, 260);
+          }
+
+          // Crisp equal-power crossfade: 120ms when tightly locked, 48ms fallback so you never hear double words
+          final steps = aligned ? 6 : 3;
+          final stepMs = aligned ? 20 : 16;
+          for (var i = 1; i <= steps; i++) {
+            if (gen != _loadGeneration) {
+              await standby.dispose();
+              return;
+            }
+            final t = i / steps;
+            final outVol = math.cos(t * math.pi * 0.5).clamp(0.0, 1.0);
+            final inVol = math.sin(t * math.pi * 0.5).clamp(0.0, 1.0);
+            await _player.setVolume(outVol);
+            await standby.setVolume(inVol);
+            await Future<void>.delayed(Duration(milliseconds: stepMs));
+          }
+        } else {
+          await standby.seek(_player.position);
+          await standby.setVolume(1.0);
+        }
+
+        if (gen != _loadGeneration || currentSong?.id != song.id) {
+          await standby.dispose();
+          return;
+        }
+
+        // Promote standby to active player seamlessly
+        final outgoing = _player;
+        _player = standby;
+        standby = null;
+        _bindPlayer(_player);
+        _currentCodec = _codecFromStream(mime: flac.mimeType) ?? 'FLAC';
+        _reapplyAllAndroidFx();
+        _broadcastState(_player.playbackEvent);
+        _stateController.add(null);
+        unawaited(outgoing.stop().then((_) => outgoing.dispose()).catchError((_) {}));
+      } catch (_) {
+        if (standby != null) {
+          unawaited(standby.dispose().catchError((_) {}));
+        }
+        try {
+          await _player.setVolume(1.0);
+        } catch (_) {}
+      }
     }());
   }
 
   void _scheduleNextTrackPreload() {
     _preloadNextTimer?.cancel();
-    if (dataSaver || _index < 0 || _index + 1 >= _songs.length || streamResolver == null) return;
+    if (dataSaver || _index < 0 || _index + 1 >= _songs.length) return;
     final nextSong = _songs[_index + 1];
     if (nextSong.isLocal) return;
-    // Wait 4s so the current track buffers undisturbed, then quietly warm the next track into disk cache
-    _preloadNextTimer = Timer(const Duration(seconds: 4), () {
-      if (_player.processingState == ProcessingState.ready && _player.playing) {
+    // Pre-warm the next song (including full FLAC disk cache when in Lossless mode) so skipping is instant with zero buffer
+    _preloadNextTimer = Timer(const Duration(seconds: 2), () {
+      if (_player.processingState != ProcessingState.ready || !_player.playing) return;
+      if (InnerTubeService.preferredQuality == 'Lossless' && losslessUpgrader != null) {
+        unawaited(() async {
+          try {
+            final existing = await MediaCacheService.instance.existingCachedAudio(nextSong.id);
+            if (existing != null && existing.toLowerCase().endsWith('.flac')) return;
+            final flac = _warmFlacFor(nextSong.id) ?? await losslessUpgrader!(nextSong);
+            if (flac != null && flac.url.isNotEmpty) {
+              _rememberWarmFlac(nextSong.id, flac);
+              MediaCacheService.instance.cacheStreamInBackground(nextSong.id, flac);
+            }
+          } catch (_) {}
+        }());
+      } else if (streamResolver != null) {
         unawaited(streamResolver!(nextSong, forceRefresh: false).catchError((_) => null));
       }
     });

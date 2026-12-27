@@ -78,12 +78,15 @@ class MediaCacheService {
 
   void cacheStreamInBackground(String songId, ResolvedStream stream, {String? quality}) {
     if (songId.isEmpty || stream.isLocalFile || stream.url.isEmpty) return;
-    if (_inFlightAudio.contains(songId)) return;
-    _inFlightAudio.add(songId);
-    final tier = (stream.mimeType?.contains('flac') ?? false) ? 'flac' : _qualityTag(quality);
-    unawaited(Future<void>.delayed(const Duration(seconds: 5), () => _downloadAudio(songId, stream, tier))
+    final isFlac = stream.mimeType?.contains('flac') ?? false;
+    final tier = isFlac ? 'flac' : _qualityTag(quality);
+    final inflightKey = '$songId|$tier';
+    if (_inFlightAudio.contains(inflightKey)) return;
+    _inFlightAudio.add(inflightKey);
+    final delay = isFlac ? const Duration(milliseconds: 600) : const Duration(seconds: 5);
+    unawaited(Future<void>.delayed(delay, () => _downloadAudio(songId, stream, tier))
         .whenComplete(() {
-      _inFlightAudio.remove(songId);
+      _inFlightAudio.remove(inflightKey);
     }));
   }
 

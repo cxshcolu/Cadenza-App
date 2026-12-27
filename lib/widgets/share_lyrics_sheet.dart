@@ -272,10 +272,9 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
     if (idx < _startIdx) {
       final newCount = _endIdx - idx + 1;
       if (newCount > kMaxShareLines) {
-        HapticFeedback.heavyImpact();
         setState(() {
           _startIdx = idx;
-          _endIdx = idx + kMaxShareLines - 1;
+          _endIdx = idx;
         });
       } else {
         setState(() => _startIdx = idx);
@@ -283,10 +282,9 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
     } else if (idx > _endIdx) {
       final newCount = idx - _startIdx + 1;
       if (newCount > kMaxShareLines) {
-        HapticFeedback.heavyImpact();
         setState(() {
+          _startIdx = idx;
           _endIdx = idx;
-          _startIdx = idx - kMaxShareLines + 1;
         });
       } else {
         setState(() => _endIdx = idx);
@@ -1168,12 +1166,21 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
               physics: const BouncingScrollPhysics(),
               children: [
                 _bgThumbCard(
-                  label: _isVideo ? 'Flowing' : 'Album',
+                  label: _isVideo ? 'Flowing' : 'Blur',
                   active: _bgMode == 'flowing',
                   accent: accent,
                   thumb: _miniBgThumb('flowing', accent),
                   badgeIcon: Icons.waves_rounded,
                   onTap: () => setState(() => _bgMode = 'flowing'),
+                ),
+                const SizedBox(width: 9),
+                _bgThumbCard(
+                  label: 'Cover',
+                  active: _bgMode == 'cover',
+                  accent: accent,
+                  thumb: _miniBgThumb('cover', accent),
+                  badgeIcon: Icons.album_rounded,
+                  onTap: () => setState(() => _bgMode = 'cover'),
                 ),
                 if (_isVideo && _hasAnimatedCover) ...[
                   const SizedBox(width: 9),
@@ -1431,7 +1438,7 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
           ),
           const SizedBox(height: 20),
           SpringTap(
-            onTap: () => _handleShareTarget('system', theme),
+            onTap: () => _handleShareTarget(_isVideo ? 'save' : 'system', theme),
             child: Container(
               width: double.infinity,
               height: 52,
@@ -1441,7 +1448,7 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
               ),
               alignment: Alignment.center,
               child: Text(
-                _isVideo ? 'Export Karaoke Video & Share' : 'Export Card & Share',
+                _isVideo ? 'Save Video' : 'Export Card & Share',
                 style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: Color(0xFF0B0D12)),
               ),
             ),
@@ -1526,6 +1533,10 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
                         ),
                       ),
                     )
+                  else if (_bgMode == 'cover')
+                    widget.song.thumbnail.startsWith('http')
+                        ? CachedNetworkImage(imageUrl: widget.song.thumbnail, fit: BoxFit.cover)
+                        : Container(color: const Color(0xFF151926))
                   else if (_bgMode == 'custom_image' && _customBgPath != null && File(_customBgPath!).existsSync())
                     Image.file(File(_customBgPath!), fit: BoxFit.cover)
                   else
@@ -1557,99 +1568,123 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
                   // Brightness / legibility dim veil
                   Container(color: const Color(0xFF07090E).withValues(alpha: dimAlpha)),
 
-                  // 2. Card / Cinematic Content — exact 0.5x of 720p Kotlin card bounds!
-                  Padding(
-                    padding: EdgeInsets.symmetric(
-                      horizontal: _style == 'liquid_card' ? 19 : 24,
-                      vertical: _style == 'liquid_card' ? 22 : 22,
-                    ),
-                    child: Container(
-                      padding: EdgeInsets.symmetric(
-                        horizontal: _style == 'liquid_card' ? 20 : 0,
-                        vertical: _style == 'liquid_card' ? 22 : 0,
-                      ),
-                      decoration: _style == 'liquid_card'
-                          ? BoxDecoration(
-                              color: const Color(0xFF10141F).withValues(alpha: theme.liquidGlass ? 0.56 : 0.88),
-                              borderRadius: BorderRadius.circular(22),
-                              border: Border.all(
-                                color: Colors.white.withValues(alpha: theme.liquidGlass ? 0.23 : 0.10),
-                                width: 1.0,
-                              ),
-                            )
-                          : null,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                  // 2. Card / Cinematic Content — Liquid Card hugs content & centers vertically (1:1 with MP4!)
+                  Builder(
+                    builder: (_) {
+                      final isLiquidCard = _style == 'liquid_card';
+                      final lineGap = _selectedCount <= 3 ? 16.0 : (_selectedCount == 4 ? 13.0 : 10.5);
+                      final headerRow = Row(
                         children: [
-                          // Track header (44x44 cover = exact 0.5x of 88x88 in 720p!)
-                          Row(
-                            children: [
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(8),
-                                child: SizedBox(
-                                  width: 44,
-                                  height: 44,
-                                  child: widget.song.thumbnail.startsWith('http')
-                                      ? CachedNetworkImage(imageUrl: widget.song.thumbnail, fit: BoxFit.cover)
-                                      : Container(color: accent.withValues(alpha: 0.25)),
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      widget.song.title,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: Colors.white),
-                                    ),
-                                    const SizedBox(height: 1),
-                                    Text(
-                                      widget.song.artist,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(fontSize: 10.5, color: Colors.white.withValues(alpha: 0.72)),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(8),
+                            child: SizedBox(
+                              width: 44,
+                              height: 44,
+                              child: widget.song.thumbnail.startsWith('http')
+                                  ? CachedNetworkImage(imageUrl: widget.song.thumbnail, fit: BoxFit.cover)
+                                  : Container(color: accent.withValues(alpha: 0.25)),
+                            ),
                           ),
-                          const SizedBox(height: 16),
-
-                          // Selected Lyrics (1..6 lines) — fixed in place, evenly spaced across full card area (1:1 with MP4)
+                          const SizedBox(width: 10),
                           Expanded(
                             child: Column(
-                              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                for (var i = 0; i < lines.length; i++)
-                                  _buildPreviewLyricLine(i, lines[i], activeMs, accent),
+                                Text(
+                                  widget.song.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: Colors.white),
+                                ),
+                                const SizedBox(height: 1),
+                                Text(
+                                  widget.song.artist,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 10.5, color: Colors.white.withValues(alpha: 0.72)),
+                                ),
                               ],
                             ),
                           ),
-                          const SizedBox(height: 12),
-
-                          // Authentic Cadenza mark footer
-                          Row(
-                            children: [
-                              CadenzaMark(size: 18, arcColor: accent, showBadge: false),
-                              const SizedBox(width: 7),
-                              Text(
-                                'Cadenza',
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w800,
-                                  color: Colors.white.withValues(alpha: 0.88),
-                                ),
-                              ),
-                            ],
+                        ],
+                      );
+                      final footerRow = Row(
+                        children: [
+                          CadenzaMark(size: 18, arcColor: accent, showBadge: false),
+                          const SizedBox(width: 7),
+                          Text(
+                            'Cadenza',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w800,
+                              color: Colors.white.withValues(alpha: 0.88),
+                            ),
                           ),
                         ],
-                      ),
-                    ),
+                      );
+                      final lyricsList = Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (var i = 0; i < lines.length; i++) ...[
+                            _buildPreviewLyricLine(i, lines[i], activeMs, accent),
+                            if (i + 1 < lines.length) SizedBox(height: lineGap),
+                          ],
+                        ],
+                      );
+
+                      if (isLiquidCard) {
+                        return Center(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 19, vertical: 22),
+                            child: Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 22),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF10141F).withValues(alpha: theme.liquidGlass ? 0.56 : 0.88),
+                                borderRadius: BorderRadius.circular(22),
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: theme.liquidGlass ? 0.23 : 0.10),
+                                  width: 1.0,
+                                ),
+                              ),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  headerRow,
+                                  const SizedBox(height: 18),
+                                  lyricsList,
+                                  const SizedBox(height: 20),
+                                  footerRow,
+                                ],
+                              ),
+                            ),
+                          ),
+                        );
+                      }
+
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 22),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            headerRow,
+                            const SizedBox(height: 16),
+                            Expanded(
+                              child: Center(
+                                child: Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: lyricsList,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            footerRow,
+                          ],
+                        ),
+                      );
+                    },
                   ),
                 ],
               );
@@ -2002,6 +2037,7 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
           alignment: Alignment.center,
           child: Icon(Icons.add_rounded, size: 22, color: Colors.white.withValues(alpha: 0.72)),
         );
+      case 'cover':
       case 'animated_cover':
         return hasArt
             ? CachedNetworkImage(imageUrl: widget.song.thumbnail, fit: BoxFit.cover)

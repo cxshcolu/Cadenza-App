@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/innertube_service.dart';
+import '../services/lossless_service.dart';
 import 'player_provider.dart';
 
 const kEqPresets = <String, List<double>>{
@@ -62,7 +63,11 @@ const kVibePresets = <VibePreset>[
 ];
 
 class AudioLabState {
-  final String audioQuality; // 'Auto' | 'High' | 'Low'
+  final String audioQuality; // 'Lossless' | 'Auto' | 'High' | 'Low'
+  final bool studioOnly;
+  final bool instantFallback;
+  final int providerWaitSecs;
+  final bool losslessVerified;
 
   // Equalizer (6 bands + Headroom)
   final bool eqEnabled;
@@ -102,6 +107,10 @@ class AudioLabState {
 
   const AudioLabState({
     this.audioQuality = 'Auto',
+    this.studioOnly = false,
+    this.instantFallback = true,
+    this.providerWaitSecs = 8,
+    this.losslessVerified = false,
     this.eqEnabled = false,
     this.eqPreset = 'Hip-Hop',
     this.eqBandsDb = const [5.0, 3.0, -0.5, 1.5, 2.0, 3.0],
@@ -130,6 +139,10 @@ class AudioLabState {
 
   AudioLabState copyWith({
     String? audioQuality,
+    bool? studioOnly,
+    bool? instantFallback,
+    int? providerWaitSecs,
+    bool? losslessVerified,
     bool? eqEnabled,
     String? eqPreset,
     List<double>? eqBandsDb,
@@ -157,6 +170,10 @@ class AudioLabState {
   }) =>
       AudioLabState(
         audioQuality: audioQuality ?? this.audioQuality,
+        studioOnly: studioOnly ?? this.studioOnly,
+        instantFallback: instantFallback ?? this.instantFallback,
+        providerWaitSecs: providerWaitSecs ?? this.providerWaitSecs,
+        losslessVerified: losslessVerified ?? this.losslessVerified,
         eqEnabled: eqEnabled ?? this.eqEnabled,
         eqPreset: eqPreset ?? this.eqPreset,
         eqBandsDb: eqBandsDb ?? this.eqBandsDb,
@@ -192,8 +209,12 @@ class AudioLabController extends Notifier<AudioLabState> {
   }
 
   Future<void> _load() async {
+    await LosslessService.loadSavedSession();
     final p = await SharedPreferences.getInstance();
     final quality = p.getString('al_quality') ?? 'Auto';
+    final studioOnly = p.getBool('al_studio_only') ?? false;
+    final instantFallback = p.getBool('al_instant_fb') ?? true;
+    final providerWaitSecs = (p.getInt('al_wait_secs') ?? 8).clamp(4, 15);
     final eqOn = p.getBool('al_eq_on') ?? false;
     final eqPreset = p.getString('al_eq_preset') ?? 'Hip-Hop';
     final autoPre = p.getBool('al_auto_preamp') ?? false;
@@ -221,6 +242,10 @@ class AudioLabController extends Notifier<AudioLabState> {
     final bands = List<double>.from(kEqPresets[eqPreset] ?? const [0, 0, 0, 0, 0, 0]);
     state = AudioLabState(
       audioQuality: quality,
+      studioOnly: studioOnly,
+      instantFallback: instantFallback,
+      providerWaitSecs: providerWaitSecs,
+      losslessVerified: LosslessService.isSessionActive,
       eqEnabled: eqOn,
       eqPreset: eqPreset,
       eqBandsDb: bands,
@@ -248,6 +273,9 @@ class AudioLabController extends Notifier<AudioLabState> {
     );
 
     InnerTubeService.preferredQuality = quality;
+    LosslessService.studioOnly = studioOnly;
+    LosslessService.providerWaitSecs = providerWaitSecs;
+    cadenzaAudioHandler.instantLosslessFallback = instantFallback;
     cadenzaAudioHandler.setTransition(transition, fadeSecs);
     cadenzaAudioHandler.setPlaybackSpeed(speed, pitch: pitch);
     cadenzaAudioHandler.applyEqualizer(enabled: eqOn, bandDb: bands);
@@ -261,6 +289,40 @@ class AudioLabController extends Notifier<AudioLabState> {
     InnerTubeService.preferredQuality = quality;
     final p = await SharedPreferences.getInstance();
     await p.setString('al_quality', quality);
+    if (quality == 'Lossless') {
+      cadenzaAudioHandler.triggerLosslessUpgrade();
+    }
+  }
+
+  Future<bool> verifyLossless() async {
+    final ok = await LosslessService.verifyWithUser();
+    state = state.copyWith(losslessVerified: LosslessService.isSessionActive);
+    if (ok && state.audioQuality == 'Lossless') {
+      cadenzaAudioHandler.triggerLosslessUpgrade();
+    }
+    return ok;
+  }
+
+  Future<void> setStudioOnly(bool enabled) async {
+    state = state.copyWith(studioOnly: enabled);
+    LosslessService.studioOnly = enabled;
+    final p = await SharedPreferences.getInstance();
+    await p.setBool('al_studio_only', enabled);
+  }
+
+  Future<void> setInstantFallback(bool enabled) async {
+    state = state.copyWith(instantFallback: enabled);
+    cadenzaAudioHandler.instantLosslessFallback = enabled;
+    final p = await SharedPreferences.getInstance();
+    await p.setBool('al_instant_fb', enabled);
+  }
+
+  Future<void> setProviderWaitSecs(int secs) async {
+    final clamped = secs.clamp(4, 15);
+    state = state.copyWith(providerWaitSecs: clamped);
+    LosslessService.providerWaitSecs = clamped;
+    final p = await SharedPreferences.getInstance();
+    await p.setInt('al_wait_secs', clamped);
   }
 
   Future<void> setEqEnabled(bool enabled) async {

@@ -9,10 +9,35 @@ import '../providers/playback_prefs_provider.dart';
 import '../services/lyrics_service.dart';
 import '../services/romanize.dart';
 import '../theme/cadenza_theme.dart';
-import 'cadenza_motion.dart';
 import 'share_lyrics_sheet.dart';
 
 const double kBackingScale = 21.0 / 32.0;
+
+bool _isCenterAgent(String? agent) {
+  if (agent == null || agent.isEmpty) return false;
+  final a = agent.trim().toLowerCase();
+  return a == 'v1000' || a == 'both' || a == 'all' || a == 'group' || a == 'chorus';
+}
+
+TextAlign lyricAlignFor(
+  LyricLine line,
+  List<String> distinctAgents, {
+  bool centerSolo = false,
+}) {
+  if (_isCenterAgent(line.agent)) return TextAlign.center;
+  final leadAgents = distinctAgents.where((a) => !_isCenterAgent(a)).toList();
+  if (leadAgents.length < 2) {
+    return centerSolo ? TextAlign.center : TextAlign.left;
+  }
+  final secondary = line.agent != null && line.agent != leadAgents.first;
+  return secondary ? TextAlign.right : TextAlign.left;
+}
+
+CrossAxisAlignment lyricCrossAlignFor(TextAlign align) => switch (align) {
+      TextAlign.right => CrossAxisAlignment.end,
+      TextAlign.center => CrossAxisAlignment.center,
+      _ => CrossAxisAlignment.start,
+    };
 
 double _smoothstep(double t) {
   final c = t.clamp(0.0, 1.0);
@@ -165,7 +190,17 @@ const double _kFastSecPerChar = 0.10;
 const double _kSlowSecPerChar = 0.34;
 const double _kHeldZoom = 0.075;
 const double _kHeldLiftEm = 0.08;
-const double _kUnsungAlpha = 0.42;
+const double _kUnsungAlpha = 0.54;
+
+// Desktop lyrics_anim.rs resting scale, alpha, recenter & stagger constants
+const double _kActiveScale = 1.06;
+const double _kUpcomingScale = 0.98;
+const double _kPastScale = 0.93;
+const double _kUpcomingAlpha = 0.50;
+const double _kPastAlpha = 0.24;
+const double _kStaggerPerRow = 0.055;
+const int _kStaggerRows = 9;
+const Curve _kRecenterCurve = Cubic(0.22, 1.0, 0.36, 1.0);
 
 double _heldWeight(double startSec, double endSec, String word) {
   final span = (endSec - startSec).clamp(0.0, 30.0);
@@ -293,7 +328,7 @@ _LineLayoutCache _getOrBuildLayoutCache({
     textAlign: textAlign,
     textDirection: TextDirection.ltr,
     maxLines: maxLines,
-  )..layout(maxWidth: maxWidth);
+  )..layout(minWidth: maxWidth, maxWidth: maxWidth);
 
   final unsungStyle = style.copyWith(color: Colors.white.withValues(alpha: _kUnsungAlpha));
   final sungStyle = style.copyWith(color: Colors.white);
@@ -595,16 +630,18 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
   final ScrollController _scroll = ScrollController();
   final GlobalKey _contentKey = GlobalKey();
   late final Ticker _ticker;
-  late final AnimationController _slimeCtrl;
   late List<GlobalKey> _keys;
 
   int _lastActive = -1;
+  int _prevActive = -1;
+  DateTime _lineChangedAt = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _userScrolledAt = DateTime.fromMillisecondsSinceEpoch(0);
-  double _fromTop = 0.0;
-  double _fromHeight = 0.0;
-  double _pillTop = 0.0;
-  double _pillHeight = 0.0;
-  bool _pillMeasured = false;
+
+  // Desktop-style elastic chain-trail stagger springs for rows below the active line
+  List<double> _rowLags = [];
+  List<double> _rowVels = [];
+  double _lastScrollOffset = 0.0;
+  DateTime _lastTickTime = DateTime.now();
 
   Duration _anchorPos = Duration.zero;
   DateTime _anchorTime = DateTime.now();
@@ -615,15 +652,14 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
   @override
   void initState() {
     super.initState();
-    _keys = List.generate(widget.lyrics.lines.length, (_) => GlobalKey());
+    final n = widget.lyrics.lines.length;
+    _keys = List.generate(n, (_) => GlobalKey());
+    _rowLags = List<double>.filled(n, 0.0);
+    _rowVels = List<double>.filled(n, 0.0);
     _anchorPos = widget.position;
     _smoothPos = widget.position;
     _anchorTime = DateTime.now();
-    _slimeCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 560),
-      value: 1.0,
-    );
+    _lastTickTime = DateTime.now();
     _ticker = createTicker(_onTick);
     if (widget.playing && widget.lyrics.synced) {
       _ticker.start();
@@ -634,36 +670,82 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
       final active = _activeIndex(offsetMs);
       if (active >= 0) {
         _lastActive = active;
-        _measureAndSyncPill(active);
         _scrollToLine(active, instant: true);
       }
     });
   }
 
+  /// Critically-damped spring step matching Desktop `damped_step(x, v, target, smooth_time, dt)`.
+  (double, double) _dampedStep(double x, double v, double target, double smoothTime, double dt) {
+    final omega = 2.0 / smoothTime.clamp(0.01, 4.0);
+    final od = omega * dt;
+    final exp = 1.0 / (1.0 + od + 0.48 * od * od + 0.235 * od * od * od);
+    final change = x - target;
+    final temp = (v + omega * change) * dt;
+    final nextV = (v - omega * temp) * exp;
+    final nextX = target + (change + temp) * exp;
+    return (nextX, nextV);
+  }
+
   void _onTick(Duration _) {
     if (!mounted || !widget.playing) return;
-    final elapsed = DateTime.now().difference(_anchorTime);
+    final now = DateTime.now();
+    final dt = (now.difference(_lastTickTime).inMicroseconds / 1e6).clamp(0.001, 0.064);
+    _lastTickTime = now;
+
+    // Step elastic chain-trail stagger springs when auto-scrolling
+    var staggerMoved = false;
+    if (_scroll.hasClients) {
+      final curOff = _scroll.offset;
+      final delta = curOff - _lastScrollOffset;
+      _lastScrollOffset = curOff;
+      final recentlyTouched = now.difference(_userScrolledAt) < const Duration(milliseconds: 3500);
+      if (!recentlyTouched && delta.abs() > 0.05 && delta.abs() < 120.0 && _lastActive >= 0) {
+        final startRow = _lastActive + 1;
+        final endRow = math.min(_rowLags.length, startRow + _kStaggerRows * 2);
+        for (var r = startRow; r < endRow; r++) {
+          _rowLags[r] = (_rowLags[r] + delta * 0.85).clamp(-90.0, 90.0);
+        }
+      }
+    }
+
+    final anchor = _lastActive >= 0 ? _lastActive : 0;
+    for (var r = 0; r < _rowLags.length; r++) {
+      if (_rowLags[r] == 0.0 && _rowVels[r] == 0.0) continue;
+      final k = (r - anchor).clamp(1, _kStaggerRows).toDouble();
+      final (nx, nv) = _dampedStep(_rowLags[r], _rowVels[r], 0.0, _kStaggerPerRow * k, dt);
+      if (nx.abs() < 0.25 && nv.abs() < 3.0) {
+        _rowLags[r] = 0.0;
+        _rowVels[r] = 0.0;
+      } else {
+        _rowLags[r] = nx;
+        _rowVels[r] = nv;
+        staggerMoved = true;
+      }
+    }
+
+    final elapsed = now.difference(_anchorTime);
     final next = _anchorPos + elapsed;
-    if ((next - _smoothPos).inMilliseconds.abs() >= 16) {
+    if ((next - _smoothPos).inMilliseconds.abs() >= 16 || staggerMoved) {
       final offsetMs = ref.read(themeSettingsProvider).lyricsOffsetMs;
       final active = _activeIndexFor(next, offsetMs);
       final lineChanged = widget.lyrics.synced && active != _lastActive && active >= 0;
-      setState(() => _smoothPos = next);
+      setState(() {
+        _smoothPos = next;
+        if (lineChanged) {
+          _prevActive = _lastActive;
+          _lastActive = active;
+          _lineChangedAt = now;
+        }
+      });
       if (lineChanged) {
-        _lastActive = active;
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          _measureAndSyncPill(active);
           final recentlyTouched =
-              DateTime.now().difference(_userScrolledAt) < const Duration(seconds: 4);
+              DateTime.now().difference(_userScrolledAt) < const Duration(milliseconds: 3500);
           if (!recentlyTouched) {
             _scrollToLine(active, instant: false);
           }
         });
-      } else if (active >= 0 && active < widget.lyrics.lines.length) {
-        final curLine = widget.lyrics.lines[active];
-        if (curLine.backing != null || curLine.text.trimRight().endsWith(')')) {
-          _measureAndSyncPill(active);
-        }
       }
     }
   }
@@ -672,9 +754,12 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
   void didUpdateWidget(covariant SyncedLyricsView old) {
     super.didUpdateWidget(old);
     if (old.lyrics.lines.length != widget.lyrics.lines.length) {
-      _keys = List.generate(widget.lyrics.lines.length, (_) => GlobalKey());
+      final n = widget.lyrics.lines.length;
+      _keys = List.generate(n, (_) => GlobalKey());
+      _rowLags = List<double>.filled(n, 0.0);
+      _rowVels = List<double>.filled(n, 0.0);
       _lastActive = -1;
-      _pillMeasured = false;
+      _prevActive = -1;
     }
     if (old.position != widget.position) {
       _anchorPos = widget.position;
@@ -684,6 +769,7 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     final wantTick = widget.playing && widget.lyrics.synced;
     if (wantTick && !_ticker.isActive) {
       _anchorTime = DateTime.now();
+      _lastTickTime = DateTime.now();
       _ticker.start();
     } else if (!wantTick && _ticker.isActive) {
       _ticker.stop();
@@ -692,11 +778,12 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     final offsetMs = ref.read(themeSettingsProvider).lyricsOffsetMs;
     final active = _activeIndex(offsetMs);
     if (widget.lyrics.synced && active != _lastActive && active >= 0) {
+      _prevActive = _lastActive;
       _lastActive = active;
+      _lineChangedAt = DateTime.now();
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        _measureAndSyncPill(active);
         final recentlyTouched =
-            DateTime.now().difference(_userScrolledAt) < const Duration(seconds: 4);
+            DateTime.now().difference(_userScrolledAt) < const Duration(milliseconds: 3500);
         if (!recentlyTouched) {
           _scrollToLine(active, instant: false);
         }
@@ -723,40 +810,6 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     return idx;
   }
 
-  void _measureAndSyncPill(int idx) {
-    if (!mounted || idx < 0 || idx >= _keys.length) return;
-    final itemBox = _keys[idx].currentContext?.findRenderObject() as RenderBox?;
-    final contentBox = _contentKey.currentContext?.findRenderObject() as RenderBox?;
-    if (itemBox == null || contentBox == null || !itemBox.hasSize) return;
-    final relOffset = itemBox.localToGlobal(Offset.zero, ancestor: contentBox);
-    final newTop = relOffset.dy;
-    final newHeight = itemBox.size.height;
-    if (!_pillMeasured) {
-      setState(() {
-        _fromTop = newTop;
-        _fromHeight = newHeight;
-        _pillTop = newTop;
-        _pillHeight = newHeight;
-        _pillMeasured = true;
-      });
-      _slimeCtrl.value = 1.0;
-    } else if ((newTop - _pillTop).abs() > 0.8 || (newHeight - _pillHeight).abs() > 0.8) {
-      // Snapshot current interpolated rect as the new slime origin so mid-flight changes stay silky
-      final t = _slimeCtrl.value;
-      final curTop = _fromTop + (_pillTop - _fromTop) * t;
-      final curHeight = _fromHeight + (_pillHeight - _fromHeight) * t;
-      final movedFar = (newTop - _pillTop).abs() > 14.0;
-      setState(() {
-        _fromTop = curTop;
-        _fromHeight = curHeight;
-        _pillTop = newTop;
-        _pillHeight = newHeight;
-      });
-      _slimeCtrl.duration = Duration(milliseconds: movedFar ? 560 : 280);
-      _slimeCtrl.forward(from: 0.0);
-    }
-  }
-
   void _scrollToLine(int idx, {bool instant = false}) {
     if (!mounted || !_scroll.hasClients || idx < 0 || idx >= _keys.length) return;
     final itemBox = _keys[idx].currentContext?.findRenderObject() as RenderBox?;
@@ -764,22 +817,28 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     if (itemBox == null || contentBox == null || !itemBox.hasSize) return;
     final relY = itemBox.localToGlobal(Offset.zero, ancestor: contentBox).dy;
     final viewportH = _scroll.position.viewportDimension;
-    final desired = (relY - viewportH * 0.30).clamp(0.0, _scroll.position.maxScrollExtent);
+    final desired = (relY - viewportH * 0.34).clamp(0.0, _scroll.position.maxScrollExtent);
     if ((desired - _scroll.offset).abs() < 4.0) return;
-    if (instant) {
+    final farJump = (desired - _scroll.offset).abs() > viewportH * 0.8;
+    if (instant || farJump) {
+      for (var r = 0; r < _rowLags.length; r++) {
+        _rowLags[r] = 0.0;
+        _rowVels[r] = 0.0;
+      }
       _scroll.jumpTo(desired);
+      _lastScrollOffset = desired;
     } else {
+      // Desktop RECENTER_SECS = 950ms on Curve::Recenter
       _scroll.animateTo(
         desired,
-        duration: const Duration(milliseconds: 680),
-        curve: Curves.easeInOutCubic,
+        duration: const Duration(milliseconds: 950),
+        curve: _kRecenterCurve,
       );
     }
   }
 
   @override
   void dispose() {
-    _slimeCtrl.dispose();
     _ticker.dispose();
     _scroll.dispose();
     super.dispose();
@@ -816,8 +875,6 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
         inInstrumentalPause = true;
       }
     }
-    final showLiquidBorder =
-        widget.lyrics.synced && activeIdx >= 0 && _pillMeasured && !inInstrumentalPause;
     // Compute distinct duet singers ONCE per build instead of O(N^2) inside _buildLine!
     final distinctAgents = widget.lyrics.lines
         .where((l) => !l.isBackground && l.agent != null && l.agent!.isNotEmpty)
@@ -835,43 +892,17 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
           colors: [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
-          stops: [0.0, 0.11, 0.87, 1.0],
+          stops: [0.0, 0.14, 0.84, 1.0],
         ).createShader(bounds),
         blendMode: BlendMode.dstIn,
         child: SingleChildScrollView(
           controller: _scroll,
           physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
-          padding: const EdgeInsets.fromLTRB(18, 44, 18, 160),
-          child: Stack(
+          padding: const EdgeInsets.fromLTRB(18, 48, 18, 180),
+          child: Column(
             key: _contentKey,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Organic slime-morphing liquid border that stretches & oozes from lyric to lyric
-              // (expands smoothly for ad-libs, and dissolves cleanly during instrumental pauses!)
-              Positioned.fill(
-                child: IgnorePointer(
-                  child: AnimatedOpacity(
-                    duration: const Duration(milliseconds: 340),
-                    curve: CadenzaCurves.ios,
-                    opacity: showLiquidBorder ? 1.0 : 0.0,
-                    child: AnimatedBuilder(
-                      animation: _slimeCtrl,
-                      builder: (_, _) => CustomPaint(
-                        painter: _SlimeLyricBorderPainter(
-                          fromTop: _fromTop,
-                          fromHeight: _fromHeight,
-                          toTop: _pillTop,
-                          toHeight: _pillHeight,
-                          t: _slimeCtrl.value,
-                          accent: widget.accent,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
                   if (showIntroDots)
                     Padding(
                       padding: const EdgeInsets.only(left: 14, bottom: 18),
@@ -931,11 +962,9 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
                   ),
                 ],
               ),
-            ],
+            ),
           ),
-        ),
-      ),
-    );
+        );
   }
 
   Widget _buildPauseDotsIfNeeded(LyricLine cur, LyricLine next, Duration pos) {
@@ -985,13 +1014,13 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
         : active
             ? 1.0
             : past
-                ? 0.28
-                : (0.54 - distance * 0.06).clamp(0.24, 0.54);
+                ? _kPastAlpha
+                : (_kUpcomingAlpha - (distance - 1).clamp(0, 4) * 0.05).clamp(0.24, _kUpcomingAlpha);
 
-    // Distance-fade depth without spawning 20+ per-line GPU ImageFiltered blur passes
-    // (only apply lightweight blur to the 2 nearest lines when distanceBlur is on)
-    final blurSigma = (theme.distanceBlur && widget.lyrics.synced && !active && distance <= 2)
-        ? (distance * 0.9).clamp(0.0, 2.0)
+    // Desktop progressive distance blur (soft -> medium -> atmospheric) when user isn't scrolling
+    final recentlyScrolled = DateTime.now().difference(_userScrolledAt) < const Duration(milliseconds: 3500);
+    final blurSigma = (theme.distanceBlur && widget.lyrics.synced && !active && !recentlyScrolled)
+        ? (distance * 1.75).clamp(0.0, 5.5)
         : 0.0;
 
     final (displayLine, backingLine) = splitLineBacking(line, lineEnd);
@@ -999,22 +1028,21 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
         ? backingPresence(backingLine.time, backingLine.end ?? lineEnd, pos)
         : 0.0;
 
-    final isSecondaryVoice = distinctAgents.length >= 2 &&
-        line.agent != null &&
-        line.agent != distinctAgents.first;
-    final align = isSecondaryVoice ? TextAlign.right : TextAlign.left;
-    final crossAlign = isSecondaryVoice ? CrossAxisAlignment.end : CrossAxisAlignment.start;
+    final align = lyricAlignFor(line, distinctAgents);
+    final crossAlign = lyricCrossAlignFor(align);
     final bgScale = line.isBackground ? 0.80 : 1.0;
 
+    final lingeringPrev = i == _prevActive &&
+        DateTime.now().difference(_lineChangedAt) < const Duration(milliseconds: 620);
     final Widget leadWidget;
-    if (active && widget.lyrics.synced) {
+    if ((active || lingeringPrev) && widget.lyrics.synced) {
       leadWidget = SmoothKaraokeLine(
         line: displayLine,
         lineEnd: lineEnd,
         position: pos,
-        fontSize: 22.5 * scale * bgScale,
+        fontSize: 24.5 * scale * bgScale,
         textAlign: align,
-        bloom: theme.highBloom && !line.isBackground,
+        bloom: theme.highBloom && !line.isBackground && active,
         accent: widget.accent,
       );
     } else {
@@ -1022,9 +1050,9 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
         displayLine.text,
         textAlign: align,
         style: TextStyle(
-          fontSize: 22.5 * scale * bgScale,
+          fontSize: 24.5 * scale * bgScale,
           fontWeight: line.isBackground ? FontWeight.w600 : FontWeight.w800,
-          height: 1.26,
+          height: 1.24,
           letterSpacing: -0.35,
           color: Colors.white.withValues(alpha: line.isBackground ? 0.72 : 1.0),
         ),
@@ -1040,7 +1068,9 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
               AnimatedSize(
                 duration: const Duration(milliseconds: 300),
                 curve: Curves.easeOutCubic,
-                alignment: isSecondaryVoice ? Alignment.topRight : Alignment.topLeft,
+                alignment: align == TextAlign.right
+                    ? Alignment.topRight
+                    : (align == TextAlign.center ? Alignment.topCenter : Alignment.topLeft),
                 child: bPres > 0.01
                     ? Padding(
                         padding: EdgeInsets.only(top: 5 * bPres),
@@ -1071,7 +1101,7 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     final Widget bodyWithRoman = (roman == null && cleanTrans == null)
         ? textWidget
         : Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: crossAlign,
             children: [
               textWidget,
               if (roman != null) ...[
@@ -1102,51 +1132,61 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     final isHolding = _holdingIndex == i;
     final isLongPressed = _longPressedIndex == i;
     final borderOn = isHolding || isLongPressed;
-    // Constant layout geometry + GPU Transform.scale only -> ZERO layout reflow jumps!
-    final targetScale = isLongPressed ? 1.03 : (isHolding ? 1.015 : (active ? 1.02 : (past ? 0.93 : 0.96)));
-    Widget content = AnimatedScale(
-      scale: targetScale,
-      alignment: isSecondaryVoice ? Alignment.centerRight : Alignment.centerLeft,
-      duration: Duration(milliseconds: isHolding ? 460 : 260),
-      curve: CadenzaCurves.ios,
-      child: AnimatedOpacity(
-        opacity: borderOn ? 1.0 : opacity,
-        duration: Duration(milliseconds: isHolding ? 460 : 260),
-        curve: CadenzaCurves.ios,
-        child: AnimatedContainer(
-          duration: Duration(milliseconds: isHolding ? 480 : 240),
+    // Desktop anchored scaling (1.06 active / 0.98 upcoming / 0.93 past) over LOOK_SECS = 600ms!
+    final targetScale = isLongPressed
+        ? 1.07
+        : (isHolding ? 1.04 : (active ? _kActiveScale : (past ? _kPastScale : _kUpcomingScale)));
+    final lagY = i < _rowLags.length ? _rowLags[i] : 0.0;
+    Widget content = Transform.translate(
+      offset: Offset(0, lagY),
+      child: AnimatedScale(
+        scale: targetScale,
+        alignment: align == TextAlign.right
+            ? Alignment.centerRight
+            : (align == TextAlign.center ? Alignment.center : Alignment.centerLeft),
+        duration: Duration(milliseconds: isHolding ? 460 : 600),
+        curve: Curves.easeOutCubic,
+        child: AnimatedOpacity(
+          opacity: borderOn ? 1.0 : opacity,
+          duration: Duration(milliseconds: isHolding ? 460 : 600),
           curve: Curves.easeOutCubic,
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-          decoration: BoxDecoration(
-            color: borderOn
-                ? widget.accent.withValues(alpha: isLongPressed ? 0.18 : 0.10)
-                : Colors.transparent,
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(
+          child: AnimatedContainer(
+            duration: Duration(milliseconds: isHolding ? 480 : 240),
+            curve: Curves.easeOutCubic,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 11),
+            decoration: BoxDecoration(
               color: borderOn
-                  ? widget.accent.withValues(alpha: isLongPressed ? 0.92 : 0.65)
+                  ? widget.accent.withValues(alpha: isLongPressed ? 0.18 : 0.10)
                   : Colors.transparent,
-              width: 1.6,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(
+                color: borderOn
+                    ? widget.accent.withValues(alpha: isLongPressed ? 0.92 : 0.65)
+                    : Colors.transparent,
+                width: 1.6,
+              ),
+              boxShadow: borderOn
+                  ? [
+                      BoxShadow(
+                        color: widget.accent.withValues(alpha: isLongPressed ? 0.34 : 0.18),
+                        blurRadius: 18,
+                        spreadRadius: 1,
+                      ),
+                    ]
+                  : null,
             ),
-            boxShadow: borderOn
-                ? [
-                    BoxShadow(
-                      color: widget.accent.withValues(alpha: isLongPressed ? 0.34 : 0.18),
-                      blurRadius: 18,
-                      spreadRadius: 1,
-                    ),
-                  ]
-                : null,
+            child: SizedBox(width: double.infinity, child: bodyWithRoman),
           ),
-          child: SizedBox(width: double.infinity, child: bodyWithRoman),
         ),
       ),
     );
 
-    if (blurSigma > 0.2 && !borderOn) {
-      content = ImageFiltered(
-        imageFilter: ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
-        child: content,
+    if (blurSigma > 0.25 && !borderOn) {
+      content = RepaintBoundary(
+        child: ImageFiltered(
+          imageFilter: ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
+          child: content,
+        ),
       );
     }
 
@@ -1190,126 +1230,6 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
       ),
     );
   }
-}
-
-class _SlimeLyricBorderPainter extends CustomPainter {
-  final double fromTop;
-  final double fromHeight;
-  final double toTop;
-  final double toHeight;
-  final double t;
-  final Color accent;
-
-  _SlimeLyricBorderPainter({
-    required this.fromTop,
-    required this.fromHeight,
-    required this.toTop,
-    required this.toHeight,
-    required this.t,
-    required this.accent,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (toHeight <= 1.0 || size.width <= 1.0) return;
-    final p = t.clamp(0.0, 1.0);
-    final movingDown = toTop >= fromTop;
-    final travel = (toTop - fromTop).abs();
-
-    // Asymmetric sticky-slime timing: leading edge reaches out first while trailing edge sticks & snaps after
-    final leadT = Curves.easeOutCubic.transform(p);
-    final trailT = math.pow(p, 1.85).toDouble();
-
-    final fromBottom = fromTop + fromHeight;
-    final toBottom = toTop + toHeight;
-
-    final double top = movingDown
-        ? fromTop + (toTop - fromTop) * trailT
-        : fromTop + (toTop - fromTop) * leadT;
-    final double bottom = movingDown
-        ? fromBottom + (toBottom - fromBottom) * leadT
-        : fromBottom + (toBottom - fromBottom) * trailT;
-
-    final h = (bottom - top).clamp(18.0, 600.0);
-    final w = size.width;
-
-    // Mid-flight organic hourglass waist pinch + soft jelly landing bulge
-    final stretchFrac = (travel / 70.0).clamp(0.0, 1.0);
-    final pinch = math.sin(math.pi * p) * 14.0 * stretchFrac;
-    final landBulge = p > 0.62
-        ? math.sin(math.pi * ((p - 0.62) / 0.38).clamp(0.0, 1.0)) * 2.2 * stretchFrac
-        : 0.0;
-    final inset = (pinch - landBulge).clamp(-3.0, 18.0);
-    final r = (20.0 + pinch * 0.45).clamp(16.0, h * 0.48);
-
-    final path = Path();
-    // Top-left corner -> top edge -> top-right corner
-    path.moveTo(r, top);
-    path.lineTo(w - r, top);
-    path.quadraticBezierTo(w, top, w, top + r);
-    // Right organic slime curve (pinches inward mid-flight, plumps out on landing)
-    path.cubicTo(
-      w - inset,
-      top + h * 0.33,
-      w - inset,
-      top + h * 0.67,
-      w,
-      bottom - r,
-    );
-    // Bottom-right corner -> bottom edge -> bottom-left corner
-    path.quadraticBezierTo(w, bottom, w - r, bottom);
-    path.lineTo(r, bottom);
-    path.quadraticBezierTo(0, bottom, 0, bottom - r);
-    // Left organic slime curve
-    path.cubicTo(
-      inset,
-      top + h * 0.67,
-      inset,
-      top + h * 0.33,
-      0,
-      top + r,
-    );
-    path.quadraticBezierTo(0, top, r, top);
-    path.close();
-
-    final rect = Rect.fromLTWH(0, top, w, h);
-
-    // Translucent liquid glass slime fill
-    final fillPaint = Paint()
-      ..shader = LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [
-          Colors.white.withValues(alpha: 0.14),
-          accent.withValues(alpha: 0.07),
-          Colors.white.withValues(alpha: 0.05),
-        ],
-      ).createShader(rect);
-    canvas.drawPath(path, fillPaint);
-
-    // Specular rim stroke hugging the morphing slime contour
-    final strokePaint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.1
-      ..shader = LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [
-          Colors.white.withValues(alpha: 0.26),
-          Colors.white.withValues(alpha: 0.10),
-        ],
-      ).createShader(rect);
-    canvas.drawPath(path, strokePaint);
-  }
-
-  @override
-  bool shouldRepaint(covariant _SlimeLyricBorderPainter old) =>
-      old.fromTop != fromTop ||
-      old.fromHeight != fromHeight ||
-      old.toTop != toTop ||
-      old.toHeight != toHeight ||
-      old.t != t ||
-      old.accent != accent;
 }
 
 /// Desktop `InterludeState` wavy 3-dot intro / long pause indicator (`• • •`):

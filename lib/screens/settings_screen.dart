@@ -106,8 +106,8 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   static const _subTabs = <List<String>>[
     ['Account', 'Integrations', 'App behaviour', 'Advanced'],
-    ['Customisation', 'Now playing'],
-    ['Audio Lab', 'Playback'],
+    ['Customisation', 'Now playing', 'Performance'],
+    ['Sound Deck', 'Playback'],
     ['Local music', 'Storage', 'Telemetry'],
   ];
 
@@ -391,9 +391,20 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
           borderRadius: 20,
           child: Column(
             children: [
-              _hubItem(Icons.auto_awesome_rounded, 'Customisation', 'Theme, Liquid Glass & performance', () => _openSub(1, 0)),
+              _hubItem(Icons.auto_awesome_rounded, 'Customisation', 'Theme, Liquid Glass & wallpaper', () => _openSub(1, 0)),
               const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
               _hubItem(Icons.chat_bubble_outline_rounded, 'Now playing', prefs.edgeToEdgePlayer ? 'Edge to edge' : 'Studio Square', () => _openSub(1, 1)),
+              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
+              _hubItem(
+                Icons.speed_rounded,
+                'Performance',
+                switch (theme.performanceMode) {
+                  'performance' => 'Lite · Low-end optimized',
+                  'quality' => 'High Quality · Full effects',
+                  _ => 'Balanced · Smooth & responsive',
+                },
+                () => _openSub(1, 2),
+              ),
             ],
           ),
         ),
@@ -404,7 +415,7 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
           borderRadius: 20,
           child: Column(
             children: [
-              _hubItem(Icons.volume_up_rounded, 'Audio Lab', 'Equalizer, Reverb, Speed & 8D', () => _openSub(2, 0)),
+              _hubItem(Icons.volume_up_rounded, 'Sound Deck', 'Equalizer, Reverb, Speed & 8D', () => _openSub(2, 0)),
               const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
               _hubItem(Icons.play_arrow_rounded, 'Playback', ref.watch(audioLabProvider).transitionMode, () => _openSub(2, 1)),
             ],
@@ -502,7 +513,7 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
       (Icons.person_outline_rounded, 'Account & Bindings', 'Cadenza ID, Discord, Google', () => _openSub(0, 0)),
       (Icons.auto_awesome_rounded, 'Customisation', 'Theme, Liquid Glass, Wallpaper, Particles', () => _openSub(1, 0)),
       (Icons.chat_bubble_outline_rounded, 'Now playing', 'Edge to edge, Lyrics blur, Bloom', () => _openSub(1, 1)),
-      (Icons.volume_up_rounded, 'Audio Lab', 'Equalizer, Reverb, 8D Audio, Peak Limiter, Quality, Speed & Vibe, Transition', () => _openSub(2, 0)),
+      (Icons.volume_up_rounded, 'Sound Deck', 'Equalizer, Reverb, 8D Audio, Peak Limiter, Quality, Speed & Vibe, Transition', () => _openSub(2, 0)),
       (Icons.play_arrow_rounded, 'Playback', 'Autoplay radio, Smooth Fade, Gapless', () => _openSub(2, 1)),
       (Icons.hub_outlined, 'Integrations', 'Discord RPC, Spotify Import, Last.fm, ListenBrainz, Cadenza Link', () => _openSub(0, 1)),
       (Icons.tune_rounded, 'App behaviour', 'Explicit filter, Setup Cadenza', () => _openSub(0, 2)),
@@ -569,7 +580,11 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
       };
     }
     if (g == 1) {
-      return s == 0 ? _customisationTab(theme) : _nowPlayingTab(theme, prefs);
+      return switch (s) {
+        0 => _customisationTab(theme),
+        1 => _nowPlayingTab(theme, prefs),
+        _ => _performanceTab(theme),
+      };
     }
     if (g == 2) {
       return s == 0 ? _audioLabTab(theme) : _playbackTab(theme);
@@ -579,6 +594,201 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
       1 => _storageTab(theme),
       _ => _telemetryTab(theme, discord),
     };
+  }
+
+  // ---------------- PERFORMANCE ----------------
+
+  List<Widget> _performanceTab(ThemeSettings theme) {
+    final tCtrl = ref.read(themeSettingsProvider.notifier);
+    const presets = [
+      ('performance', 'Lite', 'Disables live glass shaders, blur, particles & animated covers for older devices and longer battery life', 'FASTEST'),
+      ('balanced', 'Balanced', 'Liquid Glass on floating chrome with ultra-responsive scrolling cards and smooth motion', 'RECOMMENDED'),
+      ('quality', 'High Quality', 'Full Liquid Glass styling, live lyrics bloom, distance blur & ambient atmosphere', 'MAX'),
+    ];
+    return [
+      _sectionHeader('PERFORMANCE PRESET'),
+      GlassSurface(
+        borderRadius: 20,
+        child: Column(
+          children: [
+            for (var i = 0; i < presets.length; i++) ...[
+              if (i > 0) const Divider(height: 1, color: Color(0x16FFFFFF)),
+              InkWell(
+                onTap: () => tCtrl.applyPerformancePreset(presets[i].$1),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                  color: theme.performanceMode == presets[i].$1
+                      ? theme.accent.withValues(alpha: 0.10)
+                      : Colors.transparent,
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Text(presets[i].$2, style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700)),
+                                const SizedBox(width: 8),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: theme.performanceMode == presets[i].$1
+                                        ? theme.accent.withValues(alpha: 0.24)
+                                        : Colors.white.withValues(alpha: 0.08),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    presets[i].$4,
+                                    style: TextStyle(
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: theme.performanceMode == presets[i].$1 ? theme.accent : Colors.white70,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 3),
+                            Text(presets[i].$3, style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Container(
+                        width: 20,
+                        height: 20,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: theme.performanceMode == presets[i].$1 ? theme.accent : CadenzaColors.textTertiary,
+                            width: theme.performanceMode == presets[i].$1 ? 6 : 1.6,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      const SizedBox(height: 16),
+      _sectionHeader('DISPLAY & FRAME RATE'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+        child: Column(
+          children: [
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('High refresh rate', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              subtitle: const Text('Matches your display’s highest refresh rate for fluid scrolling and motion', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: theme.highRefreshRate,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setHighRefreshRate,
+            ),
+            const Divider(height: 1, color: Color(0x16FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Smooth animations', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              subtitle: const Text('Turn off to reduce motion and speed up page transitions', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: theme.animationsEnabled,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setAnimationsEnabled,
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 16),
+      _sectionHeader('GPU EFFECTS'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+        child: Column(
+          children: [
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Liquid Glass on scrolling cards', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              subtitle: const Text('Adds specular glass edges to cards while scrolling', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: theme.liquidCards,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.toggleCards,
+            ),
+            const Divider(height: 1, color: Color(0x16FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Backdrop blur', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              value: theme.blurEnabled,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setBlurEnabled,
+            ),
+            const Divider(height: 1, color: Color(0x16FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Animated player backdrop', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              value: theme.animatedBackdrop,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setAnimatedBackdrop,
+            ),
+            const Divider(height: 1, color: Color(0x16FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Animated covers', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              value: theme.animatedCovers,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setAnimatedCovers,
+            ),
+            const Divider(height: 1, color: Color(0x16FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Lyrics distance blur', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              value: theme.distanceBlur,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setDistanceBlur,
+            ),
+            const Divider(height: 1, color: Color(0x16FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Lyrics glow bloom', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              value: theme.highBloom,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setHighBloom,
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 16),
+      _sectionHeader('MEMORY'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+        child: Column(
+          children: [
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Low-memory image cache', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              subtitle: const Text('Caps artwork RAM to 32 MB for 2–4 GB phones', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: theme.lowMemoryCache,
+              activeThumbColor: theme.accent,
+              onChanged: tCtrl.setLowMemoryCache,
+            ),
+            const Divider(height: 1, color: Color(0x16FFFFFF)),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.cleaning_services_rounded, color: Colors.white),
+              title: const Text('Trim image RAM now', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              trailing: const Icon(Icons.chevron_right_rounded, color: CadenzaColors.textTertiary),
+              onTap: () {
+                tCtrl.trimImageMemoryNow();
+                ref.read(toastProvider.notifier).show('Image memory cleared.');
+              },
+            ),
+          ],
+        ),
+      ),
+    ];
   }
 
   // ---------------- GROUP 0: ACCOUNT & SYSTEM ----------------
@@ -1790,7 +2000,7 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
     const bandLabels = ['60Hz', '230Hz', '910Hz', '3.6k', '14k'];
 
     return [
-      const Text('Audio Lab', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
+      const Text('Sound Deck', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
       const SizedBox(height: 14),
 
       // 1. Audio Quality (Auto / High / Low)

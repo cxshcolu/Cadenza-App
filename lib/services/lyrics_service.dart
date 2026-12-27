@@ -987,26 +987,38 @@ class LyricsService {
 
   int _accuracyScore(LyricsResult r, SongItem song) {
     int score = switch (r.kind) {
-      LyricsSyncKind.word => 120,
+      LyricsSyncKind.word => 135,
       LyricsSyncKind.line => 80,
-      LyricsSyncKind.plain => 20,
+      LyricsSyncKind.plain => 15,
     };
     if (r.lines.length < 4) {
-      score -= 60;
+      score -= 70;
     } else if (r.lines.length >= 12) {
-      score += 15;
+      score += 18;
     }
+    if (r.isWordSynced && r.lines.isNotEmpty) {
+      final wordLines = r.lines.where((l) => l.hasWordSync).length;
+      final ratio = wordLines / r.lines.length;
+      if (ratio >= 0.65) {
+        score += 24;
+      } else if (ratio < 0.25) {
+        score -= 30;
+      }
+    }
+    final hasAgents = r.lines.any((l) => l.agent != null && l.agent!.isNotEmpty);
+    if (hasAgents) score += 10;
+
     final songDur = song.durationSecs;
-    if (r.synced && songDur != null && songDur > 45 && r.lines.isNotEmpty) {
+    if (r.synced && songDur != null && songDur > 35 && r.lines.isNotEmpty) {
       final lastSec = (r.lines.last.end ?? r.lines.last.time).inSeconds;
-      if (lastSec > songDur + 28) {
-        // Lyrics run way past the end of the track -> likely wrong version/remix
-        score -= 90;
-      } else if (lastSec < (songDur * 0.25).round()) {
-        // Lyrics end way too early -> likely truncated/snippet
-        score -= 70;
-      } else if ((songDur - lastSec).abs() <= 25) {
-        score += 20;
+      if (lastSec > songDur + 20) {
+        score -= 110;
+      } else if (lastSec < (songDur * 0.30).round()) {
+        score -= 85;
+      } else if ((songDur - lastSec).abs() <= 14) {
+        score += 28;
+      } else if ((songDur - lastSec).abs() <= 26) {
+        score += 14;
       }
     }
     return score;

@@ -26,17 +26,22 @@ class GlassSurface extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final useLiquid = ref.watch(themeSettingsProvider.select((t) => t.liquidGlass));
+    final liquidCards = ref.watch(themeSettingsProvider.select((t) => t.liquidCards));
+    final perfMode = ref.watch(themeSettingsProvider.select((t) => t.performanceMode));
     final s = ref.watch(themeSettingsProvider.select((t) => t.liquidStrength)).clamp(0.2, 1.0);
     final rim = ref.watch(themeSettingsProvider.select((t) => t.liquidRim));
     final blurOn = ref.watch(themeSettingsProvider.select((t) => t.blurEnabled));
     final radius = BorderRadius.circular(borderRadius);
 
-    // Never double-refract: if an ancestor GlassSurface already established a refractive layer,
-    // render a clean zero-shader translucent solid well per liquid_glass_widgets Rule 2.
+    // Never double-refract; in Balanced mode only floating chrome (modals/nav/mini-player) runs live glass shaders so scrolling stays 60-120fps!
     final inheritedSolid =
         !isModal && InheritedGlassSurfaceStyle.maybeOf(context) == GlassSurfaceStyle.solid;
+    final allowShader = useLiquid &&
+        !inheritedSolid &&
+        perfMode != 'performance' &&
+        (isModal || forceBlur || liquidCards);
 
-    if (useLiquid && !inheritedSolid) {
+    if (allowShader) {
       final bool usePremium = blurOn && (isModal || forceBlur);
       final LiquidGlassSettings settings = isModal
           ? LiquidGlassSettings(
@@ -71,24 +76,25 @@ class GlassSurface extends ConsumerWidget {
                   bodyMode: GlassBodyMode.clear,
                 )
               : LiquidGlassSettings(
-                  glassColor: const Color(0xFF141826).withValues(alpha: 0.32 + 0.14 * (1.0 - s)),
-                  thickness: 16.0 + 10.0 * s,
-                  blur: blurOn ? (3.0 + 3.0 * s) : 0.0,
-                  refractiveIndex: 1.28 + 0.12 * s,
-                  chromaticAberration: 0.012 + 0.016 * s,
-                  lightIntensity: rim ? (0.56 + 0.26 * s) : 0.14,
-                  fresnelStrength: rim ? (0.82 + 0.24 * s) : 0.20,
-                  rimLight: rim ? (0.32 + 0.20 * s) : 0.0,
-                  saturation: 1.25 + 0.20 * s,
-                  glowIntensity: 0.48 + 0.20 * s,
+                  glassColor: const Color(0xFF141826).withValues(alpha: 0.36 + 0.14 * (1.0 - s)),
+                  thickness: 12.0 + 8.0 * s,
+                  blur: 0.0,
+                  refractiveIndex: 1.22 + 0.10 * s,
+                  chromaticAberration: 0.008 + 0.010 * s,
+                  lightIntensity: rim ? (0.54 + 0.24 * s) : 0.14,
+                  fresnelStrength: rim ? (0.78 + 0.22 * s) : 0.20,
+                  rimLight: rim ? (0.30 + 0.18 * s) : 0.0,
+                  saturation: 1.18 + 0.16 * s,
+                  glowIntensity: 0.42 + 0.18 * s,
                   specularSharpness: GlassSpecularSharpness.sharp,
                   lensModel: GlassLensModel.paraxial,
                   bodyMode: GlassBodyMode.clear,
                 );
 
+      final ownLayer = isModal || forceBlur;
       return RepaintBoundary(
         child: GlassContainer(
-          useOwnLayer: true,
+          useOwnLayer: ownLayer,
           padding: padding,
           clipBehavior: Clip.antiAlias,
           shape: LiquidRoundedSuperellipse(borderRadius: borderRadius),

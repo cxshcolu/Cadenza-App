@@ -2,9 +2,10 @@ import 'dart:math' as math;
 import 'dart:ui';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../theme/cadenza_theme.dart';
 
-class WarpedBackdrop extends StatefulWidget {
+class WarpedBackdrop extends ConsumerStatefulWidget {
   final String imageUrl;
   final bool playing;
   final Color fallbackAccent;
@@ -17,10 +18,10 @@ class WarpedBackdrop extends StatefulWidget {
   });
 
   @override
-  State<WarpedBackdrop> createState() => _WarpedBackdropState();
+  ConsumerState<WarpedBackdrop> createState() => _WarpedBackdropState();
 }
 
-class _WarpedBackdropState extends State<WarpedBackdrop>
+class _WarpedBackdropState extends ConsumerState<WarpedBackdrop>
     with SingleTickerProviderStateMixin {
   late final AnimationController _flow;
 
@@ -31,15 +32,13 @@ class _WarpedBackdropState extends State<WarpedBackdrop>
       vsync: this,
       duration: const Duration(seconds: 22),
     );
-    if (widget.playing) _flow.repeat();
   }
 
-  @override
-  void didUpdateWidget(covariant WarpedBackdrop old) {
-    super.didUpdateWidget(old);
-    if (widget.playing && !_flow.isAnimating) {
+  void _syncFlow(bool allowAnim) {
+    final want = widget.playing && allowAnim;
+    if (want && !_flow.isAnimating) {
       _flow.repeat();
-    } else if (!widget.playing && _flow.isAnimating) {
+    } else if (!want && _flow.isAnimating) {
       _flow.stop();
     }
   }
@@ -52,22 +51,35 @@ class _WarpedBackdropState extends State<WarpedBackdrop>
 
   @override
   Widget build(BuildContext context) {
-    // Cached blurred child inside its own RepaintBoundary -> blurred ONCE per song, not 60x/sec!
-    final Widget? blurredArt = widget.imageUrl.isEmpty
+    final animOn = ref.watch(themeSettingsProvider.select((t) => t.animatedBackdrop && t.performanceMode != 'performance'));
+    final blurOn = ref.watch(themeSettingsProvider.select((t) => t.blurEnabled && t.performanceMode != 'performance'));
+    _syncFlow(animOn);
+
+    final Widget? artLayer = widget.imageUrl.isEmpty
         ? null
         : RepaintBoundary(
-            child: ImageFiltered(
-              imageFilter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
-              child: CachedNetworkImage(
-                imageUrl: widget.imageUrl,
-                memCacheWidth: 96,
-                memCacheHeight: 96,
-                fit: BoxFit.cover,
-                color: Colors.black.withValues(alpha: 0.12),
-                colorBlendMode: BlendMode.darken,
-                errorWidget: (_, _, _) => _accentFallback(),
-              ),
-            ),
+            child: blurOn
+                ? ImageFiltered(
+                    imageFilter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                    child: CachedNetworkImage(
+                      imageUrl: widget.imageUrl,
+                      memCacheWidth: 72,
+                      memCacheHeight: 72,
+                      fit: BoxFit.cover,
+                      color: Colors.black.withValues(alpha: 0.14),
+                      colorBlendMode: BlendMode.darken,
+                      errorWidget: (_, _, _) => _accentFallback(),
+                    ),
+                  )
+                : CachedNetworkImage(
+                    imageUrl: widget.imageUrl,
+                    memCacheWidth: 48,
+                    memCacheHeight: 48,
+                    fit: BoxFit.cover,
+                    color: Colors.black.withValues(alpha: 0.42),
+                    colorBlendMode: BlendMode.darken,
+                    errorWidget: (_, _, _) => _accentFallback(),
+                  ),
           );
 
     return RepaintBoundary(
@@ -75,24 +87,25 @@ class _WarpedBackdropState extends State<WarpedBackdrop>
         fit: StackFit.expand,
         children: [
           const ColoredBox(color: CadenzaColors.bg),
-          if (blurredArt != null)
-            AnimatedBuilder(
-              animation: _flow,
-              builder: (context, child) {
-                final t = _flow.value * math.pi * 2.0;
-                final dx = math.sin(t) * 18.0 + math.cos(t * 0.6) * 10.0;
-                final dy = math.cos(t * 0.7) * 18.0 + math.sin(t * 0.9) * 10.0;
-                final scale = 1.38 + math.sin(t * 0.5) * 0.05;
-                return Transform.translate(
-                  offset: Offset(dx, dy),
-                  child: Transform.scale(scale: scale, child: child),
-                );
-              },
-              child: blurredArt,
-            )
+          if (artLayer != null)
+            animOn
+                ? AnimatedBuilder(
+                    animation: _flow,
+                    builder: (context, child) {
+                      final t = _flow.value * math.pi * 2.0;
+                      final dx = math.sin(t) * 16.0 + math.cos(t * 0.6) * 8.0;
+                      final dy = math.cos(t * 0.7) * 16.0 + math.sin(t * 0.9) * 8.0;
+                      final scale = 1.36 + math.sin(t * 0.5) * 0.04;
+                      return Transform.translate(
+                        offset: Offset(dx, dy),
+                        child: Transform.scale(scale: scale, child: child),
+                      );
+                    },
+                    child: artLayer,
+                  )
+                : Transform.scale(scale: 1.25, child: artLayer)
           else
             _accentFallback(),
-          // Vibrant album-art wash vignette matching Cadenza WARP_SHADE
           const DecoratedBox(
             decoration: BoxDecoration(
               gradient: LinearGradient(

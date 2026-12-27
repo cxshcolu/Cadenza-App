@@ -166,7 +166,7 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
                     const Icon(Icons.arrow_back_ios_new_rounded, size: 13, color: Colors.white),
                     const SizedBox(width: 6),
                     Text(
-                      _page == AudioLabPage.hub ? 'Settings' : 'Audio Lab',
+                      _page == AudioLabPage.hub ? 'Settings' : 'Sound Deck',
                       style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white),
                     ),
                   ],
@@ -178,7 +178,7 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
           ...switch (_page) {
             AudioLabPage.hub => _buildHub(lab),
             AudioLabPage.eightD => _buildEightD(lab, labCtrl, theme.accent, playing),
-            AudioLabPage.quality => _buildQuality(lab, labCtrl),
+            AudioLabPage.quality => _buildQuality(lab, labCtrl, theme.accent),
             AudioLabPage.equalizer => _buildEqualizer(lab, labCtrl, theme.accent),
             AudioLabPage.limiter => _buildLimiter(lab, labCtrl, theme.accent, playing),
             AudioLabPage.reverb => _buildReverb(lab, labCtrl, theme.accent),
@@ -194,7 +194,7 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
 
   List<Widget> _buildHub(AudioLabState lab) {
     return [
-      const Text('Audio Lab', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800, letterSpacing: -0.5)),
+      const Text('Sound Deck', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800, letterSpacing: -0.5)),
       const SizedBox(height: 14),
       _hubCard(
         icon: Icons.swap_vert_rounded,
@@ -414,42 +414,227 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
 
   // ===================== 2. AUDIO QUALITY (Screenshot 3) =====================
 
-  List<Widget> _buildQuality(AudioLabState lab, AudioLabController ctrl) {
+  List<Widget> _buildQuality(AudioLabState lab, AudioLabController ctrl, Color accent) {
+    const tiers = [
+      ('Lossless', 'Bit-perfect FLAC when available, falls back cleanly', 'FLAC'),
+      ('High', 'Highest bitrate Opus / AAC stream', 'OPUS'),
+      ('Auto', 'Adapts to your network connection', 'AUTO'),
+      ('Low', 'Data-saving stream for slower connections', 'SAVER'),
+    ];
     return [
       const Text('Audio Quality', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800)),
       const SizedBox(height: 14),
+      const Padding(
+        padding: EdgeInsets.only(left: 4, bottom: 8),
+        child: Text(
+          'STREAMING TIER',
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 1.0,
+            color: CadenzaColors.textSecondary,
+          ),
+        ),
+      ),
       GlassSurface(
         borderRadius: 20,
         child: Column(
           children: [
-            for (var i = 0; i < 3; i++) ...[
+            for (var i = 0; i < tiers.length; i++) ...[
               if (i > 0) const Divider(height: 1, color: Color(0x16FFFFFF)),
-              _qualityRow(const ['Auto', 'High', 'Low'][i], lab.audioQuality, ctrl.setAudioQuality),
+              _qualityRow(
+                tiers[i].$1,
+                tiers[i].$2,
+                tiers[i].$3,
+                lab.audioQuality,
+                accent,
+                ctrl.setAudioQuality,
+              ),
             ],
+          ],
+        ),
+      ),
+      const SizedBox(height: 18),
+      const Padding(
+        padding: EdgeInsets.only(left: 4, bottom: 8),
+        child: Text(
+          'LOSSLESS OPTIONS',
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 1.0,
+            color: CadenzaColors.textSecondary,
+          ),
+        ),
+      ),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        child: Column(
+          children: [
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: (lab.losslessVerified ? const Color(0xFF34D399) : accent).withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(
+                  lab.losslessVerified ? Icons.verified_rounded : Icons.shield_outlined,
+                  size: 18,
+                  color: lab.losslessVerified ? const Color(0xFF34D399) : accent,
+                ),
+              ),
+              title: const Text('Lossless verification', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              subtitle: Text(
+                lab.losslessVerified ? 'Session active — FLAC ready' : 'Quick check needed before FLAC streams',
+                style: TextStyle(
+                  fontSize: 11.8,
+                  color: lab.losslessVerified ? const Color(0xFF34D399) : CadenzaColors.textSecondary,
+                ),
+              ),
+              trailing: SpringTap(
+                onTap: () => ctrl.verifyLossless(),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                  decoration: BoxDecoration(
+                    color: lab.losslessVerified ? Colors.white.withValues(alpha: 0.10) : accent,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    lab.losslessVerified ? 'Re-verify' : 'Verify',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      color: lab.losslessVerified ? Colors.white : const Color(0xFF0B0D12),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const Divider(height: 1, color: Color(0x16FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              secondary: Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(Icons.music_note_rounded, size: 17, color: Colors.white),
+              ),
+              title: const Text('Use only studio version', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+              value: lab.studioOnly,
+              activeThumbColor: accent,
+              onChanged: ctrl.setStudioOnly,
+            ),
+            const Divider(height: 1, color: Color(0x16FFFFFF)),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              secondary: Container(
+                width: 34,
+                height: 34,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.10),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(Icons.bolt_rounded, size: 17, color: Colors.white),
+              ),
+              title: const Text(
+                'Play standard quality first while lossless loads',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+              ),
+              value: lab.instantFallback,
+              activeThumbColor: accent,
+              onChanged: ctrl.setInstantFallback,
+            ),
+            const Divider(height: 1, color: Color(0x16FFFFFF)),
+            Padding(
+              padding: const EdgeInsets.only(top: 10, bottom: 4),
+              child: _slider(
+                'Provider wait',
+                '${lab.providerWaitSecs}s',
+                lab.providerWaitSecs.toDouble().clamp(4.0, 15.0),
+                4.0,
+                15.0,
+                (v) => ctrl.setProviderWaitSecs(v.round()),
+              ),
+            ),
           ],
         ),
       ),
     ];
   }
 
-  Widget _qualityRow(String label, String current, ValueChanged<String> onPick) {
+  Widget _qualityRow(
+    String label,
+    String subtitle,
+    String badge,
+    String current,
+    Color accent,
+    ValueChanged<String> onPick,
+  ) {
     final selected = current == label;
+    final isLossless = label == 'Lossless';
+    final badgeFg = isLossless ? accent : Colors.white.withValues(alpha: 0.78);
+    final badgeBg = isLossless
+        ? accent.withValues(alpha: selected ? 0.26 : 0.14)
+        : Colors.white.withValues(alpha: selected ? 0.14 : 0.08);
     return InkWell(
       onTap: () => onPick(label),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-        color: selected ? Colors.white.withValues(alpha: 0.06) : Colors.transparent,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        color: selected ? accent.withValues(alpha: 0.10) : Colors.transparent,
         child: Row(
           children: [
-            Text(label, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.white)),
-            const Spacer(),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Text(label, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.white)),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: badgeBg,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: badgeFg.withValues(alpha: 0.34), width: 1),
+                        ),
+                        child: Text(
+                          badge,
+                          style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0.6,
+                            color: badgeFg,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
             Container(
               width: 20,
               height: 20,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 border: Border.all(
-                  color: selected ? Colors.white : CadenzaColors.textTertiary,
+                  color: selected ? accent : CadenzaColors.textTertiary,
                   width: selected ? 6 : 1.6,
                 ),
               ),
