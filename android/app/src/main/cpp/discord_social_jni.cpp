@@ -219,6 +219,7 @@ static void on_authorize(Opaque* res, DiscordString code, DiscordString redirect
         emit_to_kotlin("error", msg.empty() ? "Discord authorization cancelled." : msg, "");
         return;
     }
+    emit_to_kotlin("authorized", "", "");
     g_api.Client_GetToken(&g_client, g_app_id, code, to_dstr(g_verifier), redirect, on_token, nullptr, nullptr);
 }
 
@@ -348,11 +349,10 @@ static void worker_loop() {
                     g_api.Verifier_Verifier(&verifier, &vs);
                     g_verifier = from_dstr(vs);
                     g_api.Verifier_Challenge(&verifier, &challenge);
-                    DiscordString scopes{nullptr, 0};
-                    g_api.Client_GetDefaultPresenceScopes(&scopes);
+                    const std::string minScopes = "identify activities.write";
                     g_api.AuthArgs_Init(&args);
                     g_api.AuthArgs_SetClientId(&args, cmd.appId);
-                    g_api.AuthArgs_SetScopes(&args, scopes);
+                    g_api.AuthArgs_SetScopes(&args, to_dstr(minScopes));
                     g_api.AuthArgs_SetCodeChallenge(&args, &challenge);
                     g_api.Client_Authorize(&g_client, &args, on_authorize, nullptr, nullptr);
                     g_api.AuthArgs_Drop(&args);

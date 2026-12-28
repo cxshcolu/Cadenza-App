@@ -96,24 +96,29 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
   CadenzaPlayerState build() {
     final h = cadenzaAudioHandler;
     _subs.add(h.playingStream.listen((p) {
+      if (ref.read(connectProvider).isPlayingRemotely) return;
       state = state.copyWith(playing: p);
     }));
     _subs.add(h.processingStateStream.listen((st) {
+      if (ref.read(connectProvider).isPlayingRemotely) return;
       final buf = st == ProcessingState.loading || st == ProcessingState.buffering;
       state = state.copyWith(buffering: buf);
     }));
     _subs.add(h.positionStream.listen((pos) {
+      if (ref.read(connectProvider).isPlayingRemotely) return;
       final eff = (pos == Duration.zero && h.effectivePosition > Duration.zero)
           ? h.effectivePosition
           : pos;
       state = state.copyWith(position: eff);
     }));
     _subs.add(h.durationStream.listen((dur) {
+      if (ref.read(connectProvider).isPlayingRemotely) return;
       if (dur != null) {
         state = state.copyWith(duration: dur);
       }
     }));
     _subs.add(h.onMetaChanged.listen((_) {
+      if (ref.read(connectProvider).isPlayingRemotely) return;
       final dur = h.player.duration ??
           (h.currentSong?.durationSecs != null
               ? Duration(seconds: h.currentSong!.durationSecs!)
@@ -161,14 +166,15 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
 
   PlayerController() : initialState = const CadenzaPlayerState();
 
-  /// Mirrors the active remote device's song, server-clock-calibrated live timestamp, and queue into the UI player.
-  void syncFromRemote(LiveSessionState remote, {int? serverNowMs}) {
+  /// Mirrors the active remote device's song, smooth dead-reckoned timestamp, and queue into the UI player.
+  void syncFromRemote(LiveSessionState remote, {int? serverNowMs, int? overridePositionMs}) {
     final s = remote.song;
     if (s == null) return;
     final dur = s.durationSecs != null && s.durationSecs! > 0
         ? Duration(seconds: s.durationSecs!)
         : (state.current?.id == s.id ? state.duration : const Duration(minutes: 3));
-    final rawMs = serverNowMs != null ? remote.livePositionMsAt(serverNowMs) : remote.livePositionMs;
+    final rawMs = overridePositionMs ??
+        (serverNowMs != null ? remote.livePositionMsAt(serverNowMs) : remote.livePositionMs);
     final pos = Duration(milliseconds: rawMs.clamp(0, dur.inMilliseconds > 0 ? dur.inMilliseconds : 99999999));
     state = state.copyWith(
       current: s,

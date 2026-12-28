@@ -798,14 +798,20 @@ class MainActivity : AudioServiceActivity() {
     @Suppress("unused")
     fun onDiscordEvent(kind: String, a: String, b: String) {
         runOnUiThread {
-            if (kind == "tokens" || kind == "error") {
+            if (kind == "authorized" || kind == "tokens" || kind == "error") {
                 try {
                     val bringFront = Intent(this, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        )
                     }
                     startActivity(bringFront)
                 } catch (_: Throwable) {}
             }
+            if (kind == "authorized") return@runOnUiThread
             discordChannel?.invokeMethod(
                 "event",
                 mapOf("kind" to kind, "a" to a, "b" to b)

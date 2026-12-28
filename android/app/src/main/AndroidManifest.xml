@@ -41,8 +41,10 @@
         <activity
             android:name="com.discord.socialsdk.AuthenticationActivity"
             android:exported="true"
-            android:launchMode="singleTask"
-            tools:node="merge">
+            android:launchMode="singleTop"
+            android:noHistory="true"
+            tools:node="merge"
+            tools:replace="android:launchMode">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />

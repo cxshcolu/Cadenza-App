@@ -121,24 +121,98 @@ class ConnectController extends Notifier<ConnectState> {
   int _clockOffsetMs = 0; // serverNow - localNow
   int _lastHandledCmdSeq = DateTime.now().millisecondsSinceEpoch - 5000;
   int _transferLockUntilMs = 0;
+  int _optimisticUntilMs = 0;
+  int _lastAppliedUpdatedAt = 0;
+  int _lastWsStateLocalMs = 0;
+  String _anchorSongId = '';
+  bool _anchorPlaying = false;
+  double _anchorPosMs = 0.0;
+  int _anchorLocalMs = 0;
+  Timer? _localPushDebounce;
   bool _busy = false;
   bool _inForeground = true;
 
   int get serverNowMs => DateTime.now().millisecondsSinceEpoch + _clockOffsetMs;
   int _nextSeq() => serverNowMs;
 
+  /// Smooth dead-reckoned remote playback position in milliseconds (monotonic, jitter-free).
+  int _smoothRemotePositionMs() {
+    if (_anchorLocalMs == 0) return 0;
+    if (!_anchorPlaying) return _anchorPosMs.round();
+    final elapsed = (DateTime.now().millisecondsSinceEpoch - _anchorLocalMs).clamp(0, 30000);
+    return (_anchorPosMs + elapsed).round();
+  }
+
+  /// Absorbs an incoming remote session snapshot with PLL drift smoothing so lyrics never stutter or jump backwards.
+  void _absorbRemoteClock(LiveSessionState session, {bool forceSnap = false, bool fromWs = false}) {
+    final nowLocal = DateTime.now().millisecondsSinceEpoch;
+    final nowServer = serverNowMs;
+    final songId = session.song?.id ?? '';
+    // Compensate ~70ms one-way WS delivery latency when live over WebSocket
+    final incomingMs = session.livePositionMsAt(nowServer) + (fromWs && session.isPlaying ? 70 : 0);
+    final songChanged = songId != _anchorSongId;
+    final playChanged = session.isPlaying != _anchorPlaying;
+
+    if (forceSnap || _anchorLocalMs == 0 || songChanged || playChanged) {
+      _anchorSongId = songId;
+      _anchorPlaying = session.isPlaying;
+      _anchorPosMs = incomingMs.toDouble();
+      _anchorLocalMs = nowLocal;
+      return;
+    }
+
+    final currentMs = _smoothRemotePositionMs();
+    final drift = incomingMs - currentMs;
+    if (drift.abs() > 1400) {
+      // Real seek on Desktop — snap immediately
+      _anchorPosMs = incomingMs.toDouble();
+      _anchorLocalMs = nowLocal;
+    } else if (drift.abs() > 180) {
+      // Gentle 30% convergence so lyrics stay locked without stuttering or snapping backwards
+      _anchorPosMs = currentMs + drift * 0.30;
+      _anchorLocalMs = nowLocal;
+    }
+  }
+
   @override
   ConnectState build() {
+    ref.listen<CadenzaPlayerState>(playerProvider, (prev, next) {
+      if (state.isPlayingRemotely || state.myDeviceId.isEmpty) return;
+      if (serverNowMs < _transferLockUntilMs) return;
+      if (next.current == null) return;
+      final trackChanged = prev?.current?.id != next.current?.id;
+      final playChanged = prev?.playing != next.playing;
+      final jumped = prev != null &&
+          !trackChanged &&
+          (next.position.inMilliseconds - prev.position.inMilliseconds).abs() > 2500;
+      if (trackChanged || playChanged || jumped) {
+        _scheduleLocalPush();
+      }
+    });
     ref.onDispose(() {
       _pollTimer?.cancel();
       _heartbeatTimer?.cancel();
       _remoteTickTimer?.cancel();
       _wsHeartbeatTimer?.cancel();
+      _localPushDebounce?.cancel();
       _ws?.close();
       _http.close();
     });
     _init();
     return const ConnectState();
+  }
+
+  void _scheduleLocalPush() {
+    _localPushDebounce?.cancel();
+    _localPushDebounce = Timer(const Duration(milliseconds: 180), () {
+      if (state.isPlayingRemotely || serverNowMs < _transferLockUntilMs) return;
+      final c = _creds();
+      if (c == null) return;
+      final (cid, url, key) = c;
+      final player = ref.read(playerProvider);
+      if (player.current == null) return;
+      unawaited(_publishLocalSession(cid, url, key, ref.read(cloudSyncProvider), player));
+    });
   }
 
   String get _platform => Platform.isIOS ? 'ios' : 'android';
@@ -184,11 +258,14 @@ class ConnectController extends Notifier<ConnectState> {
       if (_inForeground) unawaited(_pollTick());
     });
     _remoteTickTimer?.cancel();
-    _remoteTickTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+    _remoteTickTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
       if (!_inForeground) return;
       final remote = state.remoteSession;
       if (state.isPlayingRemotely && remote != null && remote.song != null) {
-        ref.read(playerProvider.notifier).syncFromRemote(remote, serverNowMs: serverNowMs);
+        ref.read(playerProvider.notifier).syncFromRemote(
+              remote,
+              overridePositionMs: _smoothRemotePositionMs(),
+            );
       }
     });
   }
@@ -308,17 +385,24 @@ class ConnectController extends Notifier<ConnectState> {
         final seq = (data['command_seq'] as num?)?.toInt() ?? 0;
         if (targetId == state.myDeviceId && seq > _lastHandledCmdSeq) {
           _lastHandledCmdSeq = seq;
-          unawaited(_executeCommand(data, cloud));
+          unawaited(_executeCommand(data, cloud).then((_) => _scheduleLocalPush()));
         }
       } else if (kind == 'state') {
         final session = _parseSession(data);
         if (session.activeDeviceId.isNotEmpty && session.activeDeviceId != state.myDeviceId) {
+          if (session.updatedAt < _lastAppliedUpdatedAt) return;
+          _lastAppliedUpdatedAt = session.updatedAt;
+          _lastWsStateLocalMs = DateTime.now().millisecondsSinceEpoch;
           if (session.isPlaying && cadenzaAudioHandler.player.playing) {
             unawaited(cadenzaAudioHandler.pause());
           }
+          _absorbRemoteClock(session, fromWs: true);
           state = state.copyWith(remoteSession: session);
           if (session.song != null) {
-            ref.read(playerProvider.notifier).syncFromRemote(session, serverNowMs: serverNowMs);
+            ref.read(playerProvider.notifier).syncFromRemote(
+                  session,
+                  overridePositionMs: _smoothRemotePositionMs(),
+                );
           }
         }
       }
@@ -454,13 +538,25 @@ class ConnectController extends Notifier<ConnectState> {
         final fresh = (nowMs - session.updatedAt).abs() < 35000;
 
         if (!isMeActive && fresh) {
-          // Another device (e.g. Desktop PC) is the selected output: pause local audio strictly & mirror UI state!
+          // Strict single-output rule: pause local audio if another device is playing
           if (session.isPlaying && cadenzaAudioHandler.player.playing) {
             unawaited(cadenzaAudioHandler.pause());
           }
-          state = state.copyWith(remoteSession: session);
-          if (session.song != null) {
-            ref.read(playerProvider.notifier).syncFromRemote(session, serverNowMs: nowMs);
+          // Never let a stale in-flight REST poll overwrite a newer Realtime WS update or optimistic command
+          final wsFresh = (DateTime.now().millisecondsSinceEpoch - _lastWsStateLocalMs) < 6500;
+          if (nowMs >= _optimisticUntilMs && session.updatedAt >= _lastAppliedUpdatedAt) {
+            _lastAppliedUpdatedAt = session.updatedAt;
+            // If Realtime WS is actively delivering live timestamps, don't let delayed REST DB timestamps pull the clock backward!
+            if (!wsFresh || session.song?.id != _anchorSongId || session.isPlaying != _anchorPlaying) {
+              _absorbRemoteClock(session, fromWs: false);
+            }
+            state = state.copyWith(remoteSession: session);
+            if (session.song != null) {
+              ref.read(playerProvider.notifier).syncFromRemote(
+                    session,
+                    overridePositionMs: _smoothRemotePositionMs(),
+                  );
+            }
           }
           return;
         }
@@ -606,13 +702,23 @@ class ConnectController extends Notifier<ConnectState> {
       'updated_at': serverNowMs,
     };
     _broadcastWs({'kind': 'state', ...row});
-    await _http
+    final resp = await _http
         .post(
           Uri.parse('$url/rest/v1/user_live_session?on_conflict=userid'),
           headers: _headers(key, json: true, prefer: 'resolution=merge-duplicates,return=minimal'),
           body: jsonEncode(row),
         )
         .timeout(const Duration(seconds: 8));
+    if (resp.statusCode == 400) {
+      final fallback = Map<String, dynamic>.from(row)..remove('volume');
+      await _http
+          .post(
+            Uri.parse('$url/rest/v1/user_live_session?on_conflict=userid'),
+            headers: _headers(key, json: true, prefer: 'resolution=merge-duplicates,return=minimal'),
+            body: jsonEncode(fallback),
+          )
+          .timeout(const Duration(seconds: 8));
+    }
   }
 
   /// Switches audio output to [target] (either This Phone or an online Desktop/Mobile device).
@@ -625,35 +731,51 @@ class ConnectController extends Notifier<ConnectState> {
     final nextSeq = _nextSeq();
 
     if (target.isMe) {
+      final nowMs = serverNowMs;
       _transferLockUntilMs = 0;
+      _optimisticUntilMs = nowMs + 1800;
+      _lastAppliedUpdatedAt = nowMs;
       // Take over playback locally from remote device
       final remote = state.remoteSession;
       final takeSong = remote?.song ?? player.current;
       final takeQueue = (remote != null && remote.queue.isNotEmpty) ? remote.queue : player.queue;
       final takeIdx = remote != null ? remote.queueIndex : player.index;
-      final takePosMs = remote != null ? remote.livePositionMs : player.position.inMilliseconds;
+      final takePosMs = remote != null ? remote.livePositionMsAt(nowMs) : player.position.inMilliseconds;
 
       _lastHandledCmdSeq = nextSeq;
-      await _http
+      final row = {
+        'userid': cid,
+        'active_device_id': state.myDeviceId,
+        'active_device_name': state.myDeviceName,
+        'active_platform': _platform,
+        if (takeSong != null) 'song_json': cloud.encodeSongForCloud(takeSong),
+        'queue_json': takeQueue.take(30).map(cloud.encodeSongForCloud).toList(),
+        'queue_index': takeIdx,
+        'position_ms': takePosMs,
+        'is_playing': true,
+        'volume': cadenzaAudioHandler.player.volume,
+        'updated_at': nowMs,
+        'command_seq': nextSeq,
+        'pending_command': null,
+      };
+      _broadcastWs({'kind': 'state', ...row});
+      final resp = await _http
           .post(
             Uri.parse('$url/rest/v1/user_live_session?on_conflict=userid'),
             headers: _headers(key, json: true, prefer: 'resolution=merge-duplicates,return=minimal'),
-            body: jsonEncode({
-              'userid': cid,
-              'active_device_id': state.myDeviceId,
-              'active_device_name': state.myDeviceName,
-              'active_platform': _platform,
-              if (takeSong != null) 'song_json': cloud.encodeSongForCloud(takeSong),
-              'queue_json': takeQueue.take(30).map(cloud.encodeSongForCloud).toList(),
-              'queue_index': takeIdx,
-              'position_ms': takePosMs,
-              'is_playing': true,
-              'updated_at': DateTime.now().millisecondsSinceEpoch,
-              'command_seq': nextSeq,
-              'pending_command': null,
-            }),
+            body: jsonEncode(row),
           )
           .timeout(const Duration(seconds: 8));
+      if (resp.statusCode == 400) {
+        final fallback = Map<String, dynamic>.from(row)..remove('volume');
+        await _http
+            .post(
+              Uri.parse('$url/rest/v1/user_live_session?on_conflict=userid'),
+              headers: _headers(key, json: true, prefer: 'resolution=merge-duplicates,return=minimal'),
+              body: jsonEncode(fallback),
+            )
+            .timeout(const Duration(seconds: 8));
+      }
 
       state = state.copyWith(clearRemote: true);
       if (takeSong != null) {
@@ -672,19 +794,21 @@ class ConnectController extends Notifier<ConnectState> {
     }
 
     // Transfer audio output to the remote device (e.g. Windows PC) and immediately mute/pause this phone!
-    _transferLockUntilMs = DateTime.now().millisecondsSinceEpoch + 4500;
+    final nowMs = serverNowMs;
+    _transferLockUntilMs = nowMs + 4500;
+    _optimisticUntilMs = nowMs + 2500;
+    _lastAppliedUpdatedAt = nowMs;
     final cur = player.current ?? state.remoteSession?.song;
     final q = player.queue.isNotEmpty ? player.queue : (state.remoteSession?.queue ?? const <SongItem>[]);
     final idx = player.queue.isNotEmpty ? player.index : (state.remoteSession?.queueIndex ?? 0);
     final posMs = player.current != null
         ? player.position.inMilliseconds
-        : (state.remoteSession?.livePositionMs ?? 0);
+        : (state.remoteSession?.livePositionMsAt(nowMs) ?? 0);
 
     await cadenzaAudioHandler.pause();
 
     final encodedSong = cur != null ? cloud.encodeSongForCloud(cur) : null;
     final encodedQueue = q.take(30).map(cloud.encodeSongForCloud).toList();
-    final nowMs = serverNowMs;
     final safeIdx = idx.clamp(0, math.max(0, encodedQueue.length - 1));
 
     // Broadcast instant transfer over Realtime WebSocket (<100ms!)
@@ -757,6 +881,8 @@ class ConnectController extends Notifier<ConnectState> {
     final cloud = ref.read(cloudSyncProvider);
     final nextSeq = _nextSeq();
     final nowMs = serverNowMs;
+    _optimisticUntilMs = nowMs + 1800;
+    _lastAppliedUpdatedAt = nowMs;
 
     final cmd = <String, dynamic>{
       'action': action,
@@ -791,28 +917,43 @@ class ConnectController extends Notifier<ConnectState> {
       updatedAt: nowMs,
       commandSeq: nextSeq,
     );
+    _absorbRemoteClock(updated, forceSnap: true, fromWs: true);
     state = state.copyWith(remoteSession: updated);
     if (updated.song != null) {
-      ref.read(playerProvider.notifier).syncFromRemote(updated, serverNowMs: nowMs);
+      ref.read(playerProvider.notifier).syncFromRemote(
+            updated,
+            overridePositionMs: _smoothRemotePositionMs(),
+          );
     }
 
     try {
-      await _http
+      final patchBody = <String, dynamic>{
+        'command_seq': nextSeq,
+        'pending_command': cmd,
+        if (action == 'pause') 'is_playing': false,
+        if (action == 'play') 'is_playing': true,
+        if (positionMs != null) 'position_ms': positionMs,
+        if (queueIndex != null) 'queue_index': queueIndex,
+        if (volume != null) 'volume': volume.clamp(0.0, 1.0),
+        'updated_at': nowMs,
+      };
+      final resp = await _http
           .patch(
             Uri.parse('$url/rest/v1/user_live_session?userid=eq.$cid'),
             headers: _headers(key, json: true, prefer: 'return=minimal'),
-            body: jsonEncode({
-              'command_seq': nextSeq,
-              'pending_command': cmd,
-              if (action == 'pause') 'is_playing': false,
-              if (action == 'play') 'is_playing': true,
-              if (positionMs != null) 'position_ms': positionMs,
-              if (queueIndex != null) 'queue_index': queueIndex,
-              if (volume != null) 'volume': volume.clamp(0.0, 1.0),
-              'updated_at': nowMs,
-            }),
+            body: jsonEncode(patchBody),
           )
           .timeout(const Duration(seconds: 8));
+      if (resp.statusCode == 400 && patchBody.containsKey('volume')) {
+        patchBody.remove('volume');
+        await _http
+            .patch(
+              Uri.parse('$url/rest/v1/user_live_session?userid=eq.$cid'),
+              headers: _headers(key, json: true, prefer: 'return=minimal'),
+              body: jsonEncode(patchBody),
+            )
+            .timeout(const Duration(seconds: 8));
+      }
     } catch (_) {}
   }
 
@@ -855,8 +996,12 @@ class ConnectController extends Notifier<ConnectState> {
       updatedAt: nowMs,
       commandSeq: nextSeq,
     );
+    _absorbRemoteClock(updated, forceSnap: true, fromWs: true);
     state = state.copyWith(remoteSession: updated);
-    ref.read(playerProvider.notifier).syncFromRemote(updated, serverNowMs: nowMs);
+    ref.read(playerProvider.notifier).syncFromRemote(
+          updated,
+          overridePositionMs: _smoothRemotePositionMs(),
+        );
 
     try {
       await _http

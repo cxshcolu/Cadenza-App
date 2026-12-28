@@ -769,12 +769,17 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     }
     if (old.position != widget.position) {
       final deltaMs = widget.position.inMilliseconds - _smoothPos.inMilliseconds;
-      final jumpedFar = deltaMs.abs() > 2200;
-      // Ignore only tiny backward ExoPlayer jitter (< 90ms); re-anchor immediately on real clock shifts (e.g. FLAC swap)
-      if (jumpedFar || !widget.playing || deltaMs >= -15 || deltaMs < -90) {
+      final jumpedFar = deltaMs.abs() > 1400;
+      if (jumpedFar || !widget.playing) {
         _anchorPos = widget.position;
         _anchorTime = DateTime.now();
         _smoothPos = widget.position;
+      } else if (deltaMs.abs() >= 220) {
+        // Softly converge medium drift without hard-snapping backwards during active karaoke playback
+        final nudged = Duration(milliseconds: _smoothPos.inMilliseconds + (deltaMs * 0.35).round());
+        _anchorPos = nudged;
+        _anchorTime = DateTime.now();
+        _smoothPos = nudged;
       }
     }
     final wantTick = widget.playing && widget.lyrics.synced;
