@@ -368,17 +368,42 @@ class LibraryDb {
   Future<void> mergeCloudHistory(
     List<({SongItem song, int playedAt, int durationSecs})> events,
   ) async {
-    if (events.isEmpty) return;
     final db = await _open();
-    final existingRows = await db.query('listen_history', columns: ['song_id', 'played_at']);
-    final have = <String>{
-      for (final r in existingRows) '${r['song_id']}|${r['played_at']}',
-    };
+    // First clean up any legacy duplicate rows within a 15-second window for the same song
+    final existingRows = await db.query(
+      'listen_history',
+      columns: ['id', 'song_id', 'played_at'],
+      orderBy: 'played_at ASC',
+    );
+    final bySong = <String, List<int>>{};
+    final dupIds = <int>[];
+    for (final r in existingRows) {
+      final sid = (r['song_id'] ?? '').toString();
+      final ts = (r['played_at'] as num?)?.toInt() ?? 0;
+      final rowId = (r['id'] as num?)?.toInt();
+      final list = bySong.putIfAbsent(sid, () => <int>[]);
+      if (list.any((t) => (t - ts).abs() <= 15000)) {
+        if (rowId != null) dupIds.add(rowId);
+      } else {
+        list.add(ts);
+      }
+    }
+    if (dupIds.isNotEmpty) {
+      final delBatch = db.batch();
+      for (final id in dupIds) {
+        delBatch.delete('listen_history', where: 'id = ?', whereArgs: [id]);
+      }
+      await delBatch.commit(noResult: true);
+    }
+
+    if (events.isEmpty) return;
     final batch = db.batch();
     var added = 0;
     for (final ev in events) {
-      final key = '${ev.song.id}|${ev.playedAt}';
-      if (!have.add(key)) continue;
+      final list = bySong.putIfAbsent(ev.song.id, () => <int>[]);
+      // ±15-second deduplication window guarantees zero double-counts across devices
+      if (list.any((t) => (t - ev.playedAt).abs() <= 15000)) continue;
+      list.add(ev.playedAt);
       batch.insert('listen_history', {
         'song_id': ev.song.id,
         'title': ev.song.title,
@@ -393,6 +418,28 @@ class LibraryDb {
     if (added > 0) {
       await batch.commit(noResult: true);
     }
+  }
+
+  Future<List<({SongItem song, int playedAt, int durationSecs})>> getAllHistoryEvents({int limit = 1500}) async {
+    final db = await _open();
+    final rows = await db.query(
+      'listen_history',
+      orderBy: 'played_at DESC',
+      limit: limit,
+    );
+    final out = <({SongItem song, int playedAt, int durationSecs})>[];
+    for (final r in rows) {
+      try {
+        final song = SongItem.fromJson(jsonDecode(r['song_json'] as String) as Map<String, dynamic>);
+        if (song.id.isEmpty) continue;
+        out.add((
+          song: song,
+          playedAt: (r['played_at'] as num?)?.toInt() ?? 0,
+          durationSecs: (r['duration_secs'] as num?)?.toInt() ?? song.durationSecs ?? 180,
+        ));
+      } catch (_) {}
+    }
+    return out;
   }
 
   Future<List<SongItem>> getRecentHistory({int limit = 40}) async {

@@ -26,26 +26,6 @@ class HomeScreen extends ConsumerStatefulWidget {
 }
 
 class _HomeScreenState extends ConsumerState<HomeScreen> {
-  bool _vibeOpen = false;
-  String _flowSource = 'Your Taste';
-  String _flowMood = 'All Vibes';
-  String _flowFreshness = 'Balanced';
-
-  static const _sources = ['Your Taste', 'Recommended', 'Discovery Mix', 'Throwbacks'];
-  static const _moods = ['All Vibes', 'Chill', 'Late Night', 'Hype', 'Focus', 'R&B', 'Hip-Hop', 'Pop', 'Indie'];
-  static const _freshness = ['Familiar', 'Balanced', 'Mostly New'];
-
-  static const _moodKeywords = <String, List<String>>{
-    'Chill': ['chill', 'lofi', 'acoustic', 'soft', 'dream', 'slow', 'calm'],
-    'Late Night': ['night', 'midnight', 'moon', 'dark', 'after', 'sza', 'weeknd', 'frank', 'brent'],
-    'Hype': ['hype', 'remix', 'club', 'trap', 'future', 'travis', 'drake', 'tecca'],
-    'Focus': ['focus', 'study', 'piano', 'ambient', 'classical', 'einaudi'],
-    'R&B': ['r&b', 'soul', 'sza', 'weeknd', 'brent', 'frank', 'bryson'],
-    'Hip-Hop': ['hip', 'rap', 'drake', 'kendrick', 'future', 'travis', 'lil', 'post malone'],
-    'Pop': ['pop', 'taylor', 'ariana', 'billie', 'sabrina', 'bruno', 'dua'],
-    'Indie': ['indie', 'arctic', 'tame', 'clairo', 'cigarettes'],
-  };
-
   static const _mixColors = <Color>[
     Color(0xFFF5A623), // MIX 01 Amber
     Color(0xFF7C9BFF), // MIX 02 Periwinkle
@@ -55,44 +35,26 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     Color(0xFFC4B5FD), // MIX 06 Lavender
   ];
 
-  List<SongItem> _buildFlowQueue(List<SongItem> feedSongs, LibraryState lib) {
-    final taste = [...lib.likedSongs, ...lib.recent];
-    List<SongItem> base = switch (_flowSource) {
-      'Your Taste' => [...taste, ...feedSongs],
-      'Recommended' => [...feedSongs, ...taste],
-      'Discovery Mix' => feedSongs.where((s) => !lib.likedIds.contains(s.id)).toList(),
-      _ => [...lib.recent.reversed, ...feedSongs],
-    };
-    if (base.isEmpty) base = [...feedSongs, ...taste];
-
-    // Deduplicate
+  List<SongItem> _buildShuffleMixQueue(List<SongItem> feedSongs, LibraryState lib) {
     final seen = <String>{};
-    base = base.where((s) => s.id.isNotEmpty && seen.add(s.id)).toList();
-
-    // Filter/prioritize by Mood
-    final kws = _moodKeywords[_flowMood];
-    if (kws != null && kws.isNotEmpty) {
-      final matching = <SongItem>[];
-      final rest = <SongItem>[];
-      for (final s in base) {
-        final hay = '${s.title} ${s.artist}'.toLowerCase();
-        if (kws.any(hay.contains)) {
-          matching.add(s);
-        } else {
-          rest.add(s);
-        }
-      }
-      base = [...matching, ...rest];
-    }
-
-    if (_flowFreshness == 'Mostly New') {
-      final fresh = base.where((s) => !lib.likedIds.contains(s.id)).toList()..shuffle();
-      final familiar = base.where((s) => lib.likedIds.contains(s.id)).toList();
-      base = [...fresh, ...familiar];
-    } else if (_flowFreshness == 'Balanced') {
-      base.shuffle();
-    }
+    final base = <SongItem>[
+      for (final s in [...lib.likedSongs, ...lib.recent, ...feedSongs])
+        if (s.id.isNotEmpty && seen.add(s.id)) s,
+    ];
+    base.shuffle();
     return base;
+  }
+
+  List<SongItem> _buildQuickPicks(List<SongItem> feedSongs, LibraryState lib, String? excludeId) {
+    final seen = <String>{};
+    if (excludeId != null && excludeId.isNotEmpty) seen.add(excludeId);
+    final out = <SongItem>[];
+    for (final s in [...lib.recent, ...lib.likedSongs, ...feedSongs]) {
+      if (s.id.isEmpty || !seen.add(s.id)) continue;
+      out.add(s);
+      if (out.length >= 6) break;
+    }
+    return out;
   }
 
   String _eyebrowForShelf(String title) {
@@ -134,15 +96,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
             padding: EdgeInsets.fromLTRB(CadenzaMetrics.gutter, top + 16, CadenzaMetrics.gutter, 20),
             sliver: SliverToBoxAdapter(
               child: feedAsync.when(
-                loading: () => _buildFlowHero(
+                loading: () => _buildHomeHero(
                   userName: userName,
                   accent: accent,
-                  onPlayFlow: null,
+                  lib: lib,
+                  feedSongs: const [],
+                  onShuffleMix: null,
                 ),
-                error: (_, _) => _buildFlowHero(
+                error: (_, _) => _buildHomeHero(
                   userName: userName,
                   accent: accent,
-                  onPlayFlow: () => ref.invalidate(homeFeedProvider),
+                  lib: lib,
+                  feedSongs: const [],
+                  onShuffleMix: () => ref.invalidate(homeFeedProvider),
                 ),
                 data: (sections) {
                   final songs = sections
@@ -150,16 +116,18 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       .where((i) => i.song != null)
                       .map((i) => i.song!)
                       .toList();
-                  return _buildFlowHero(
+                  return _buildHomeHero(
                     userName: userName,
                     accent: accent,
-                    onPlayFlow: (songs.isEmpty && lib.likedSongs.isEmpty)
+                    lib: lib,
+                    feedSongs: songs,
+                    onShuffleMix: (songs.isEmpty && lib.likedSongs.isEmpty)
                         ? null
                         : () {
-                            final queue = _buildFlowQueue(songs, lib);
+                            final queue = _buildShuffleMixQueue(songs, lib);
                             if (queue.isNotEmpty) {
                               ref.read(playerProvider.notifier).playList(queue, 0);
-                              ref.read(toastProvider.notifier).show('Playing Flow · $_flowSource ($_flowMood)');
+                              ref.read(toastProvider.notifier).show('Playing Shuffle Mix');
                             }
                           },
                   );
@@ -365,160 +333,318 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     );
   }
 
-  Widget _buildFlowHero({
+  Widget _buildHomeHero({
     required String userName,
     required Color accent,
-    required VoidCallback? onPlayFlow,
+    required LibraryState lib,
+    required List<SongItem> feedSongs,
+    required VoidCallback? onShuffleMix,
   }) {
-    final greetLine = userName.isNotEmpty
-        ? '${_greeting()}, $userName — time to unwind.'
-        : '${_greeting()} — time to unwind.';
+    final playerState = ref.watch(playerProvider);
+    final current = playerState.current;
+    final resumeSong = current ?? (lib.recent.isNotEmpty ? lib.recent.first : (lib.likedSongs.isNotEmpty ? lib.likedSongs.first : null));
+    final isPlayingResume = current != null && playerState.playing;
+    final progress = current != null ? playerState.progress : 0.0;
+    final quickPicks = _buildQuickPicks(feedSongs, lib, resumeSong?.id);
+    final onAccent = accent.computeLuminance() > 0.65 ? const Color(0xFF0A0D14) : Colors.white;
+
+    final h = DateTime.now().hour;
+    final suffix = h < 12 ? 'ready for today?' : (h < 18 ? 'what’s the vibe?' : 'time to unwind.');
+    final greetLine = userName.isNotEmpty ? '${_greeting()}, $userName — $suffix' : '${_greeting()} — $suffix';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          greetLine,
-          style: const TextStyle(
-            fontSize: 25,
-            fontWeight: FontWeight.w800,
-            color: Colors.white,
-            letterSpacing: -0.6,
-            height: 1.18,
-          ),
-        ),
-        const SizedBox(height: 14),
-        GlassSurface(
-          borderRadius: 22,
-          padding: const EdgeInsets.all(18),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Stack(
-                children: [
-                  Positioned(
-                    right: -4,
-                    bottom: 0,
-                    child: IgnorePointer(
-                      child: Opacity(
-                        opacity: 0.28,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            for (final h in const [12.0, 22.0, 34.0, 24.0, 42.0])
-                              Container(
-                                width: 3,
-                                height: h,
-                                margin: const EdgeInsets.symmetric(horizontal: 2.2),
-                                decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(2)),
-                              ),
-                            const SizedBox(width: 6),
-                            const CadenzaMark.mono(size: 46, color: Colors.white),
-                          ],
-                        ),
-                      ),
-                    ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Expanded(
+              child: Text(
+                greetLine,
+                style: const TextStyle(
+                  fontSize: 23,
+                  fontWeight: FontWeight.w800,
+                  color: Colors.white,
+                  letterSpacing: -0.55,
+                  height: 1.18,
+                ),
+              ),
+            ),
+            if (onShuffleMix != null) ...[
+              const SizedBox(width: 10),
+              SpringTap(
+                pressedScale: 0.94,
+                onTap: onShuffleMix,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: accent.withValues(alpha: 0.36)),
                   ),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
                     children: [
-                      const Text(
-                        'Flow',
-                        style: TextStyle(fontSize: 28, fontWeight: FontWeight.w900, color: Colors.white, letterSpacing: -0.7),
-                      ),
-                      const SizedBox(height: 2),
+                      Icon(Icons.shuffle_rounded, size: 15, color: accent),
+                      const SizedBox(width: 5),
                       Text(
-                        '$_flowSource · $_flowMood',
-                        style: const TextStyle(fontSize: 13, color: CadenzaColors.textSecondary),
-                      ),
-                      const SizedBox(height: 14),
-                      Row(
-                        children: [
-                          FilledButton.icon(
-                            onPressed: onPlayFlow,
-                            style: FilledButton.styleFrom(
-                              backgroundColor: Colors.white,
-                              foregroundColor: Colors.black,
-                              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                            ),
-                            icon: const Icon(Icons.play_arrow_rounded, size: 20),
-                            label: const Text('Play Flow', style: TextStyle(fontWeight: FontWeight.w800)),
-                          ),
-                          const SizedBox(width: 10),
-                          OutlinedButton.icon(
-                            onPressed: () => setState(() => _vibeOpen = !_vibeOpen),
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: _vibeOpen ? Colors.black : Colors.white,
-                              backgroundColor: _vibeOpen ? Colors.white : Colors.white.withValues(alpha: 0.10),
-                              side: BorderSide(color: Colors.white.withValues(alpha: 0.24)),
-                              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                            ),
-                            icon: const Icon(Icons.auto_awesome_rounded, size: 16),
-                            label: const Text('Vibe', style: TextStyle(fontWeight: FontWeight.w700)),
-                          ),
-                        ],
+                        'Shuffle',
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: accent),
                       ),
                     ],
                   ),
-                ],
-              ),
-
-              // Expandable Flow Vibe Tuning Drawer (`pages/hero.rs`)
-              if (_vibeOpen) ...[
-                const SizedBox(height: 16),
-                const Divider(height: 1, color: Color(0x1FFFFFFF)),
-                const SizedBox(height: 14),
-                _vibeGroup('SOURCE', _sources, _flowSource, (v) => setState(() => _flowSource = v)),
-                const SizedBox(height: 12),
-                _vibeGroup('MOOD', _moods, _flowMood, (v) => setState(() => _flowMood = v)),
-                const SizedBox(height: 12),
-                _vibeGroup('FRESHNESS', _freshness, _flowFreshness, (v) => setState(() => _flowFreshness = v)),
-              ],
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _vibeGroup(String label, List<String> options, String selected, ValueChanged<String> onPick) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          label,
-          style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, letterSpacing: 1.0, color: CadenzaColors.textSecondary),
-        ),
-        const SizedBox(height: 7),
-        Wrap(
-          spacing: 7,
-          runSpacing: 7,
-          children: [
-            for (final opt in options)
-              GestureDetector(
-                onTap: () => onPick(opt),
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 150),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: selected == opt ? Colors.white : Colors.white.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(11),
-                    border: Border.all(color: Colors.white.withValues(alpha: selected == opt ? 1.0 : 0.14)),
-                  ),
-                  child: Text(
-                    opt,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: selected == opt ? Colors.black : Colors.white,
-                    ),
-                  ),
                 ),
               ),
+            ],
           ],
         ),
+        const SizedBox(height: 14),
+
+        // Continue Listening Hero Card
+        if (resumeSong != null)
+          SpringTap(
+            pressedScale: 0.985,
+            onTap: () {
+              if (current != null && current.id == resumeSong.id) {
+                ref.read(playerProvider.notifier).togglePlay();
+              } else {
+                playSongWithRadio(ref, resumeSong);
+              }
+            },
+            child: GlassSurface(
+              borderRadius: 22,
+              child: Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      accent.withValues(alpha: 0.16),
+                      Colors.transparent,
+                    ],
+                  ),
+                ),
+                child: Column(
+                  children: [
+                    Row(
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(14),
+                          child: SizedBox(
+                            width: 64,
+                            height: 64,
+                            child: resumeSong.thumbnail.isNotEmpty
+                                ? CachedNetworkImage(imageUrl: resumeSong.thumbnail, fit: BoxFit.cover)
+                                : Container(
+                                    color: CadenzaColors.surfaceElevated,
+                                    alignment: Alignment.center,
+                                    child: CadenzaMark(size: 26, arcColor: accent),
+                                  ),
+                          ),
+                        ),
+                        const SizedBox(width: 14),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  CadenzaMark.mono(size: 12, color: accent),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    isPlayingResume ? 'NOW PLAYING' : 'CONTINUE LISTENING',
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w800,
+                                      letterSpacing: 0.9,
+                                      color: accent,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                resumeSong.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w800,
+                                  color: Colors.white,
+                                  letterSpacing: -0.3,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                resumeSong.artist,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Container(
+                          width: 44,
+                          height: 44,
+                          decoration: BoxDecoration(
+                            color: accent,
+                            borderRadius: BorderRadius.circular(14),
+                            boxShadow: [
+                              BoxShadow(
+                                color: accent.withValues(alpha: 0.30),
+                                blurRadius: 12,
+                                offset: const Offset(0, 4),
+                              ),
+                            ],
+                          ),
+                          child: Icon(
+                            isPlayingResume ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                            color: onAccent,
+                            size: 25,
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (current != null && progress > 0.0) ...[
+                      const SizedBox(height: 12),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(3),
+                        child: LinearProgressIndicator(
+                          value: progress,
+                          minHeight: 3.5,
+                          backgroundColor: Colors.white.withValues(alpha: 0.12),
+                          valueColor: AlwaysStoppedAnimation<Color>(accent),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          )
+        else
+          GlassSurface(
+            borderRadius: 22,
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: [
+                Container(
+                  width: 52,
+                  height: 52,
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  alignment: Alignment.center,
+                  child: CadenzaMark(size: 26, arcColor: accent),
+                ),
+                const SizedBox(width: 14),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Jump into your mix', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                      SizedBox(height: 2),
+                      Text('Start listening to personalize Cadenza', style: TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary)),
+                    ],
+                  ),
+                ),
+                if (onShuffleMix != null)
+                  FilledButton(
+                    onPressed: onShuffleMix,
+                    style: FilledButton.styleFrom(backgroundColor: accent, foregroundColor: onAccent),
+                    child: const Text('Play', style: TextStyle(fontWeight: FontWeight.w800)),
+                  ),
+              ],
+            ),
+          ),
+
+        // Quick Picks 2x3 Compact Grid
+        if (quickPicks.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            padding: EdgeInsets.zero,
+            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: 2,
+              mainAxisSpacing: 8,
+              crossAxisSpacing: 8,
+              mainAxisExtent: 56,
+            ),
+            itemCount: quickPicks.length,
+            itemBuilder: (_, i) {
+              final s = quickPicks[i];
+              final isCur = current?.id == s.id;
+              return SpringTap(
+                pressedScale: 0.96,
+                onTap: () {
+                  if (isCur) {
+                    ref.read(playerProvider.notifier).togglePlay();
+                  } else {
+                    playSongWithRadio(ref, s);
+                  }
+                },
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: isCur ? accent.withValues(alpha: 0.16) : Colors.white.withValues(alpha: 0.065),
+                    borderRadius: BorderRadius.circular(13),
+                    border: Border.all(
+                      color: isCur ? accent.withValues(alpha: 0.45) : Colors.white.withValues(alpha: 0.09),
+                    ),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 56,
+                        height: 56,
+                        child: s.thumbnail.isNotEmpty
+                            ? CachedNetworkImage(imageUrl: s.thumbnail, fit: BoxFit.cover)
+                            : Container(
+                                color: CadenzaColors.surfaceElevated,
+                                alignment: Alignment.center,
+                                child: CadenzaMark(size: 18, arcColor: accent),
+                              ),
+                      ),
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                s.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: isCur ? accent : Colors.white,
+                                ),
+                              ),
+                              Text(
+                                s.artist,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 11, color: CadenzaColors.textSecondary),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            },
+          ),
+        ],
       ],
     );
   }

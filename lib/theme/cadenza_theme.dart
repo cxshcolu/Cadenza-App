@@ -72,7 +72,7 @@ class ThemeSettings {
   final bool lowMemoryCache;
 
   const ThemeSettings({
-    this.liquidGlass = true,
+    this.liquidGlass = false,
     this.liquidIntensity = 45,
     this.liquidRim = true,
     this.liquidCards = false,
@@ -187,7 +187,7 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
   Future<void> _load() async {
     final p = await SharedPreferences.getInstance();
     state = ThemeSettings(
-      liquidGlass: p.getBool('pref_liquid_glass') ?? true,
+      liquidGlass: p.getBool('pref_liquid_glass') ?? false,
       liquidIntensity: p.getInt('pref_liquid_intensity') ?? 45,
       liquidRim: p.getBool('pref_liquid_rim') ?? true,
       liquidCards: p.getBool('pref_liquid_cards') ?? false,

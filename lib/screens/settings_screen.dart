@@ -51,6 +51,8 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
   int _expTaps = 0;
   DateTime _lastExpTap = DateTime.fromMillisecondsSinceEpoch(0);
   final TextEditingController _searchCtrl = TextEditingController();
+  AppUpdateInfo? _updateInfo;
+  bool _checkingUpdate = false;
 
   bool handleBack() {
     if (_inSubPage && _group == 2 && _sub == 0) {
@@ -207,60 +209,213 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
       body = ListView(
         padding: EdgeInsets.fromLTRB(CadenzaMetrics.gutter, top + 12, CadenzaMetrics.gutter, 150),
         children: [
-          Align(
-            alignment: Alignment.centerLeft,
-            child: SpringTap(
-              pressedScale: 0.92,
-              onTap: _backToHub,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.10),
-                  borderRadius: BorderRadius.circular(18),
+          Row(
+            children: [
+              SpringTap(
+                pressedScale: 0.92,
+                onTap: _backToHub,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.arrow_back_ios_new_rounded, size: 13.5, color: Colors.white),
+                      SizedBox(width: 6),
+                      Text('Settings', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white)),
+                    ],
+                  ),
                 ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.arrow_back_ios_new_rounded, size: 14, color: Colors.white),
-                    SizedBox(width: 6),
-                    Text('Settings', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white)),
+              ),
+            ],
+          ),
+          if (currentSubs.length > 1) ...[
+            const SizedBox(height: 14),
+            SizedBox(
+              height: 40,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: currentSubs.length,
+                separatorBuilder: (_, _) => const SizedBox(width: 8),
+                itemBuilder: (_, idx) {
+                  final active = idx == safeSub;
+                  return SpringTap(
+                    pressedScale: 0.94,
+                    onTap: () {
+                      if (idx == safeSub) return;
+                      setState(() {
+                        _slideDir = idx > safeSub ? 1.0 : -1.0;
+                        _sub = idx;
+                      });
+                    },
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 200),
+                      curve: Curves.easeOutCubic,
+                      padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 9),
+                      decoration: BoxDecoration(
+                        color: active ? theme.accent.withValues(alpha: 0.20) : Colors.white.withValues(alpha: 0.06),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: active ? theme.accent.withValues(alpha: 0.72) : Colors.white.withValues(alpha: 0.10),
+                          width: active ? 1.2 : 0.9,
+                        ),
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        currentSubs[idx],
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: active ? FontWeight.w800 : FontWeight.w600,
+                          color: active ? Colors.white : CadenzaColors.textSecondary,
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              height: 1,
+              width: double.infinity,
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [
+                    Colors.white.withValues(alpha: 0.04),
+                    Colors.white.withValues(alpha: 0.18),
+                    Colors.white.withValues(alpha: 0.04),
                   ],
                 ),
               ),
             ),
-          ),
-          const SizedBox(height: 12),
+          ],
+          const SizedBox(height: 16),
           ..._buildSubContent(_group, safeSub, theme, prefs, discord),
         ],
       );
     }
 
-    return LiquidGlassLayer(
-      settings: const LiquidGlassSettings(
-        blur: 8.0,
-        thickness: 12.0,
-        refractiveIndex: 1.15,
-        glassColor: Color(0x14FFFFFF),
+    final baseTheme = Theme.of(context);
+    final redesignedTheme = baseTheme.copyWith(
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          backgroundColor: theme.accent,
+          foregroundColor: const Color(0xFF0A0D14),
+          elevation: 0,
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          textStyle: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, letterSpacing: -0.1),
+        ),
       ),
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 260),
-        switchInCurve: CadenzaCurves.ios,
-        switchOutCurve: CadenzaCurves.ios,
-        transitionBuilder: (child, anim) {
-          final isIncoming = child.key == ValueKey(viewKey);
-          final beginDx = isIncoming ? (0.08 * _slideDir) : (-0.04 * _slideDir);
-          return FadeTransition(
-            opacity: anim,
-            child: SlideTransition(
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: Colors.white,
+          backgroundColor: Colors.white.withValues(alpha: 0.06),
+          side: BorderSide(color: Colors.white.withValues(alpha: 0.15), width: 1.0),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(13)),
+          textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          foregroundColor: theme.accent,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+        ),
+      ),
+      chipTheme: baseTheme.chipTheme.copyWith(
+        backgroundColor: Colors.white.withValues(alpha: 0.06),
+        selectedColor: theme.accent,
+        showCheckmark: false,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(13),
+          side: BorderSide(color: Colors.white.withValues(alpha: 0.10)),
+        ),
+        labelStyle: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.white),
+      ),
+      switchTheme: SwitchThemeData(
+        thumbColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) {
+            return theme.accent.computeLuminance() > 0.65 ? const Color(0xFF0A0D14) : Colors.white;
+          }
+          return Colors.white.withValues(alpha: 0.72);
+        }),
+        trackColor: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) return theme.accent;
+          return Colors.white.withValues(alpha: 0.14);
+        }),
+        trackOutlineColor: WidgetStateProperty.all(Colors.transparent),
+      ),
+      sliderTheme: baseTheme.sliderTheme.copyWith(
+        trackHeight: 4.5,
+        activeTrackColor: theme.accent,
+        inactiveTrackColor: Colors.white.withValues(alpha: 0.14),
+        thumbColor: Colors.white,
+        overlayColor: theme.accent.withValues(alpha: 0.18),
+        thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7.5),
+      ),
+    );
+
+    return Theme(
+      data: redesignedTheme,
+      child: LiquidGlassLayer(
+        settings: const LiquidGlassSettings(
+          blur: 8.0,
+          thickness: 12.0,
+          refractiveIndex: 1.15,
+          glassColor: Color(0x14FFFFFF),
+        ),
+        child: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 300),
+          reverseDuration: const Duration(milliseconds: 240),
+          switchInCurve: const Cubic(0.22, 1.0, 0.36, 1.0),
+          switchOutCurve: Curves.easeInCubic,
+          layoutBuilder: (currentChild, previousChildren) => Stack(
+            alignment: Alignment.topCenter,
+            children: [
+              ...previousChildren,
+              if (currentChild != null) currentChild,
+            ],
+          ),
+          transitionBuilder: (child, anim) {
+            final isIncoming = child.key == ValueKey(viewKey);
+            if (isIncoming) {
+              return SlideTransition(
+                position: Tween<Offset>(
+                  begin: Offset(0.26 * _slideDir, 0.0),
+                  end: Offset.zero,
+                ).animate(anim),
+                child: ScaleTransition(
+                  scale: Tween<double>(begin: 0.965, end: 1.0).animate(anim),
+                  child: FadeTransition(
+                    opacity: Tween<double>(begin: 0.0, end: 1.0).animate(
+                      CurvedAnimation(parent: anim, curve: const Interval(0.0, 0.65)),
+                    ),
+                    child: child,
+                  ),
+                ),
+              );
+            }
+            return SlideTransition(
               position: Tween<Offset>(
-                begin: Offset(beginDx, 0.0),
+                begin: Offset(-0.10 * _slideDir, 0.0),
                 end: Offset.zero,
               ).animate(anim),
-              child: child,
-            ),
-          );
-        },
-        child: KeyedSubtree(key: ValueKey(viewKey), child: body),
+              child: ScaleTransition(
+                scale: Tween<double>(begin: 0.95, end: 1.0).animate(anim),
+                child: FadeTransition(opacity: anim, child: child),
+              ),
+            );
+          },
+          child: KeyedSubtree(key: ValueKey(viewKey), child: body),
+        ),
       ),
     );
   }
@@ -354,47 +509,89 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
         if (_searchCtrl.text.trim().isNotEmpty) ..._buildSearchMatches(_searchCtrl.text.trim(), prefs, discord),
         if (_searchCtrl.text.trim().isEmpty) ...[
 
-        // Profile Card
+        // Hero Profile Card
         GlassSurface(
-          borderRadius: 20,
-          child: ListTile(
-            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-            leading: ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: SizedBox(
-                width: 48,
-                height: 48,
-                child: hasCustomAvatar
-                    ? Image.file(File(acc.customAvatarPath!), fit: BoxFit.cover)
-                    : (remoteAvatar != null
-                        ? CachedNetworkImage(imageUrl: remoteAvatar, fit: BoxFit.cover)
-                        : Container(
-                            color: Colors.white.withValues(alpha: 0.12),
-                            alignment: Alignment.center,
-                            child: Text(initial, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
-                          )),
+          borderRadius: 24,
+          child: Container(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  theme.accent.withValues(alpha: 0.16),
+                  Colors.transparent,
+                ],
               ),
             ),
-            title: Text(name, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-            subtitle: Text(
-              'Cadenza ID · ${acc.activeCadenzaId}',
-              style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
+            child: ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              leading: Container(
+                padding: const EdgeInsets.all(2),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: theme.accent.withValues(alpha: 0.55), width: 1.5),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(13),
+                  child: SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: hasCustomAvatar
+                        ? Image.file(File(acc.customAvatarPath!), fit: BoxFit.cover)
+                        : (remoteAvatar != null
+                            ? CachedNetworkImage(imageUrl: remoteAvatar, fit: BoxFit.cover)
+                            : Container(
+                                color: Colors.white.withValues(alpha: 0.12),
+                                alignment: Alignment.center,
+                                child: Text(initial, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                              )),
+                  ),
+                ),
+              ),
+              title: Text(name, style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800, letterSpacing: -0.2)),
+              subtitle: Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                      decoration: BoxDecoration(
+                        color: theme.accent.withValues(alpha: 0.16),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: theme.accent.withValues(alpha: 0.30)),
+                      ),
+                      child: Text(
+                        'ID · ${acc.activeCadenzaId}',
+                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: theme.accent),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              trailing: Container(
+                width: 30,
+                height: 30,
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(Icons.chevron_right_rounded, size: 18, color: Colors.white),
+              ),
+              onTap: () => _openSub(0, 0),
             ),
-            trailing: const Icon(Icons.chevron_right_rounded, color: CadenzaColors.textTertiary),
-            onTap: () => _openSub(0, 0),
           ),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 20),
 
         _hubSectionTitle('APPEARANCE & PLAYER'),
         GlassSurface(
-          borderRadius: 20,
+          borderRadius: 22,
           child: Column(
             children: [
-              _hubItem(Icons.auto_awesome_rounded, 'Customisation', 'Theme, Liquid Glass & wallpaper', () => _openSub(1, 0)),
-              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
-              _hubItem(Icons.chat_bubble_outline_rounded, 'Now playing', prefs.edgeToEdgePlayer ? 'Edge to edge' : 'Studio Square', () => _openSub(1, 1)),
-              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
+              _hubItem(Icons.auto_awesome_rounded, 'Customisation', 'Theme, Liquid Glass & wallpaper', () => _openSub(1, 0), tint: theme.accent),
+              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
+              _hubItem(Icons.chat_bubble_outline_rounded, 'Now playing', prefs.edgeToEdgePlayer ? 'Edge to edge' : 'Studio Square', () => _openSub(1, 1), tint: const Color(0xFFA78BFA)),
+              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
               _hubItem(
                 Icons.speed_rounded,
                 'Performance',
@@ -404,39 +601,40 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                   _ => 'Balanced · Smooth & responsive',
                 },
                 () => _openSub(1, 2),
+                tint: CadenzaColors.emerald,
               ),
             ],
           ),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 20),
 
         _hubSectionTitle('AUDIO'),
         GlassSurface(
-          borderRadius: 20,
+          borderRadius: 22,
           child: Column(
             children: [
-              _hubItem(Icons.volume_up_rounded, 'Sound Deck', 'Equalizer, Reverb, Speed & 8D', () => _openSub(2, 0)),
-              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
-              _hubItem(Icons.play_arrow_rounded, 'Playback', ref.watch(audioLabProvider).transitionMode, () => _openSub(2, 1)),
+              _hubItem(Icons.volume_up_rounded, 'Sound Deck', 'Equalizer, Reverb, Speed & 8D', () => _openSub(2, 0), tint: CadenzaColors.cyan),
+              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
+              _hubItem(Icons.play_arrow_rounded, 'Playback', ref.watch(audioLabProvider).transitionMode, () => _openSub(2, 1), tint: const Color(0xFF38BDF8)),
             ],
           ),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 20),
 
         _hubSectionTitle('GENERAL & INTEGRATIONS'),
         GlassSurface(
-          borderRadius: 20,
+          borderRadius: 22,
           child: Column(
             children: [
-              _hubItem(Icons.tune_rounded, 'App behaviour', 'Explicit filter, Data saver & Language', () => _openSub(0, 2)),
-              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
-              _hubItem(Icons.hub_outlined, 'Integrations', discord.hubSubtitle, () => _openSub(0, 1)),
-              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
-              _hubItem(Icons.settings_outlined, 'Advanced', 'Updates, recommendations & reset', () => _openSub(0, 3)),
-              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
-              _hubItem(Icons.folder_open_rounded, 'Local music', '${ref.watch(localMusicProvider).length} device tracks', () => _openSub(3, 0)),
-              const Divider(height: 1, indent: 64, color: Color(0x16FFFFFF)),
-              _hubItem(Icons.sd_storage_outlined, 'Storage & Telemetry', '${ref.watch(libraryProvider).downloads.length} offline tracks', () => _openSub(3, 1)),
+              _hubItem(Icons.tune_rounded, 'App behaviour', 'Explicit filter, Data saver & Language', () => _openSub(0, 2), tint: const Color(0xFFF59E0B)),
+              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
+              _hubItem(Icons.hub_outlined, 'Integrations', discord.hubSubtitle, () => _openSub(0, 1), tint: const Color(0xFF818CF8)),
+              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
+              _hubItem(Icons.settings_outlined, 'Advanced', 'Updates, patch notes & downgrade', () => _openSub(0, 3), tint: const Color(0xFF94A3B8)),
+              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
+              _hubItem(Icons.folder_open_rounded, 'Local music', '${ref.watch(localMusicProvider).length} device tracks', () => _openSub(3, 0), tint: CadenzaColors.emerald),
+              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
+              _hubItem(Icons.sd_storage_outlined, 'Storage & Telemetry', '${ref.watch(libraryProvider).downloads.length} offline tracks', () => _openSub(3, 1), tint: const Color(0xFFFB7185)),
             ],
           ),
         ),
@@ -467,7 +665,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                     style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
                   ),
                   value: ref.watch(playbackPrefsProvider).soundcloudFallback,
-                  activeThumbColor: theme.accent,
                   onChanged: ref.read(playbackPrefsProvider.notifier).setSoundcloudFallback,
                 ),
                 const Divider(height: 1, color: Color(0x16FFFFFF)),
@@ -502,6 +699,22 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
             ),
           ),
         ],
+        const SizedBox(height: 20),
+        _hubSectionTitle('COMMUNITY'),
+        GlassSurface(
+          borderRadius: 22,
+          child: _hubItem(
+            Icons.forum_rounded,
+            "Join cxshcolu's domain",
+            'Discord server · discord.gg/dWdNNYcFbX',
+            () => launchUrl(
+              Uri.parse('https://discord.gg/dWdNNYcFbX'),
+              mode: LaunchMode.externalApplication,
+            ),
+            tint: const Color(0xFF5865F2),
+            customIcon: const CadenzaIcon(CadenzaIcons.discord, size: 20, color: Colors.white),
+          ),
+        ),
         ],
       ],
     );
@@ -515,11 +728,18 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
       (Icons.chat_bubble_outline_rounded, 'Now playing', 'Edge to edge, Lyrics blur, Bloom', () => _openSub(1, 1)),
       (Icons.volume_up_rounded, 'Sound Deck', 'Equalizer, Reverb, 8D Audio, Peak Limiter, Quality, Speed & Vibe, Transition', () => _openSub(2, 0)),
       (Icons.play_arrow_rounded, 'Playback', 'Autoplay radio, Smooth Fade, Gapless', () => _openSub(2, 1)),
-      (Icons.hub_outlined, 'Integrations', 'Discord RPC, Spotify Import, Last.fm, ListenBrainz, Cadenza Link', () => _openSub(0, 1)),
+      (Icons.hub_outlined, 'Integrations', 'Discord RPC, Spotify Import, Last.fm, ListenBrainz', () => _openSub(0, 1)),
       (Icons.tune_rounded, 'App behaviour', 'Explicit filter, Setup Cadenza', () => _openSub(0, 2)),
       (Icons.folder_open_rounded, 'Local music', 'Scan MP3, FLAC, M4A files on device', () => _openSub(3, 0)),
       (Icons.sd_storage_outlined, 'Storage & Telemetry', 'Offline downloads, cache, telemetry', () => _openSub(3, 1)),
       (Icons.settings_outlined, 'Advanced', 'Updates, recommendations & reset', () => _openSub(0, 3)),
+      (Icons.speed_rounded, 'Performance', 'Lite mode, high refresh rate, GPU & RAM', () => _openSub(1, 2)),
+      (
+        Icons.forum_rounded,
+        "Join cxshcolu's domain",
+        'Discord server · discord.gg/dWdNNYcFbX',
+        () => launchUrl(Uri.parse('https://discord.gg/dWdNNYcFbX'), mode: LaunchMode.externalApplication),
+      ),
     ];
     final hits = entries
         .where((e) => e.$2.toLowerCase().contains(lower) || e.$3.toLowerCase().contains(lower))
@@ -550,25 +770,42 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Widget _hubSectionTitle(String t) => Padding(
-        padding: const EdgeInsets.only(bottom: 8, left: 4),
-        child: Text(t, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, letterSpacing: 1.0, color: CadenzaColors.textSecondary)),
-      );
-
-  Widget _hubItem(IconData icon, String title, String sub, VoidCallback onTap) => SpringTap(
-        pressedScale: 0.975,
-        onTap: onTap,
-        child: ListTile(
-          leading: Container(
-            width: 40,
-            height: 40,
-            decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(12)),
-            child: Icon(icon, color: Colors.white, size: 20),
+        padding: const EdgeInsets.only(bottom: 9, left: 6),
+        child: Text(
+          t,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 1.15,
+            color: Colors.white.withValues(alpha: 0.46),
           ),
-          title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
-          subtitle: Text(sub, style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary)),
-          trailing: const Icon(Icons.chevron_right_rounded, color: CadenzaColors.textTertiary),
         ),
       );
+
+  Widget _hubItem(IconData icon, String title, String sub, VoidCallback onTap, {Color? tint, Widget? customIcon}) {
+    final badgeCol = tint ?? Colors.white;
+    return SpringTap(
+      pressedScale: 0.975,
+      onTap: onTap,
+      child: ListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
+        leading: Container(
+          width: 42,
+          height: 42,
+          decoration: BoxDecoration(
+            color: badgeCol.withValues(alpha: tint != null ? 0.18 : 0.10),
+            borderRadius: BorderRadius.circular(13),
+            border: Border.all(color: badgeCol.withValues(alpha: tint != null ? 0.34 : 0.10)),
+          ),
+          alignment: Alignment.center,
+          child: customIcon ?? Icon(icon, color: tint != null ? Color.lerp(badgeCol, Colors.white, 0.35) : Colors.white, size: 20),
+        ),
+        title: Text(title, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15, letterSpacing: -0.15)),
+        subtitle: Text(sub, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12.2, color: CadenzaColors.textSecondary)),
+        trailing: Icon(Icons.chevron_right_rounded, size: 20, color: Colors.white.withValues(alpha: 0.34)),
+      ),
+    );
+  }
 
   List<Widget> _buildSubContent(int g, int s, ThemeSettings theme, AppPrefs prefs, DiscordState discord) {
     if (g == 0) {
@@ -686,7 +923,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('High refresh rate', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               subtitle: const Text('Matches your display’s highest refresh rate for fluid scrolling and motion', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: theme.highRefreshRate,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setHighRefreshRate,
             ),
             const Divider(height: 1, color: Color(0x16FFFFFF)),
@@ -695,7 +931,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Smooth animations', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               subtitle: const Text('Turn off to reduce motion and speed up page transitions', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: theme.animationsEnabled,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setAnimationsEnabled,
             ),
           ],
@@ -713,7 +948,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Liquid Glass on scrolling cards', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               subtitle: const Text('Adds specular glass edges to cards while scrolling', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: theme.liquidCards,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.toggleCards,
             ),
             const Divider(height: 1, color: Color(0x16FFFFFF)),
@@ -721,7 +955,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Backdrop blur', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               value: theme.blurEnabled,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setBlurEnabled,
             ),
             const Divider(height: 1, color: Color(0x16FFFFFF)),
@@ -729,7 +962,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Animated player backdrop', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               value: theme.animatedBackdrop,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setAnimatedBackdrop,
             ),
             const Divider(height: 1, color: Color(0x16FFFFFF)),
@@ -737,7 +969,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Animated covers', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               value: theme.animatedCovers,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setAnimatedCovers,
             ),
             const Divider(height: 1, color: Color(0x16FFFFFF)),
@@ -745,7 +976,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Lyrics distance blur', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               value: theme.distanceBlur,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setDistanceBlur,
             ),
             const Divider(height: 1, color: Color(0x16FFFFFF)),
@@ -753,7 +983,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Lyrics glow bloom', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               value: theme.highBloom,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setHighBloom,
             ),
           ],
@@ -771,7 +1000,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Low-memory image cache', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               subtitle: const Text('Caps artwork RAM to 32 MB for 2–4 GB phones', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: theme.lowMemoryCache,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setLowMemoryCache,
             ),
             const Divider(height: 1, color: Color(0x16FFFFFF)),
@@ -987,20 +1215,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
           onTap: () => _openIntegration('listenbrainz'),
         ),
       ),
-      const SizedBox(height: 10),
-      GlassSurface(
-        borderRadius: 18,
-        child: ListTile(
-          leading: const Icon(Icons.devices_rounded, color: Colors.white),
-          title: const Text('Cadenza Link (PC Remote)', style: TextStyle(fontWeight: FontWeight.w700)),
-          subtitle: Text(
-            link.statusText,
-            style: TextStyle(fontSize: 12, color: link.connected ? CadenzaColors.emerald : CadenzaColors.textSecondary),
-          ),
-          trailing: const Icon(Icons.chevron_right_rounded, color: CadenzaColors.textTertiary),
-          onTap: () => _openCadenzaLinkDialog(context, link),
-        ),
-      ),
     ];
   }
 
@@ -1131,57 +1345,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
     );
   }
 
-  void _openCadenzaLinkDialog(BuildContext context, CadenzaLinkState link) {
-    final ipCtrl = TextEditingController(text: link.hostIp);
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: CadenzaColors.surface,
-        title: const Text('Cadenza Link (LAN PC)'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: ipCtrl,
-              decoration: const InputDecoration(hintText: 'PC LAN IP (e.g. 192.168.1.229)'),
-            ),
-            const SizedBox(height: 12),
-            if (link.connected)
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  IconButton(
-                    icon: const Icon(Icons.skip_previous_rounded),
-                    onPressed: () => ref.read(cadenzaLinkProvider.notifier).sendCommand('prev'),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.play_arrow_rounded),
-                    onPressed: () => ref.read(cadenzaLinkProvider.notifier).sendCommand('toggle'),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.skip_next_rounded),
-                    onPressed: () => ref.read(cadenzaLinkProvider.notifier).sendCommand('next'),
-                  ),
-                ],
-              ),
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Close')),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.black),
-            onPressed: () async {
-              final ok = await ref.read(cadenzaLinkProvider.notifier).connect(ipCtrl.text);
-              ref.read(toastProvider.notifier).show(ok ? 'Connected to Cadenza PC!' : 'Could not reach PC on :47801', isError: !ok);
-              if (ctx.mounted) Navigator.of(ctx).pop();
-            },
-            child: const Text('Pair PC', style: TextStyle(fontWeight: FontWeight.w800)),
-          ),
-        ],
-      ),
-    );
-  }
-
   List<Widget> _appBehaviourTab(ThemeSettings theme) {
     final pb = ref.watch(playbackPrefsProvider);
     final pbCtrl = ref.read(playbackPrefsProvider.notifier);
@@ -1198,7 +1361,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Hide explicit songs on Home & Search', style: TextStyle(fontWeight: FontWeight.w600)),
               subtitle: const Text('Off by default so Explicit studio tracks appear first', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: pb.hideExplicit,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setHideExplicit,
             ),
             const Divider(height: 1, color: Color(0x18FFFFFF)),
@@ -1207,7 +1369,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Data saver', style: TextStyle(fontWeight: FontWeight.w600)),
               subtitle: const Text('Uses lower audio bitrate and disables animated backdrops', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: pb.dataSaver,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setDataSaver,
             ),
             const Divider(height: 1, color: Color(0x18FFFFFF)),
@@ -1216,7 +1377,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Background restriction', style: TextStyle(fontWeight: FontWeight.w600)),
               subtitle: const Text('Trims image & animation memory when app is backgrounded', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: pb.backgroundRestriction,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setBackgroundRestriction,
             ),
             const Divider(height: 1, color: Color(0x18FFFFFF)),
@@ -1225,7 +1385,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Pause & resume for other apps', style: TextStyle(fontWeight: FontWeight.w600)),
               subtitle: const Text('Pauses when TikTok, YouTube, or videos play and resumes when they stop', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: cadenzaAudioHandler.autoResumeAfterInterruption,
-              activeThumbColor: theme.accent,
               onChanged: (v) async {
                 setState(() => cadenzaAudioHandler.autoResumeAfterInterruption = v);
                 final sp = await SharedPreferences.getInstance();
@@ -1247,19 +1406,7 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                     runSpacing: 8,
                     children: [
                       for (final (code, label) in const [('system', 'System'), ('en', 'English'), ('ko', '한국어')])
-                        ChoiceChip(
-                          label: Text(label),
-                          selected: pb.language == code,
-                          selectedColor: Colors.white,
-                          backgroundColor: Colors.white.withValues(alpha: 0.08),
-                          side: BorderSide.none,
-                          labelStyle: TextStyle(
-                            color: pb.language == code ? Colors.black : Colors.white,
-                            fontWeight: FontWeight.w700,
-                            fontSize: 12,
-                          ),
-                          onSelected: (_) => pbCtrl.setLanguage(code),
-                        ),
+                        _optionPill(label, pb.language == code, () => pbCtrl.setLanguage(code)),
                     ],
                   ),
                 ],
@@ -1271,9 +1418,161 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
     ];
   }
 
+  Future<AppUpdateInfo?> _fetchUpdateCatalog({bool toast = false}) async {
+    if (_checkingUpdate) return _updateInfo;
+    setState(() => _checkingUpdate = true);
+    if (toast) ref.read(toastProvider.notifier).show('Checking for updates...');
+    final info = await UpdateService().checkLatest();
+    if (mounted) {
+      setState(() {
+        _updateInfo = info;
+        _checkingUpdate = false;
+      });
+    }
+    return info;
+  }
+
+  void _showVersionNotesSheet({
+    required String badge,
+    required String title,
+    required String subtitle,
+    required String notes,
+    required Color accent,
+    String? actionLabel,
+    String? actionUrl,
+  }) {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+        child: GlassSurface(
+          isModal: true,
+          borderRadius: 26,
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 42,
+                    height: 42,
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: accent.withValues(alpha: 0.42)),
+                    ),
+                    alignment: Alignment.center,
+                    child: CadenzaMark(size: 22, arcColor: accent),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: accent.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            badge,
+                            style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w800, color: accent, letterSpacing: 0.6),
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(title, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                        Text(subtitle, style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              Container(
+                width: double.infinity,
+                constraints: const BoxConstraints(maxHeight: 260),
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.28),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+                ),
+                child: SingleChildScrollView(
+                  child: Text(
+                    notes.isNotEmpty ? notes : 'No release notes were published on GitHub for this version yet.',
+                    style: const TextStyle(fontSize: 13, height: 1.48, color: CadenzaColors.textSecondary),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  if (actionLabel != null && actionUrl != null) ...[
+                    Expanded(
+                      child: SpringTap(
+                        onTap: () {
+                          Navigator.of(ctx).pop();
+                          launchUrl(Uri.parse(actionUrl), mode: LaunchMode.externalApplication);
+                        },
+                        child: Container(
+                          height: 44,
+                          decoration: BoxDecoration(
+                            color: accent,
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          alignment: Alignment.center,
+                          child: Text(
+                            actionLabel,
+                            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: Color(0xFF0B0D12)),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                  ],
+                  Expanded(
+                    child: SpringTap(
+                      onTap: () => Navigator.of(ctx).pop(),
+                      child: Container(
+                        height: 44,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                        ),
+                        alignment: Alignment.center,
+                        child: const Text(
+                          'Close',
+                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: Colors.white),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   List<Widget> _advancedTab(ThemeSettings theme) {
     final pb = ref.watch(playbackPrefsProvider);
     final pbCtrl = ref.read(playbackPrefsProvider.notifier);
+    if (_updateInfo == null && !_checkingUpdate) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _updateInfo == null && !_checkingUpdate) {
+          _fetchUpdateCatalog(toast: false);
+        }
+      });
+    }
+    final info = _updateInfo;
     return [
       const Text('Advanced', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
       const SizedBox(height: 14),
@@ -1284,25 +1583,82 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
           children: [
             ListTile(
               leading: CadenzaMark(size: 30, arcColor: theme.accent, showBadge: true),
-              title: const Text('Cadenza 1.0.0', style: TextStyle(fontWeight: FontWeight.w700)),
-              subtitle: const Text('Open-source (GPL-3.0)', style: TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary)),
+              title: const Text('Cadenza ${UpdateService.currentVersion}', style: TextStyle(fontWeight: FontWeight.w700)),
+              subtitle: Text(
+                info != null && info.hasUpdate
+                    ? 'Update ${info.latestTag} available'
+                    : 'Open-source (GPL-3.0)',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: info != null && info.hasUpdate ? theme.accent : CadenzaColors.textSecondary,
+                ),
+              ),
               trailing: OutlinedButton(
-                onPressed: () async {
-                  ref.read(toastProvider.notifier).show('Checking for updates...');
-                  final info = await UpdateService().checkLatest();
-                  if (info == null) {
-                    ref.read(toastProvider.notifier).show('You’re on the latest Cadenza (v${UpdateService.currentVersion})');
-                  } else if (info.hasUpdate) {
-                    ref.read(toastProvider.notifier).show('Update ${info.latestTag} available — opening release...');
-                    await launchUrl(Uri.parse(info.releaseUrl), mode: LaunchMode.externalApplication);
-                  } else {
-                    ref.read(toastProvider.notifier).show('Cadenza ${info.latestTag} is up to date!');
-                  }
-                },
+                onPressed: _checkingUpdate
+                    ? null
+                    : () async {
+                        final res = await _fetchUpdateCatalog(toast: true);
+                        if (!mounted) return;
+                        if (res == null) {
+                          ref.read(toastProvider.notifier).show('You’re on the latest Cadenza (v${UpdateService.currentVersion})');
+                        } else if (res.hasUpdate) {
+                          _showVersionNotesSheet(
+                            badge: 'UPDATE AVAILABLE',
+                            title: 'Cadenza ${res.latestTag} is available',
+                            subtitle: 'A newer Android build is ready to download',
+                            notes: res.notes,
+                            accent: theme.accent,
+                            actionLabel: 'Update Now',
+                            actionUrl: res.apkUrl ?? res.releaseUrl,
+                          );
+                        } else {
+                          ref.read(toastProvider.notifier).show('Cadenza ${res.latestTag} is up to date!');
+                        }
+                      },
                 style: OutlinedButton.styleFrom(foregroundColor: Colors.white),
-                child: const Text('Check'),
+                child: Text(_checkingUpdate ? '...' : (info != null && info.hasUpdate ? 'Update' : 'Check')),
               ),
             ),
+            const Divider(height: 1, indent: 16, endIndent: 16, color: Color(0x18FFFFFF)),
+            ListTile(
+              title: const Text('Patch notes (v${UpdateService.currentVersion})', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Read what’s new in your installed version', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              trailing: OutlinedButton(
+                onPressed: () async {
+                  final res = _updateInfo ?? await _fetchUpdateCatalog(toast: false);
+                  if (!mounted) return;
+                  _showVersionNotesSheet(
+                    badge: 'PATCH NOTES',
+                    title: 'Cadenza v${UpdateService.currentVersion}',
+                    subtitle: 'Installed version release notes',
+                    notes: res?.currentNotes ?? '',
+                    accent: theme.accent,
+                  );
+                },
+                style: OutlinedButton.styleFrom(foregroundColor: Colors.white),
+                child: const Text('Read'),
+              ),
+            ),
+            if (info?.previousTag != null) ...[
+              const Divider(height: 1, indent: 16, endIndent: 16, color: Color(0x18FFFFFF)),
+              ListTile(
+                title: Text('Downgrade to ${info!.previousTag}', style: const TextStyle(fontWeight: FontWeight.w600)),
+                subtitle: const Text('Roll back to the previous release if needed', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+                trailing: OutlinedButton(
+                  onPressed: () => _showVersionNotesSheet(
+                    badge: 'DOWNGRADE',
+                    title: 'Downgrade to Cadenza ${info.previousTag}',
+                    subtitle: 'Download the previous Android APK',
+                    notes: info.previousNotes,
+                    accent: CadenzaColors.coral,
+                    actionLabel: 'Downgrade',
+                    actionUrl: info.previousApkUrl ?? info.previousReleaseUrl,
+                  ),
+                  style: OutlinedButton.styleFrom(foregroundColor: CadenzaColors.coral),
+                  child: const Text('Downgrade'),
+                ),
+              ),
+            ],
             const Divider(height: 1, indent: 16, endIndent: 16, color: Color(0x18FFFFFF)),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -1310,7 +1666,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Auto-check updates on launch', style: TextStyle(fontWeight: FontWeight.w600)),
                 value: pb.autoCheckUpdates,
-                activeThumbColor: theme.accent,
                 onChanged: pbCtrl.setAutoCheckUpdates,
               ),
             ),
@@ -1343,7 +1698,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Use my source order', style: TextStyle(fontWeight: FontWeight.w600)),
               subtitle: const Text('Override automatic word-sync ranking with your custom priority', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: pb.useCustomProviderOrder,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setUseCustomProviderOrder,
             ),
             if (pb.useCustomProviderOrder) ...[
@@ -1545,7 +1899,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Liquid Glass', style: TextStyle(fontWeight: FontWeight.w700)),
               value: theme.liquidGlass,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.toggleLiquidGlass,
             ),
             if (theme.liquidGlass) ...[
@@ -1554,7 +1907,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Specular glass rim', style: TextStyle(fontWeight: FontWeight.w600)),
                 value: theme.liquidRim,
-                activeThumbColor: theme.accent,
                 onChanged: tCtrl.toggleRim,
               ),
             ],
@@ -1575,21 +1927,18 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Animated ambient backdrop', style: TextStyle(fontWeight: FontWeight.w600)),
               value: theme.animatedBackdrop,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setAnimatedBackdrop,
             ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('Blur & frosted chrome', style: TextStyle(fontWeight: FontWeight.w600)),
               value: theme.blurEnabled,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setBlurEnabled,
             ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('Motion & spring animations', style: TextStyle(fontWeight: FontWeight.w600)),
               value: theme.animationsEnabled,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setAnimationsEnabled,
             ),
             const SizedBox(height: 6),
@@ -1597,17 +1946,10 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
+              runSpacing: 8,
               children: [
                 for (final (k, lbl) in const [('ultraLow', 'Ultra Low'), ('low', 'Low'), ('high', 'High')])
-                  ChoiceChip(
-                    label: Text(lbl),
-                    selected: theme.blurQuality == k,
-                    selectedColor: Colors.white,
-                    backgroundColor: Colors.white.withValues(alpha: 0.08),
-                    side: BorderSide.none,
-                    labelStyle: TextStyle(color: theme.blurQuality == k ? Colors.black : Colors.white, fontWeight: FontWeight.w700, fontSize: 12),
-                    onSelected: (_) => tCtrl.setBlurQuality(k),
-                  ),
+                  _optionPill(lbl, theme.blurQuality == k, () => tCtrl.setBlurQuality(k)),
               ],
             ),
             const SizedBox(height: 12),
@@ -1615,17 +1957,10 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
+              runSpacing: 8,
               children: [
                 for (final (k, lbl) in const [('off', 'Off'), ('stardust', 'Stardust'), ('embers', 'Embers'), ('aurora', 'Aurora')])
-                  ChoiceChip(
-                    label: Text(lbl),
-                    selected: theme.ambientParticles == k,
-                    selectedColor: Colors.white,
-                    backgroundColor: Colors.white.withValues(alpha: 0.08),
-                    side: BorderSide.none,
-                    labelStyle: TextStyle(color: theme.ambientParticles == k ? Colors.black : Colors.white, fontWeight: FontWeight.w700, fontSize: 12),
-                    onSelected: (_) => tCtrl.setAmbientParticles(k),
-                  ),
+                  _optionPill(lbl, theme.ambientParticles == k, () => tCtrl.setAmbientParticles(k)),
               ],
             ),
           ],
@@ -1667,7 +2002,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
             style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
           ),
           value: prefs.highQualityCover,
-          activeThumbColor: theme.accent,
           onChanged: pCtrl.setHighQualityCover,
         ),
       ),
@@ -1687,19 +2021,7 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               runSpacing: 8,
               children: [
                 for (final src in const ['Auto', 'BetterLyrics', 'Unison', 'YouLyPlus', 'SimpMusic', 'LRCLIB', 'Deezer'])
-                  ChoiceChip(
-                    label: Text(src),
-                    selected: pb.lyricsSource == src,
-                    selectedColor: Colors.white,
-                    backgroundColor: Colors.white.withValues(alpha: 0.08),
-                    side: BorderSide.none,
-                    labelStyle: TextStyle(
-                      color: pb.lyricsSource == src ? Colors.black : Colors.white,
-                      fontWeight: FontWeight.w700,
-                      fontSize: 12,
-                    ),
-                    onSelected: (_) => pbCtrl.setLyricsSource(src),
-                  ),
+                  _optionPill(src, pb.lyricsSource == src, () => pbCtrl.setLyricsSource(src)),
               ],
             ),
             const SizedBox(height: 6),
@@ -1708,7 +2030,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Romanise non-Latin lyrics', style: TextStyle(fontWeight: FontWeight.w600)),
               subtitle: const Text('Show Hangul & Japanese pronunciation lines', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: pb.romanizeLyrics,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setRomanizeLyrics,
             ),
             SwitchListTile(
@@ -1716,7 +2037,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Readings in Hangul', style: TextStyle(fontWeight: FontWeight.w600)),
               subtitle: const Text('Japanese & Chinese readings in Hangul', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: pb.hangulReadings,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setHangulReadings,
             ),
             SwitchListTile(
@@ -1724,15 +2044,14 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Lyrics translation (Google)', style: TextStyle(fontWeight: FontWeight.w600)),
               subtitle: const Text('Show translated lyrics beneath each line', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: pb.lyricsTranslateEnabled,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setLyricsTranslateEnabled,
             ),
             if (pb.lyricsTranslateEnabled)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
                 child: Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
+                  spacing: 8,
+                  runSpacing: 8,
                   children: [
                     for (final (code, lbl) in const [
                       ('en', 'English'),
@@ -1742,19 +2061,7 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                       ('es', 'Spanish'),
                       ('fr', 'French'),
                     ])
-                      ChoiceChip(
-                        label: Text(lbl),
-                        selected: pb.lyricsTranslateLang == code,
-                        selectedColor: Colors.white,
-                        backgroundColor: Colors.white.withValues(alpha: 0.08),
-                        side: BorderSide.none,
-                        labelStyle: TextStyle(
-                          color: pb.lyricsTranslateLang == code ? Colors.black : Colors.white,
-                          fontWeight: FontWeight.w700,
-                          fontSize: 11.5,
-                        ),
-                        onSelected: (_) => pbCtrl.setLyricsTranslateLang(code),
-                      ),
+                      _optionPill(lbl, pb.lyricsTranslateLang == code, () => pbCtrl.setLyricsTranslateLang(code)),
                   ],
                 ),
               ),
@@ -1762,14 +2069,12 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Distance blur', style: TextStyle(fontWeight: FontWeight.w600)),
               value: theme.distanceBlur,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setDistanceBlur,
             ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('High quality bloom', style: TextStyle(fontWeight: FontWeight.w600)),
               value: theme.highBloom,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setHighBloom,
             ),
             _sliderRow('Lyrics text size', '${(theme.lyricsTextScale * 100).round()}%', theme.lyricsTextScale, 0.75, 1.4, tCtrl.setLyricsTextScale),
@@ -1788,7 +2093,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Audio visualizer', style: TextStyle(fontWeight: FontWeight.w600)),
               value: theme.audioVisualizer,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setAudioVisualizer,
             ),
             const Divider(height: 1, color: Color(0x18FFFFFF)),
@@ -1796,21 +2100,18 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Animated covers', style: TextStyle(fontWeight: FontWeight.w600)),
               value: theme.animatedCovers,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setAnimatedCovers,
             ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('High quality animated covers', style: TextStyle(fontWeight: FontWeight.w600)),
               value: theme.canvasHighQuality,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setCanvasHighQuality,
             ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('Canvas background wash', style: TextStyle(fontWeight: FontWeight.w600)),
               value: theme.canvasBackground,
-              activeThumbColor: theme.accent,
               onChanged: tCtrl.setCanvasBackground,
             ),
           ],
@@ -2063,7 +2364,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const Spacer(),
                 Switch(
                   value: lab.eqEnabled,
-                  activeThumbColor: theme.accent,
                   onChanged: labCtrl.setEqEnabled,
                 ),
               ],
@@ -2120,7 +2420,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const Spacer(),
                 Switch(
                   value: lab.eightDEnabled,
-                  activeThumbColor: theme.accent,
                   onChanged: (v) => labCtrl.setEightD(enabled: v),
                 ),
               ],
@@ -2160,7 +2459,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const Spacer(),
                 Switch(
                   value: lab.limiterEnabled,
-                  activeThumbColor: theme.accent,
                   onChanged: (v) => labCtrl.setLimiter(enabled: v),
                 ),
               ],
@@ -2232,7 +2530,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 const Spacer(),
                 Switch(
                   value: lab.reverbEnabled,
-                  activeThumbColor: theme.accent,
                   onChanged: (v) => labCtrl.setReverb(enabled: v),
                 ),
               ],
@@ -2348,7 +2645,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
               ),
               value: pb.autoplayRadio,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setAutoplayRadio,
             ),
             const Divider(height: 1, color: Color(0x18FFFFFF)),
@@ -2357,7 +2653,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Even out songs', style: TextStyle(fontWeight: FontWeight.w600)),
               subtitle: const Text('Keep volume consistent across tracks', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: pb.evenOutSongs,
-              activeThumbColor: theme.accent,
               onChanged: (v) {
                 pbCtrl.setEvenOutSongs(v);
                 labCtrl.setLimiter(enabled: v);
@@ -2369,7 +2664,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('Save last state', style: TextStyle(fontWeight: FontWeight.w600)),
               subtitle: const Text('Remember your queue & position across restarts', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: pb.saveLastState,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setSaveLastState,
             ),
             const Divider(height: 1, color: Color(0x18FFFFFF)),
@@ -2377,7 +2671,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Keep shuffle on', style: TextStyle(fontWeight: FontWeight.w600)),
               value: pb.keepShuffleOn,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setKeepShuffleOn,
             ),
             const Divider(height: 1, color: Color(0x18FFFFFF)),
@@ -2385,7 +2678,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Skip silence', style: TextStyle(fontWeight: FontWeight.w600)),
               value: pb.skipSilence,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setSkipSilence,
             ),
             const Divider(height: 1, color: Color(0x18FFFFFF)),
@@ -2393,7 +2685,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Pause when muted', style: TextStyle(fontWeight: FontWeight.w600)),
               value: pb.pauseWhenMuted,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setPauseWhenMuted,
             ),
             const Divider(height: 1, color: Color(0x18FFFFFF)),
@@ -2402,7 +2693,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               title: const Text('SoundCloud fallback', style: TextStyle(fontWeight: FontWeight.w600)),
               subtitle: const Text('Stream via SoundCloud if YouTube stream is temporarily blocked', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: pb.soundcloudFallback,
-              activeThumbColor: theme.accent,
               onChanged: pbCtrl.setSoundcloudFallback,
             ),
           ],
@@ -2422,18 +2712,7 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               runSpacing: 8,
               children: [
                 for (final t in const ['Smooth Fade', 'Gapless', 'Crossfade'])
-                  ChoiceChip(
-                    label: Text(t),
-                    selected: lab.transitionMode == t,
-                    selectedColor: Colors.white,
-                    backgroundColor: Colors.white.withValues(alpha: 0.08),
-                    side: BorderSide.none,
-                    labelStyle: TextStyle(
-                      color: lab.transitionMode == t ? Colors.black : Colors.white,
-                      fontWeight: FontWeight.w700,
-                    ),
-                    onSelected: (_) => labCtrl.setTransition(mode: t),
-                  ),
+                  _optionPill(t, lab.transitionMode == t, () => labCtrl.setTransition(mode: t)),
               ],
             ),
             if (lab.transitionMode != 'Gapless') ...[
@@ -2654,7 +2933,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Enable anonymized telemetry', style: TextStyle(fontWeight: FontWeight.w700)),
               value: ref.watch(playbackPrefsProvider).telemetryEnabled,
-              activeThumbColor: theme.accent,
               onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetryEnabled,
             ),
             if (ref.watch(playbackPrefsProvider).telemetryEnabled) ...[
@@ -2664,7 +2942,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 dense: true,
                 title: const Text('Sync completed plays', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
                 value: ref.watch(playbackPrefsProvider).telemetrySyncPlays,
-                activeThumbColor: theme.accent,
                 onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetrySyncPlays,
               ),
               SwitchListTile(
@@ -2672,7 +2949,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 dense: true,
                 title: const Text('Sync skip signals', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
                 value: ref.watch(playbackPrefsProvider).telemetrySyncSkips,
-                activeThumbColor: theme.accent,
                 onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetrySyncSkips,
               ),
               SwitchListTile(
@@ -2680,7 +2956,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 dense: true,
                 title: const Text('Include track title & artist', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
                 value: ref.watch(playbackPrefsProvider).telemetrySyncMetadata,
-                activeThumbColor: theme.accent,
                 onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetrySyncMetadata,
               ),
             ],
@@ -2724,7 +2999,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Enable anonymized telemetry', style: TextStyle(fontWeight: FontWeight.w700)),
               value: ref.watch(playbackPrefsProvider).telemetryEnabled,
-              activeThumbColor: theme.accent,
               onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetryEnabled,
             ),
             if (ref.watch(playbackPrefsProvider).telemetryEnabled) ...[
@@ -2734,7 +3008,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 dense: true,
                 title: const Text('Sync completed plays', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
                 value: ref.watch(playbackPrefsProvider).telemetrySyncPlays,
-                activeThumbColor: theme.accent,
                 onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetrySyncPlays,
               ),
               SwitchListTile(
@@ -2742,7 +3015,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 dense: true,
                 title: const Text('Sync skip signals', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
                 value: ref.watch(playbackPrefsProvider).telemetrySyncSkips,
-                activeThumbColor: theme.accent,
                 onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetrySyncSkips,
               ),
               SwitchListTile(
@@ -2750,7 +3022,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
                 dense: true,
                 title: const Text('Include track title & artist', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
                 value: ref.watch(playbackPrefsProvider).telemetrySyncMetadata,
-                activeThumbColor: theme.accent,
                 onChanged: ref.read(playbackPrefsProvider.notifier).setTelemetrySyncMetadata,
               ),
             ],
@@ -2901,9 +3172,9 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
           child: Column(
             children: [
-              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Show on my profile', style: TextStyle(fontWeight: FontWeight.w600)), value: discord.enabled, activeThumbColor: accent, onChanged: ctrl.setEnabled),
+              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Show on my profile', style: TextStyle(fontWeight: FontWeight.w600)), value: discord.enabled, onChanged: ctrl.setEnabled),
               const Divider(height: 1, color: Color(0x18FFFFFF)),
-              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Hide while paused', style: TextStyle(fontWeight: FontWeight.w600)), value: discord.hideWhenPaused, activeThumbColor: accent, onChanged: ctrl.setHideWhenPaused),
+              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Hide while paused', style: TextStyle(fontWeight: FontWeight.w600)), value: discord.hideWhenPaused, onChanged: ctrl.setHideWhenPaused),
             ],
           ),
         ),
@@ -2912,21 +3183,101 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
   }
 
   Widget _sectionHeader(String text) => Padding(
-        padding: const EdgeInsets.only(bottom: 8, left: 2),
-        child: Text(text, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: CadenzaColors.textSecondary)),
+        padding: const EdgeInsets.only(bottom: 9, left: 4),
+        child: Text(
+          text.toUpperCase(),
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 1.1,
+            color: Colors.white.withValues(alpha: 0.48),
+          ),
+        ),
       );
 
-  Widget _pillTag(String label, {bool bold = false}) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+  Widget _optionPill(String label, bool selected, VoidCallback onTap) {
+    final accent = ref.watch(themeSettingsProvider.select((t) => t.accent));
+    return SpringTap(
+      pressedScale: 0.94,
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 190),
+        curve: Curves.easeOutCubic,
+        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
         decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: bold ? 0.14 : 0.08),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+          gradient: selected
+              ? LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    accent.withValues(alpha: 0.24),
+                    accent.withValues(alpha: 0.11),
+                  ],
+                )
+              : LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Colors.white.withValues(alpha: 0.075),
+                    Colors.white.withValues(alpha: 0.035),
+                  ],
+                ),
+          borderRadius: BorderRadius.circular(13),
+          border: Border.all(
+            color: selected ? accent.withValues(alpha: 0.78) : Colors.white.withValues(alpha: 0.11),
+            width: selected ? 1.25 : 0.9,
+          ),
+          boxShadow: selected
+              ? [
+                  BoxShadow(
+                    color: accent.withValues(alpha: 0.18),
+                    blurRadius: 12,
+                    offset: const Offset(0, 3),
+                  ),
+                ]
+              : null,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 190),
+              width: selected ? 6.5 : 0.0,
+              height: selected ? 6.5 : 0.0,
+              margin: EdgeInsets.only(right: selected ? 7.0 : 0.0),
+              decoration: BoxDecoration(
+                color: accent,
+                shape: BoxShape.circle,
+                boxShadow: selected ? [BoxShadow(color: accent.withValues(alpha: 0.7), blurRadius: 6)] : null,
+              ),
+            ),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                color: selected ? Colors.white : CadenzaColors.textSecondary,
+                letterSpacing: -0.1,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _pillTag(String label, {bool bold = false}) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: bold ? 0.14 : 0.07),
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
         ),
         child: Text(label, style: TextStyle(fontSize: 11.5, fontWeight: bold ? FontWeight.w700 : FontWeight.w500)),
       );
 
   Widget _sliderRow(String label, String valueLabel, double value, double min, double max, ValueChanged<double> onChanged) {
+    final accent = ref.read(themeSettingsProvider).accent;
     return Column(
       children: [
         Row(
@@ -2934,9 +3285,13 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
           children: [
             Text(label, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.10), borderRadius: BorderRadius.circular(7)),
-              child: Text(valueLabel, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700)),
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: accent.withValues(alpha: 0.30)),
+              ),
+              child: Text(valueLabel, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: accent)),
             ),
           ],
         ),
@@ -2944,8 +3299,6 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
           value: value.clamp(min, max),
           min: min,
           max: max,
-          activeColor: Colors.white,
-          inactiveColor: Colors.white.withValues(alpha: 0.16),
           onChanged: onChanged,
         ),
       ],

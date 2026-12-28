@@ -608,6 +608,7 @@ class SyncedLyricsView extends ConsumerStatefulWidget {
   final LyricsResult lyrics;
   final Duration position;
   final bool playing;
+  final double speed;
   final Color accent;
   final ValueChanged<Duration> onSeek;
 
@@ -617,6 +618,7 @@ class SyncedLyricsView extends ConsumerStatefulWidget {
     required this.lyrics,
     required this.position,
     this.playing = true,
+    this.speed = 1.0,
     required this.accent,
     required this.onSeek,
   });
@@ -724,8 +726,8 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
       }
     }
 
-    final elapsed = now.difference(_anchorTime);
-    final next = _anchorPos + elapsed;
+    final elapsedUs = now.difference(_anchorTime).inMicroseconds;
+    final next = _anchorPos + Duration(microseconds: (elapsedUs * widget.speed).round());
     if ((next - _smoothPos).inMilliseconds.abs() >= 16 || staggerMoved) {
       final offsetMs = ref.read(themeSettingsProvider).lyricsOffsetMs;
       final active = _activeIndexFor(next, offsetMs);
@@ -761,10 +763,19 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
       _lastActive = -1;
       _prevActive = -1;
     }
-    if (old.position != widget.position) {
-      _anchorPos = widget.position;
+    if (old.speed != widget.speed) {
+      _anchorPos = _smoothPos;
       _anchorTime = DateTime.now();
-      _smoothPos = widget.position;
+    }
+    if (old.position != widget.position) {
+      final deltaMs = widget.position.inMilliseconds - _smoothPos.inMilliseconds;
+      final jumpedFar = deltaMs.abs() > 2200;
+      // Ignore only tiny backward ExoPlayer jitter (< 90ms); re-anchor immediately on real clock shifts (e.g. FLAC swap)
+      if (jumpedFar || !widget.playing || deltaMs >= -15 || deltaMs < -90) {
+        _anchorPos = widget.position;
+        _anchorTime = DateTime.now();
+        _smoothPos = widget.position;
+      }
     }
     final wantTick = widget.playing && widget.lyrics.synced;
     if (wantTick && !_ticker.isActive) {

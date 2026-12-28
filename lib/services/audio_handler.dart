@@ -610,27 +610,48 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     _warmFlacCache[songId] = (flac, DateTime.now());
   }
 
-  void triggerLosslessUpgrade() {
+  void Function(String message)? onStatusToast;
+  int _upgradingGen = -1;
+
+  void triggerLosslessUpgrade({bool notify = false}) {
     final song = currentSong;
     if (song == null || song.isLocal) return;
-    if (_currentCodec != null && _currentCodec!.contains('FLAC')) return;
-    _maybeUpgradeToLossless(song, _loadGeneration);
+    if (_currentCodec != null && _currentCodec!.contains('FLAC')) {
+      if (notify) onStatusToast?.call('Already playing in $_currentCodec');
+      return;
+    }
+    _maybeUpgradeToLossless(song, _loadGeneration, notify: notify);
   }
 
-  void _maybeUpgradeToLossless(SongItem song, int gen) {
+  void _maybeUpgradeToLossless(SongItem song, int gen, {bool notify = false}) {
     if (dataSaver || song.isLocal || losslessUpgrader == null) return;
     if (InnerTubeService.preferredQuality != 'Lossless') return;
+    if (_upgradingGen == gen) return;
+    _upgradingGen = gen;
     unawaited(() async {
       AudioPlayer? standby;
       try {
+        onStatusToast?.call('Converting to Lossless FLAC...');
         final flac = _warmFlacFor(song.id) ?? await losslessUpgrader!(song);
-        if (flac == null || flac.url.isEmpty) return;
+        if (flac == null || flac.url.isEmpty) {
+          if (_upgradingGen == gen) _upgradingGen = -1;
+          if (notify) {
+            onStatusToast?.call('FLAC unavailable for this track — keeping ${_currentCodec ?? 'AAC'}');
+          }
+          return;
+        }
         _rememberWarmFlac(song.id, flac);
-        if (gen != _loadGeneration || currentSong?.id != song.id) return;
+        if (gen != _loadGeneration || currentSong?.id != song.id) {
+          if (_upgradingGen == gen) _upgradingGen = -1;
+          return;
+        }
         MediaCacheService.instance.cacheStreamInBackground(song.id, flac);
 
-        // Pre-load & buffer FLAC on a silent standby player while the current track keeps playing uninterrupted
-        standby = AudioPlayer();
+        // Pre-load & buffer FLAC on a silent standby player with audio focus disabled so it NEVER pauses/stops _player!
+        standby = AudioPlayer(
+          handleInterruptions: false,
+          androidApplyAudioAttributes: false,
+        );
         await standby.setVolume(0.0);
         await standby.setAudioSource(
           AudioSource.uri(
@@ -647,7 +668,8 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
         final mainDur = _player.duration;
         final flacDur = standby.duration;
         if (mainDur != null && flacDur != null && mainDur.inSeconds > 5 && flacDur.inSeconds > 5) {
-          if ((mainDur.inMilliseconds - flacDur.inMilliseconds).abs() > 5500) {
+          // Reject differently-trimmed album/radio masters (>2.5s diff) so synced lyrics never shift late or early
+          if ((mainDur.inMilliseconds - flacDur.inMilliseconds).abs() > 2500) {
             await standby.dispose();
             return;
           }
@@ -658,63 +680,84 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
         await standby.setPitch(_pitch);
 
         if (wasPlaying) {
-          // Clock-locked alignment: seek standby ahead, wait for main player to reach that exact moment, then start together
-          var startLatencyMs = 45;
-          var aligned = false;
-          for (var attempt = 0; attempt < 3; attempt++) {
+          // 1. Seek standby slightly ahead and wait until buffered
+          final targetPos = _player.position + Duration(milliseconds: (750 * _speed).round().clamp(450, 1200));
+          if (flacDur != null && targetPos >= flacDur - const Duration(seconds: 2)) {
+            await standby.dispose();
+            return;
+          }
+          await standby.seek(targetPos);
+          for (var w = 0; w < 80; w++) {
             if (gen != _loadGeneration || currentSong?.id != song.id || !_player.playing) {
               await standby.dispose();
               return;
             }
-            await standby.pause();
-            final leadMs = 550 + attempt * 200;
-            final targetPos = _player.position + Duration(milliseconds: leadMs);
-            if (flacDur != null && targetPos >= flacDur - const Duration(seconds: 2)) {
+            if (standby.processingState == ProcessingState.ready) break;
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+          if (gen != _loadGeneration || currentSong?.id != song.id || !_player.playing) {
+            await standby.dispose();
+            return;
+          }
+
+          // 2. If main already passed targetPos while buffering, re-seek once now that stream is hot
+          var lockTarget = targetPos;
+          if (_player.position >= lockTarget - const Duration(milliseconds: 60)) {
+            lockTarget = _player.position + Duration(milliseconds: (650 * _speed).round().clamp(400, 1000));
+            if (flacDur != null && lockTarget >= flacDur - const Duration(seconds: 2)) {
               await standby.dispose();
               return;
             }
-            await standby.seek(targetPos);
-            // Wait until standby is buffered at targetPos
+            await standby.seek(lockTarget);
             for (var w = 0; w < 60; w++) {
-              if (gen != _loadGeneration) {
+              if (gen != _loadGeneration || !_player.playing) {
                 await standby.dispose();
                 return;
               }
               if (standby.processingState == ProcessingState.ready) break;
               await Future<void>.delayed(const Duration(milliseconds: 20));
             }
-            // If main already passed targetPos while standby was seeking, retry with larger lead
-            if (_player.position >= targetPos - Duration(milliseconds: startLatencyMs)) {
-              continue;
+          }
+
+          // 3. Wait until main reaches lockTarget (accounting for ~50ms AudioTrack start) then start standby silently
+          const startLead = Duration(milliseconds: 50);
+          while (_player.position < lockTarget - startLead) {
+            if (gen != _loadGeneration || currentSong?.id != song.id || !_player.playing) {
+              await standby.dispose();
+              return;
             }
-            // Wait tightly until main player hits (targetPos - startLatencyMs)
-            while (_player.position < targetPos - Duration(milliseconds: startLatencyMs)) {
-              if (gen != _loadGeneration || !_player.playing) {
-                await standby.dispose();
-                return;
-              }
-              final remMs = (targetPos - Duration(milliseconds: startLatencyMs) - _player.position).inMilliseconds;
-              await Future<void>.delayed(Duration(milliseconds: remMs > 24 ? 12 : 4));
-            }
-            unawaited(standby.play().catchError((_) {}));
-            // Let AudioTrack settle briefly and measure exact clock drift
-            await Future<void>.delayed(const Duration(milliseconds: 55));
-            if (gen != _loadGeneration || !_player.playing) {
+            final remMs = (lockTarget - startLead - _player.position).inMilliseconds;
+            await Future<void>.delayed(Duration(milliseconds: remMs > 24 ? 12 : 4));
+          }
+          unawaited(standby.play().catchError((_) {}));
+          await Future<void>.delayed(const Duration(milliseconds: 90));
+
+          // 4. Real-time phase lock while standby is still silent (volume = 0.0) so zero double-words ever occur
+          for (var p = 0; p < 18; p++) {
+            if (gen != _loadGeneration || currentSong?.id != song.id || !_player.playing) {
               await standby.dispose();
               return;
             }
             final driftMs = (standby.position - _player.position).inMilliseconds;
-            if (driftMs.abs() <= 38) {
-              aligned = true;
+            if (driftMs.abs() <= 16) {
+              await standby.setSpeed(_speed);
               break;
             }
-            // Adjust latency compensation by half the measured error and retry
-            startLatencyMs = (startLatencyMs - (driftMs ~/ 2)).clamp(0, 260);
+            if (driftMs.abs() > 350) {
+              // Large jump: quick re-seek directly onto main + 80ms
+              await standby.seek(_player.position + const Duration(milliseconds: 80));
+              await Future<void>.delayed(const Duration(milliseconds: 85));
+              continue;
+            }
+            // Gently bend standby speed by up to ±6% to pull into exact phase lock
+            final factor = (1.0 - (driftMs / 1000.0) * 0.45).clamp(0.94, 1.06);
+            await standby.setSpeed((_speed * factor).clamp(0.5, 2.0));
+            await Future<void>.delayed(const Duration(milliseconds: 45));
           }
+          await standby.setSpeed(_speed);
 
-          // Crisp equal-power crossfade: 120ms when tightly locked, 48ms fallback so you never hear double words
-          final steps = aligned ? 6 : 3;
-          final stepMs = aligned ? 20 : 16;
+          // 5. Silky 180ms equal-power crossfade while both players are phase-locked
+          const steps = 12;
           for (var i = 1; i <= steps; i++) {
             if (gen != _loadGeneration) {
               await standby.dispose();
@@ -725,7 +768,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
             final inVol = math.sin(t * math.pi * 0.5).clamp(0.0, 1.0);
             await _player.setVolume(outVol);
             await standby.setVolume(inVol);
-            await Future<void>.delayed(Duration(milliseconds: stepMs));
+            await Future<void>.delayed(const Duration(milliseconds: 15));
           }
         } else {
           await standby.seek(_player.position);
@@ -743,11 +786,21 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
         standby = null;
         _bindPlayer(_player);
         _currentCodec = _codecFromStream(mime: flac.mimeType) ?? 'FLAC';
+        if (_upgradingGen == gen) _upgradingGen = -1;
         _reapplyAllAndroidFx();
+        // Immediately push exact FLAC clock so synced lyrics re-anchor with zero drift
+        _positionCtrl.add(_player.position);
+        if (_player.duration != null) {
+          _durationCtrl.add(_player.duration);
+        }
         _broadcastState(_player.playbackEvent);
         _stateController.add(null);
+        onStatusToast?.call(
+          _currentCodec == 'HI-RES FLAC' ? 'Upgraded to Hi-Res FLAC' : 'Upgraded to Lossless FLAC',
+        );
         unawaited(outgoing.stop().then((_) => outgoing.dispose()).catchError((_) {}));
       } catch (_) {
+        if (_upgradingGen == gen) _upgradingGen = -1;
         if (standby != null) {
           unawaited(standby.dispose().catchError((_) {}));
         }

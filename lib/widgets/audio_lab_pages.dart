@@ -123,23 +123,48 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
     final labCtrl = ref.read(audioLabProvider.notifier);
     final theme = ref.watch(themeSettingsProvider);
     final playing = ref.watch(playerProvider).playing;
-    final top = MediaQuery.of(context).padding.top;
+    final mq = MediaQuery.of(context);
+    final top = math.max(mq.padding.top, mq.viewPadding.top);
 
     return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 260),
-      switchInCurve: CadenzaCurves.ios,
-      switchOutCurve: CadenzaCurves.ios,
+      duration: const Duration(milliseconds: 300),
+      reverseDuration: const Duration(milliseconds: 240),
+      switchInCurve: const Cubic(0.22, 1.0, 0.36, 1.0),
+      switchOutCurve: Curves.easeInCubic,
+      layoutBuilder: (currentChild, previousChildren) => Stack(
+        alignment: Alignment.topCenter,
+        children: [
+          ...previousChildren,
+          if (currentChild != null) currentChild,
+        ],
+      ),
       transitionBuilder: (child, anim) {
         final isIncoming = child.key == ValueKey<AudioLabPage>(_page);
-        final beginDx = isIncoming ? (0.08 * _slideDir) : (-0.04 * _slideDir);
-        return FadeTransition(
-          opacity: anim,
-          child: SlideTransition(
+        if (isIncoming) {
+          return SlideTransition(
             position: Tween<Offset>(
-              begin: Offset(beginDx, 0.0),
+              begin: Offset(0.26 * _slideDir, 0.0),
               end: Offset.zero,
             ).animate(anim),
-            child: child,
+            child: ScaleTransition(
+              scale: Tween<double>(begin: 0.965, end: 1.0).animate(anim),
+              child: FadeTransition(
+                opacity: Tween<double>(begin: 0.0, end: 1.0).animate(
+                  CurvedAnimation(parent: anim, curve: const Interval(0.0, 0.65)),
+                ),
+                child: child,
+              ),
+            ),
+          );
+        }
+        return SlideTransition(
+          position: Tween<Offset>(
+            begin: Offset(-0.10 * _slideDir, 0.0),
+            end: Offset.zero,
+          ).animate(anim),
+          child: ScaleTransition(
+            scale: Tween<double>(begin: 0.95, end: 1.0).animate(anim),
+            child: FadeTransition(opacity: anim, child: child),
           ),
         );
       },
@@ -157,13 +182,14 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
               child: Container(
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
                 decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.10),
+                  color: Colors.white.withValues(alpha: 0.08),
                   borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(Icons.arrow_back_ios_new_rounded, size: 13, color: Colors.white),
+                    const Icon(Icons.arrow_back_ios_new_rounded, size: 13.5, color: Colors.white),
                     const SizedBox(width: 6),
                     Text(
                       _page == AudioLabPage.hub ? 'Settings' : 'Sound Deck',
@@ -357,7 +383,6 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
           contentPadding: EdgeInsets.zero,
           title: const Text('Enable 8D Audio', style: TextStyle(fontWeight: FontWeight.w700)),
           value: lab.eightDEnabled,
-          activeThumbColor: accent,
           onChanged: (v) => ctrl.setEightD(enabled: v),
         ),
       ),
@@ -528,7 +553,6 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
               ),
               title: const Text('Use only studio version', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               value: lab.studioOnly,
-              activeThumbColor: accent,
               onChanged: ctrl.setStudioOnly,
             ),
             const Divider(height: 1, color: Color(0x16FFFFFF)),
@@ -548,7 +572,6 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
                 style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
               ),
               value: lab.instantFallback,
-              activeThumbColor: accent,
               onChanged: ctrl.setInstantFallback,
             ),
             const Divider(height: 1, color: Color(0x16FFFFFF)),
@@ -668,7 +691,6 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
           ),
           title: const Text('Enable equalizer (alpha)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
           value: lab.eqEnabled,
-          activeThumbColor: accent,
           onChanged: ctrl.setEqEnabled,
         ),
       ),
@@ -775,7 +797,6 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
               contentPadding: EdgeInsets.zero,
               title: const Text('Auto-preamp', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
               value: lab.autoPreamp,
-              activeThumbColor: accent,
               onChanged: (v) => ctrl.setHeadroom(autoPreamp: v),
             ),
             const Divider(height: 8, color: Color(0x18FFFFFF)),
@@ -830,7 +851,6 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
               ),
               title: const Text('Enable peak limiter', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
               value: lab.limiterEnabled,
-              activeThumbColor: accent,
               onChanged: (v) => ctrl.setLimiter(enabled: v),
             ),
             const Divider(height: 8, color: Color(0x18FFFFFF)),
@@ -1032,7 +1052,6 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
           ),
           title: const Text('Enable reverb', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5)),
           value: lab.reverbEnabled,
-          activeThumbColor: accent,
           onChanged: (v) => ctrl.setReverb(enabled: v),
         ),
       ),
@@ -1258,7 +1277,6 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
               ),
               title: const Text('Pair with Reverb', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
               value: lab.pairWithReverb,
-              activeThumbColor: accent,
               onChanged: ctrl.setPairWithReverb,
             ),
           ],

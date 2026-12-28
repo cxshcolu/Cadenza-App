@@ -55,4 +55,4 @@ flutter run --release
 
 ## License
 
-Licensed under the **GNU General Public License v3.0**.
+Copyright (C) 2026 cxshcolu. Licensed under the **GNU General Public License v3.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

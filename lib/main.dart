@@ -78,9 +78,6 @@ Future<void> main() async {
       ..streamProxy = streamProxy
       ..losslessUpgrader = lossless.resolveFlac
       ..streamResolver = (song, {forceRefresh = false}) async {
-        if (!forceRefresh) {
-          libraryDb.recordPlay(song);
-        }
         return resolveTrack(song, forceRefresh: forceRefresh);
       },
     config: const AudioServiceConfig(

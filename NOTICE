@@ -1,0 +1,24 @@
+Cadenza Mobile — Open-Source Attributions & Notices
+====================================================
+
+Copyright (C) 2026 cxshcolu
+
+Cadenza Mobile is free, open-source software licensed under the GNU General Public License v3.0
+(see LICENSE). No features are placed behind paywalls.
+
+Project Repositories:
+- Cadenza Mobile:  https://github.com/cxshcolu/Cadenza-App
+- Cadenza Desktop: https://github.com/cxshcolu/Cadenza
+
+Core Open-Source Libraries & Technologies:
+- Flutter & Dart (https://flutter.dev)
+- Riverpod — Reactive state management (https://riverpod.dev)
+- just_audio & audio_service — Audio playback & media session
+- ExoPlayer / AndroidX Media3 — Native Android audio & codec decoding
+- sqflite — Local SQLite library & stats database
+- cached_network_image — Disk & memory artwork caching
+
+Open Ecosystems & Community Projects:
+- LRCLIB — Open synced lyrics database (https://lrclib.net)
+- SponsorBlock — Open community segment database (https://sponsor.ajay.app)
+- Exportify — Open Spotify playlist export tool (https://exportify.net)

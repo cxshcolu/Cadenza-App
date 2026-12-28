@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../models/song.dart';
 import '../providers/account_provider.dart';
 import '../providers/library_provider.dart';
@@ -7,13 +9,16 @@ import '../providers/playback_prefs_provider.dart';
 import '../providers/player_provider.dart';
 import '../providers/toast_provider.dart';
 import '../services/animated_cover_service.dart';
+import '../services/connect_service.dart';
 import '../services/discord_rpc_service.dart';
 import '../services/scrobble_service.dart';
 import '../services/update_service.dart';
 import '../theme/cadenza_theme.dart';
 import '../widgets/cadenza_chrome.dart';
+import '../widgets/cadenza_mark.dart';
 import '../widgets/cadenza_motion.dart';
 import '../widgets/cadenza_toast.dart';
+import '../widgets/glass_surface.dart';
 import '../widgets/workspace_backdrop.dart';
 import 'full_player_screen.dart';
 import 'home_screen.dart';
@@ -36,8 +41,12 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
   int _tab = 0;
   final List<int> _tabHistory = [];
   bool _checkedUpdate = false;
+  Timer? _cloudSyncTimer;
 
   void _selectTab(int next) {
+    if (next == 3) {
+      unawaited(ref.read(libraryProvider.notifier).pullFromCloud());
+    }
     if (next == _tab) {
       // Re-tapping the active tab: Settings returns to main Settings Hub; other tabs scroll smoothly to top!
       if (next == 4) {
@@ -79,7 +88,14 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    cadenzaAudioHandler.onStatusToast = (msg) {
+      if (mounted) ref.read(toastProvider.notifier).show(msg);
+    };
+    _cloudSyncTimer = Timer.periodic(const Duration(seconds: 60), (_) {
+      if (mounted) unawaited(ref.read(libraryProvider.notifier).pullFromCloud());
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      ref.read(connectProvider);
       _maybeCheckUpdates();
       // Pre-initialize animated cover immediately on launch if a track was restored
       final st = ref.read(playerProvider);
@@ -94,6 +110,7 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
 
   @override
   void dispose() {
+    _cloudSyncTimer?.cancel();
     for (final sc in _scrollControllers) {
       sc.dispose();
     }
@@ -103,8 +120,10 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    AnimatedCoverService.instance.setAppForeground(state == AppLifecycleState.resumed);
-    if (state == AppLifecycleState.resumed) {
+    final resumed = state == AppLifecycleState.resumed;
+    AnimatedCoverService.instance.setAppForeground(resumed);
+    ref.read(connectProvider.notifier).setForeground(resumed);
+    if (resumed) {
       ref.read(libraryProvider.notifier).pullFromCloud();
     } else if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
@@ -127,12 +146,146 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
     await Future<void>.delayed(const Duration(seconds: 3));
     if (!mounted) return;
     if (!ref.read(playbackPrefsProvider).autoCheckUpdates) return;
+    if (await UpdateService.isSnoozed()) return;
     final info = await UpdateService().checkLatest();
     if (mounted && info != null && info.hasUpdate) {
-      ref.read(toastProvider.notifier).show(
-            'Cadenza ${info.latestTag} is available! Check Settings → Advanced.',
-          );
+      _showUpdateSheet(info);
     }
+  }
+
+  void _showUpdateSheet(AppUpdateInfo info) {
+    final accent = ref.read(themeSettingsProvider).accent;
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+        child: GlassSurface(
+          isModal: true,
+          borderRadius: 26,
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 18),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 42,
+                    height: 42,
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: accent.withValues(alpha: 0.45)),
+                    ),
+                    alignment: Alignment.center,
+                    child: CadenzaMark(size: 22, arcColor: accent),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Cadenza ${info.latestTag} is available',
+                          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                        ),
+                        const Text(
+                          'A newer Android build is ready to download',
+                          style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              if (info.notes.isNotEmpty) ...[
+                const SizedBox(height: 14),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 200),
+                  child: SingleChildScrollView(
+                    child: Text(
+                      info.notes,
+                      style: const TextStyle(fontSize: 13, height: 1.45, color: CadenzaColors.textSecondary),
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 18),
+              Row(
+                children: [
+                  Expanded(
+                    child: SpringTap(
+                      onTap: () {
+                        Navigator.of(ctx).pop();
+                        launchUrl(
+                          Uri.parse(info.apkUrl ?? info.releaseUrl),
+                          mode: LaunchMode.externalApplication,
+                        );
+                      },
+                      child: Container(
+                        height: 46,
+                        decoration: BoxDecoration(
+                          color: accent,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        alignment: Alignment.center,
+                        child: const Text(
+                          'Update Now',
+                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: Color(0xFF0B0D12)),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: SpringTap(
+                      onTap: () => Navigator.of(ctx).pop(),
+                      child: Container(
+                        height: 46,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                        ),
+                        alignment: Alignment.center,
+                        child: const Text(
+                          'Update Later',
+                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: Colors.white),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              SpringTap(
+                onTap: () async {
+                  Navigator.of(ctx).pop();
+                  await UpdateService.snooze24Hours();
+                  ref.read(toastProvider.notifier).show('We’ll remind you about this update in 24 hours.');
+                },
+                child: Container(
+                  width: double.infinity,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.04),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+                  ),
+                  alignment: Alignment.center,
+                  child: const Text(
+                    'Not now, remind me after 24 hours',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: CadenzaColors.textSecondary),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   void _openFullPlayer() {
@@ -210,19 +363,29 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
         }
       }
       if (next.current != null && prev?.current?.id != next.current?.id) {
-        if (next.playing) {
-          ref.read(integrationsProvider.notifier).onTrackStarted(next.current!);
-        }
-        // Sync play event to cloud Listening Insights for signed-in CD-* accounts
-        final acc = ref.read(accountProvider);
-        if (acc.activeCadenzaId.startsWith('CD-')) {
-          ref.read(cloudSyncProvider).pushCloudPlay(
-                userid: acc.activeCadenzaId,
-                song: next.current!,
-                playedAtMs: DateTime.now().millisecondsSinceEpoch,
-                customUrl: acc.supabaseUrl,
-                customAnonKey: acc.supabaseAnonKey,
-              );
+        final isRemoteMirror = ref.read(connectProvider).isPlayingRemotely;
+        if (!isRemoteMirror) {
+          if (next.playing) {
+            ref.read(integrationsProvider.notifier).onTrackStarted(next.current!);
+          }
+          // Unified single-timestamp local + cloud play recording (zero double-counting!)
+          final playedAtMs = DateTime.now().millisecondsSinceEpoch;
+          final playedSong = next.current!;
+          unawaited(
+            ref.read(libraryDbProvider).recordPlay(playedSong, playedAtMs: playedAtMs).then((_) {
+              if (mounted) ref.read(libraryProvider.notifier).reload();
+            }),
+          );
+          final acc = ref.read(accountProvider);
+          if (acc.activeCadenzaId.startsWith('CD-')) {
+            ref.read(cloudSyncProvider).pushCloudPlay(
+                  userid: acc.activeCadenzaId,
+                  song: playedSong,
+                  playedAtMs: playedAtMs,
+                  customUrl: acc.supabaseUrl,
+                  customAnonKey: acc.supabaseAnonKey,
+                );
+          }
         }
         // Pre-initialize & start animated cover VideoPlayerController immediately so
         // maximizing the Full Player displays motion on frame 0 with zero buffering delay!
@@ -336,32 +499,132 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
                 (currentSong != null ? CadenzaMetrics.miniHeight + CadenzaMetrics.chromeGap + 12 : 12),
           ),
 
-          // Floating Mini Player + 5-tab bottom pill
+          // Floating Mini Player (or Remote Cadenza Connect Bar) + 5-tab bottom pill
           Positioned(
             left: 0,
             right: 0,
             bottom: bottomPad,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (currentSong != null) ...[
-                  CadenzaMiniPlayer(
-                    song: currentSong,
-                    playing: isPlaying,
-                    liked: isLiked,
-                    onTap: _openFullPlayer,
-                    onToggleLike: () => libCtrl.toggleLike(currentSong),
-                    onPrev: ctrl.previous,
-                    onTogglePlay: ctrl.togglePlay,
-                    onNext: ctrl.next,
-                  ),
-                  const SizedBox(height: CadenzaMetrics.chromeGap),
-                ],
-                CadenzaNavPill(
-                  currentIndex: _tab,
-                  onSelect: _selectTab,
-                ),
-              ],
+            child: Consumer(
+              builder: (_, cRef, _) {
+                final connect = cRef.watch(connectProvider);
+                final accent = cRef.watch(themeSettingsProvider.select((t) => t.accent));
+                final remote = connect.isPlayingRemotely ? connect.remoteSession : null;
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (remote != null && remote.song != null) ...[
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        child: SpringTap(
+                          pressedScale: 0.985,
+                          onTap: _openFullPlayer,
+                          child: GlassSurface(
+                            borderRadius: 20,
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            child: Row(
+                            children: [
+                              Container(
+                                width: 38,
+                                height: 38,
+                                decoration: BoxDecoration(
+                                  color: accent.withValues(alpha: 0.16),
+                                  borderRadius: BorderRadius.circular(11),
+                                  border: Border.all(color: accent.withValues(alpha: 0.35)),
+                                ),
+                                child: Icon(
+                                  remote.activePlatform == 'desktop' ? Icons.computer_rounded : Icons.smartphone_rounded,
+                                  color: accent,
+                                  size: 20,
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      'Playing on ${remote.activeDeviceName}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: accent),
+                                    ),
+                                    Text(
+                                      '${remote.song!.title} · ${remote.song!.artist}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.white),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                onPressed: () => cRef.read(connectProvider.notifier).sendRemoteCommand(
+                                      remote.isPlaying ? 'pause' : 'play',
+                                    ),
+                                icon: Icon(
+                                  remote.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                                  color: Colors.white,
+                                  size: 22,
+                                ),
+                              ),
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                onPressed: () => cRef.read(connectProvider.notifier).sendRemoteCommand('next'),
+                                icon: const Icon(Icons.skip_next_rounded, color: Colors.white, size: 22),
+                              ),
+                              SpringTap(
+                                pressedScale: 0.92,
+                                onTap: () {
+                                  final me = connect.devices.where((d) => d.isMe).firstOrNull ??
+                                      OnlineDevice(
+                                        deviceId: connect.myDeviceId,
+                                        deviceName: connect.myDeviceName,
+                                        platform: 'android',
+                                        lastSeenAt: DateTime.now().millisecondsSinceEpoch,
+                                        isMe: true,
+                                      );
+                                  cRef.read(connectProvider.notifier).selectOutputDevice(me);
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                                  decoration: BoxDecoration(
+                                    color: accent.withValues(alpha: 0.20),
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(color: accent.withValues(alpha: 0.45)),
+                                  ),
+                                  child: Text(
+                                    'Here',
+                                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, color: accent),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: CadenzaMetrics.chromeGap),
+                    ] else if (currentSong != null) ...[
+                      CadenzaMiniPlayer(
+                        song: currentSong,
+                        playing: isPlaying,
+                        liked: isLiked,
+                        onTap: _openFullPlayer,
+                        onToggleLike: () => libCtrl.toggleLike(currentSong),
+                        onPrev: ctrl.previous,
+                        onTogglePlay: ctrl.togglePlay,
+                        onNext: ctrl.next,
+                      ),
+                      const SizedBox(height: CadenzaMetrics.chromeGap),
+                    ],
+                    CadenzaNavPill(
+                      currentIndex: _tab,
+                      onSelect: _selectTab,
+                    ),
+                  ],
+                );
+              },
             ),
           ),
         ],

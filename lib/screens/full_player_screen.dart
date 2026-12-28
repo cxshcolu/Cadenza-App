@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import '../models/song.dart';
 import '../providers/audio_lab_provider.dart';
 import '../providers/library_provider.dart';
@@ -13,6 +15,7 @@ import '../providers/prefs_provider.dart';
 import '../providers/toast_provider.dart';
 import '../services/animated_cover_service.dart';
 import '../services/audio_handler.dart';
+import '../services/connect_service.dart';
 import '../services/lyrics_service.dart';
 import '../theme/cadenza_theme.dart';
 import '../widgets/audio_lab_pages.dart';
@@ -291,14 +294,25 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                                 ),
                               ),
                             ),
-                            SpringTap(
-                              pressedScale: 0.86,
-                              onTap: () => _openSongMenuSheet(context, song, downloaded, downloading, accent, ctrl, libCtrl),
-                              child: const SizedBox(
-                                width: 42,
-                                height: 42,
-                                child: Center(
-                                  child: Icon(Icons.more_horiz_rounded, size: 24, color: Colors.white),
+                            GlassMorphTrigger(
+                              builder: (ctx, anchor) => SpringTap(
+                                pressedScale: 0.86,
+                                onTap: () => _openSongMenuSheet(
+                                  ctx,
+                                  song,
+                                  downloaded,
+                                  downloading,
+                                  accent,
+                                  ctrl,
+                                  libCtrl,
+                                  morphAnchor: anchor,
+                                ),
+                                child: const SizedBox(
+                                  width: 42,
+                                  height: 42,
+                                  child: Center(
+                                    child: Icon(Icons.more_horiz_rounded, size: 24, color: Colors.white),
+                                  ),
                                 ),
                               ),
                             ),
@@ -516,7 +530,30 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                                 ),
                               ),
                             ),
-                            const SizedBox(width: 10),
+                            const SizedBox(width: 6),
+                            Consumer(
+                              builder: (_, cRef, _) {
+                                final isRemote = cRef.watch(connectProvider.select((c) => c.isPlayingRemotely));
+                                return GlassMorphTrigger(
+                                  builder: (ctx, anchor) => SpringTap(
+                                    pressedScale: 0.86,
+                                    onTap: () => _openConnectDevicesSheet(ctx, accent, morphAnchor: anchor),
+                                    child: SizedBox(
+                                      width: 42,
+                                      height: 42,
+                                      child: Center(
+                                        child: Icon(
+                                          Icons.devices_rounded,
+                                          size: 21,
+                                          color: isRemote ? accent : Colors.white.withValues(alpha: 0.84),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                            const SizedBox(width: 2),
                             SpringTap(
                               pressedScale: 0.86,
                               onTap: () => _switchView(
@@ -715,10 +752,12 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                   builder: (_, cRef, _) {
                     final pos = cRef.watch(playerProvider.select((p) => p.position));
                     final playing = cRef.watch(playerProvider.select((p) => p.playing));
+                    final speed = cRef.watch(audioLabProvider.select((a) => a.playbackSpeed));
                     return _InlineKaraokeTicker(
                       lyrics: lyricsRes,
                       position: pos,
                       playing: playing,
+                      speed: speed,
                       offsetMs: offsetMs,
                       bloom: highBloom,
                       accent: accent,
@@ -849,11 +888,13 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
           builder: (_, cRef, _) {
             final pos = cRef.watch(playerProvider.select((p) => p.position));
             final playing = cRef.watch(playerProvider.select((p) => p.playing));
+            final speed = cRef.watch(audioLabProvider.select((a) => a.playbackSpeed));
             return SyncedLyricsView(
               song: song,
               lyrics: res,
               position: pos,
               playing: playing,
+              speed: speed,
               accent: accent,
               onSeek: ctrl.seek,
             );
@@ -861,6 +902,61 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
         );
       },
     );
+  }
+
+  Future<void> _openSaveQueueDialog(List<SongItem> queue, Color accent) async {
+    if (queue.isEmpty) return;
+    final now = DateTime.now();
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    final nameCtrl = TextEditingController(text: 'Queue · ${months[now.month - 1]} ${now.day}');
+    final savedName = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF141824),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text('Save Queue as Playlist', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Saves ${queue.length} track${queue.length == 1 ? '' : 's'} to your library and syncs across devices.',
+              style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: nameCtrl,
+              autofocus: true,
+              style: const TextStyle(color: Colors.white),
+              decoration: InputDecoration(
+                hintText: 'Playlist name',
+                filled: true,
+                fillColor: Colors.white.withValues(alpha: 0.07),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('Cancel', style: TextStyle(color: CadenzaColors.textSecondary)),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: accent, foregroundColor: const Color(0xFF0B0D12)),
+            onPressed: () => Navigator.of(ctx).pop(nameCtrl.text.trim()),
+            child: const Text('Save', style: TextStyle(fontWeight: FontWeight.w800)),
+          ),
+        ],
+      ),
+    );
+    nameCtrl.dispose();
+    if (savedName == null || savedName.isEmpty || !mounted) return;
+    await ref.read(libraryProvider.notifier).saveQueueAsPlaylist(savedName, queue);
+    ref.read(toastProvider.notifier).show('Saved "$savedName" (${queue.length} tracks)');
   }
 
   Widget _buildQueueStage(PlayerController ctrl, Color accent) {
@@ -965,6 +1061,28 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
               ),
             ),
             const Spacer(),
+            if (queue.isNotEmpty) ...[
+              SpringTap(
+                pressedScale: 0.90,
+                onTap: () => _openSaveQueueDialog(queue, accent),
+                child: GlassSurface(
+                  borderRadius: 10,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.playlist_add_rounded, size: 16, color: accent),
+                      const SizedBox(width: 5),
+                      Text(
+                        'Save',
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: accent),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+            ],
             SpringTap(
               pressedScale: 0.86,
               onTap: ctrl.toggleShuffle,
@@ -1525,27 +1643,33 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     bool downloading,
     Color accent,
     PlayerController ctrl,
-    LibraryController libCtrl,
-  ) {
+    LibraryController libCtrl, {
+    GlassMorphAnchor? morphAnchor,
+  }) {
     final sleep = ref.read(playerProvider);
+    final theme = ref.read(themeSettingsProvider);
+    final useGlass = theme.liquidGlass && theme.performanceMode != 'performance';
     final sleepLabel = sleep.sleepAfterTrack
         ? 'End of track'
         : (sleep.sleepUntil != null
             ? '${sleep.sleepUntil!.difference(DateTime.now()).inMinutes.clamp(1, 180)}m left'
             : 'Off');
 
-    showModalBottomSheet<void>(
+    GlassModalSheet.show<void>(
       context: context,
-      backgroundColor: Colors.transparent,
-      isScrollControlled: true,
-      builder: (_) => Padding(
-        padding: const EdgeInsets.all(14),
-        child: GlassSurface(
-          borderRadius: 24,
-          isModal: true,
-          forceBlur: true,
-          padding: const EdgeInsets.all(16),
-          child: Column(
+      morphFrom: morphAnchor,
+      detents: const {GlassSheetDetent.fitted},
+      surfaceStyle: useGlass ? GlassSurfaceStyle.glass : GlassSurfaceStyle.solid,
+      quality: GlassQuality.standard,
+      topBorderRadius: 28,
+      bottomBorderRadius: 28,
+      horizontalMargin: 12,
+      bottomMargin: 12,
+      showDragIndicator: true,
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+      builder: (_) => Material(
+        type: MaterialType.transparency,
+        child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               Row(
@@ -1694,22 +1818,206 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
             ],
           ),
         ),
+    );
+  }
+
+  void _openConnectDevicesSheet(BuildContext context, Color accent, {GlassMorphAnchor? morphAnchor}) {
+    final theme = ref.read(themeSettingsProvider);
+    final useGlass = theme.liquidGlass && theme.performanceMode != 'performance';
+    unawaited(ref.read(connectProvider.notifier).refreshDevices());
+
+    GlassModalSheet.show<void>(
+      context: context,
+      morphFrom: morphAnchor,
+      detents: const {GlassSheetDetent.fitted},
+      surfaceStyle: useGlass ? GlassSurfaceStyle.glass : GlassSurfaceStyle.solid,
+      quality: GlassQuality.standard,
+      topBorderRadius: 28,
+      bottomBorderRadius: 28,
+      horizontalMargin: 12,
+      bottomMargin: 12,
+      showDragIndicator: true,
+      padding: const EdgeInsets.fromLTRB(18, 10, 18, 18),
+      builder: (ctx) => Material(
+        type: MaterialType.transparency,
+        child: Consumer(
+          builder: (_, cRef, _) {
+            final connect = cRef.watch(connectProvider);
+            final devices = connect.devices.isNotEmpty
+                ? connect.devices
+                : [
+                    OnlineDevice(
+                      deviceId: connect.myDeviceId,
+                      deviceName: connect.myDeviceName,
+                      platform: 'android',
+                      lastSeenAt: DateTime.now().millisecondsSinceEpoch,
+                      isMe: true,
+                    ),
+                  ];
+            final activeId = connect.activeDeviceId;
+
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.devices_rounded, color: accent, size: 22),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Connect to a device', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                          Text(
+                            'Audio plays only on the selected device',
+                            style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: () => cRef.read(connectProvider.notifier).refreshDevices(),
+                      icon: const Icon(Icons.refresh_rounded, size: 20, color: CadenzaColors.textSecondary),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                for (final dev in devices) ...[
+                  SpringTap(
+                    pressedScale: 0.97,
+                    onTap: () async {
+                      Navigator.of(ctx).pop();
+                      await cRef.read(connectProvider.notifier).selectOutputDevice(dev);
+                      ref.read(toastProvider.notifier).show(
+                            dev.isMe
+                                ? 'Playing audio on this phone'
+                                : 'Switched audio output to ${dev.deviceName}',
+                          );
+                    },
+                    child: Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: dev.deviceId == activeId
+                            ? accent.withValues(alpha: 0.16)
+                            : Colors.white.withValues(alpha: 0.06),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                          color: dev.deviceId == activeId
+                              ? accent.withValues(alpha: 0.65)
+                              : Colors.white.withValues(alpha: 0.10),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            dev.platform == 'desktop' ? Icons.computer_rounded : Icons.smartphone_rounded,
+                            color: dev.deviceId == activeId ? accent : Colors.white,
+                            size: 22,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  dev.isMe ? '${dev.deviceName} (This device)' : dev.deviceName,
+                                  style: TextStyle(
+                                    fontSize: 14.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: dev.deviceId == activeId ? accent : Colors.white,
+                                  ),
+                                ),
+                                Text(
+                                  dev.deviceId == activeId ? 'Active audio output' : 'Tap to switch audio here',
+                                  style: const TextStyle(fontSize: 11.5, color: CadenzaColors.textSecondary),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (dev.deviceId == activeId)
+                            Icon(Icons.volume_up_rounded, color: accent, size: 20),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+                if (connect.isPlayingRemotely && connect.remoteSession != null) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    padding: const EdgeInsets.fromLTRB(14, 10, 14, 6),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.05),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: Colors.white.withValues(alpha: 0.09)),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(
+                              '${connect.remoteSession!.activeDeviceName} volume',
+                              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.white),
+                            ),
+                            Text(
+                              '${(connect.remoteSession!.volume * 100).round()}%',
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: CadenzaColors.textSecondary),
+                            ),
+                          ],
+                        ),
+                        SliderTheme(
+                          data: SliderTheme.of(ctx).copyWith(
+                            trackHeight: 4,
+                            activeTrackColor: accent,
+                            inactiveTrackColor: Colors.white.withValues(alpha: 0.14),
+                            thumbColor: Colors.white,
+                            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+                          ),
+                          child: Slider(
+                            value: connect.remoteSession!.volume.clamp(0.0, 1.0),
+                            onChanged: (v) => cRef.read(connectProvider.notifier).sendRemoteCommand('volume', volume: v),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+                if (devices.length <= 1)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      'Open Cadenza Desktop signed into the same Cadenza ID to switch audio between PC & Phone.',
+                      style: TextStyle(fontSize: 11.5, color: Colors.white.withValues(alpha: 0.50), height: 1.35),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
       ),
     );
   }
 
   void _openSleepTimerSheet(BuildContext context, PlayerController ctrl, Color accent) {
-    showModalBottomSheet<void>(
+    final theme = ref.read(themeSettingsProvider);
+    final useGlass = theme.liquidGlass && theme.performanceMode != 'performance';
+    GlassModalSheet.show<void>(
       context: context,
-      backgroundColor: Colors.transparent,
-      builder: (_) => Padding(
-        padding: const EdgeInsets.all(14),
-        child: GlassSurface(
-          borderRadius: 24,
-          isModal: true,
-          forceBlur: true,
-          padding: const EdgeInsets.all(18),
-          child: Column(
+      detents: const {GlassSheetDetent.fitted},
+      surfaceStyle: useGlass ? GlassSurfaceStyle.glass : GlassSurfaceStyle.solid,
+      quality: GlassQuality.standard,
+      topBorderRadius: 28,
+      bottomBorderRadius: 28,
+      horizontalMargin: 12,
+      bottomMargin: 12,
+      showDragIndicator: true,
+      padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+      builder: (_) => Material(
+        type: MaterialType.transparency,
+        child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1765,7 +2073,6 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
             ],
           ),
         ),
-      ),
     );
   }
 
@@ -2006,6 +2313,7 @@ class _InlineKaraokeTicker extends StatefulWidget {
   final LyricsResult lyrics;
   final Duration position;
   final bool playing;
+  final double speed;
   final int offsetMs;
   final bool bloom;
   final Color accent;
@@ -2014,6 +2322,7 @@ class _InlineKaraokeTicker extends StatefulWidget {
     required this.lyrics,
     required this.position,
     required this.playing,
+    this.speed = 1.0,
     required this.offsetMs,
     required this.bloom,
     required this.accent,
@@ -2051,7 +2360,9 @@ class _InlineKaraokeTickerState extends State<_InlineKaraokeTicker>
 
   void _onTick(Duration _) {
     if (!mounted || !widget.playing) return;
-    final next = _anchorPos + DateTime.now().difference(_anchorTime);
+    final elapsedUs = DateTime.now().difference(_anchorTime).inMicroseconds;
+    final scaledUs = (elapsedUs * widget.speed).round();
+    final next = _anchorPos + Duration(microseconds: scaledUs);
     if ((next - _smoothPos).inMilliseconds.abs() >= 14) {
       final newIdx = _computeActiveIdxFor(next);
       if (newIdx != _activeIdx) {
@@ -2066,6 +2377,10 @@ class _InlineKaraokeTickerState extends State<_InlineKaraokeTicker>
   @override
   void didUpdateWidget(covariant _InlineKaraokeTicker old) {
     super.didUpdateWidget(old);
+    if (old.speed != widget.speed) {
+      _anchorPos = _smoothPos;
+      _anchorTime = DateTime.now();
+    }
     if (old.lyrics != widget.lyrics) {
       _anchorPos = widget.position;
       _anchorTime = DateTime.now();
@@ -2076,8 +2391,8 @@ class _InlineKaraokeTickerState extends State<_InlineKaraokeTicker>
     } else if (old.position != widget.position) {
       final deltaMs = widget.position.inMilliseconds - _smoothPos.inMilliseconds;
       final jumpedFar = deltaMs.abs() > 2200;
-      // Ignore tiny backward ExoPlayer jitter (< 220ms) while playing so karaoke sweep never stutters
-      if (jumpedFar || !widget.playing || deltaMs >= -20 || deltaMs < -220) {
+      // Ignore only tiny backward ExoPlayer jitter (< 90ms); re-anchor immediately on real clock shifts (e.g. FLAC swap)
+      if (jumpedFar || !widget.playing || deltaMs >= -15 || deltaMs < -90) {
         _anchorPos = widget.position;
         _anchorTime = DateTime.now();
         _smoothPos = widget.position;

@@ -513,6 +513,63 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
                 ),
               ),
               const SizedBox(height: 20),
+              _sectionLabel('PERFORMANCE PRESET'),
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.all(5),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF151923),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+                ),
+                child: Row(
+                  children: [
+                    for (final p in const [
+                      ('performance', 'Lite', 'Low-end'),
+                      ('balanced', 'Balanced', 'Recommended'),
+                      ('quality', 'High Quality', 'Full FX'),
+                    ])
+                      Expanded(
+                        child: SpringTap(
+                          pressedScale: 0.95,
+                          onTap: () => tCtrl.applyPerformancePreset(p.$1),
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 180),
+                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
+                            decoration: BoxDecoration(
+                              color: theme.performanceMode == p.$1 ? Colors.white : Colors.transparent,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Column(
+                              children: [
+                                Text(
+                                  p.$2,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: theme.performanceMode == p.$1 ? Colors.black : Colors.white,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  p.$3,
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: theme.performanceMode == p.$1
+                                        ? Colors.black.withValues(alpha: 0.65)
+                                        : Colors.white.withValues(alpha: 0.48),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
               _sectionLabel('EXPERIENCE'),
               const SizedBox(height: 8),
               _expToggleCard(

@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:just_audio/just_audio.dart';
 import '../models/song.dart';
 import '../services/audio_handler.dart';
+import '../services/connect_service.dart';
 
 /// Global reference initialized in main() via AudioService.init
 late CadenzaAudioHandler cadenzaAudioHandler;
@@ -160,12 +161,51 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
 
   PlayerController() : initialState = const CadenzaPlayerState();
 
-  Future<void> playList(List<SongItem> songs, int startIndex) =>
-      cadenzaAudioHandler.playSongs(songs, startIndex);
+  /// Mirrors the active remote device's song, server-clock-calibrated live timestamp, and queue into the UI player.
+  void syncFromRemote(LiveSessionState remote, {int? serverNowMs}) {
+    final s = remote.song;
+    if (s == null) return;
+    final dur = s.durationSecs != null && s.durationSecs! > 0
+        ? Duration(seconds: s.durationSecs!)
+        : (state.current?.id == s.id ? state.duration : const Duration(minutes: 3));
+    final rawMs = serverNowMs != null ? remote.livePositionMsAt(serverNowMs) : remote.livePositionMs;
+    final pos = Duration(milliseconds: rawMs.clamp(0, dur.inMilliseconds > 0 ? dur.inMilliseconds : 99999999));
+    state = state.copyWith(
+      current: s,
+      queue: remote.queue.isNotEmpty ? remote.queue : [s],
+      index: remote.queueIndex.clamp(0, (remote.queue.isNotEmpty ? remote.queue.length : 1) - 1),
+      playing: remote.isPlaying,
+      buffering: false,
+      position: pos,
+      duration: dur,
+    );
+  }
 
-  Future<void> jumpTo(int index) => cadenzaAudioHandler.jumpToIndex(index);
+  Future<void> playList(List<SongItem> songs, int startIndex) async {
+    final connect = ref.read(connectProvider);
+    if (connect.isPlayingRemotely) {
+      await ref.read(connectProvider.notifier).sendRemotePlayList(songs, startIndex);
+      return;
+    }
+    await cadenzaAudioHandler.playSongs(songs, startIndex);
+  }
+
+  Future<void> jumpTo(int index) async {
+    final connect = ref.read(connectProvider);
+    if (connect.isPlayingRemotely) {
+      await ref.read(connectProvider.notifier).sendRemoteCommand('jump', queueIndex: index);
+      return;
+    }
+    await cadenzaAudioHandler.jumpToIndex(index);
+  }
 
   Future<void> togglePlay() async {
+    final connect = ref.read(connectProvider);
+    if (connect.isPlayingRemotely) {
+      final isPlaying = connect.remoteSession?.isPlaying ?? state.playing;
+      await ref.read(connectProvider.notifier).sendRemoteCommand(isPlaying ? 'pause' : 'play');
+      return;
+    }
     if (state.playing) {
       await cadenzaAudioHandler.pause();
     } else {
@@ -173,9 +213,29 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
     }
   }
 
-  Future<void> next() => cadenzaAudioHandler.skipToNext();
-  Future<void> previous() => cadenzaAudioHandler.skipToPrevious();
-  Future<void> seek(Duration pos) => cadenzaAudioHandler.seek(pos);
+  Future<void> next() async {
+    if (ref.read(connectProvider).isPlayingRemotely) {
+      await ref.read(connectProvider.notifier).sendRemoteCommand('next');
+      return;
+    }
+    await cadenzaAudioHandler.skipToNext();
+  }
+
+  Future<void> previous() async {
+    if (ref.read(connectProvider).isPlayingRemotely) {
+      await ref.read(connectProvider.notifier).sendRemoteCommand('prev');
+      return;
+    }
+    await cadenzaAudioHandler.skipToPrevious();
+  }
+
+  Future<void> seek(Duration pos) async {
+    if (ref.read(connectProvider).isPlayingRemotely) {
+      await ref.read(connectProvider.notifier).sendRemoteCommand('seek', positionMs: pos.inMilliseconds);
+      return;
+    }
+    await cadenzaAudioHandler.seek(pos);
+  }
   void toggleShuffle() => cadenzaAudioHandler.toggleShuffle();
   void cycleRepeat() => cadenzaAudioHandler.cycleRepeat();
   Future<void> setSpeed(double s) => cadenzaAudioHandler.setPlaybackSpeed(s);

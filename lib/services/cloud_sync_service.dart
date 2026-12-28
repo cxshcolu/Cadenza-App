@@ -189,7 +189,7 @@ class CloudSyncService {
         'userid': 'eq.$userid',
         'select': 'song_id,song_json,duration_secs,played_at',
         'order': 'played_at.desc',
-        'limit': '500',
+        'limit': '2000',
       });
       final resp = await _http.get(uri, headers: _headers(key)).timeout(const Duration(seconds: 12));
       if (resp.statusCode != 200) return const [];
@@ -241,6 +241,100 @@ class CloudSyncService {
           .timeout(const Duration(seconds: 10));
     } catch (_) {}
   }
+
+  /// Batch-uploads local/offline plays to Supabase so historical listening stats merge cleanly across devices.
+  Future<void> pushCloudPlaysBatch({
+    required String userid,
+    required List<({SongItem song, int playedAt, int durationSecs})> events,
+    String? customUrl,
+    String? customAnonKey,
+  }) async {
+    final url = _url(customUrl);
+    final key = _key(customAnonKey);
+    if (url.isEmpty || key.isEmpty || !userid.startsWith('CD-') || events.isEmpty) return;
+    for (var i = 0; i < events.length; i += 80) {
+      final slice = events.skip(i).take(80);
+      final rows = [
+        for (final ev in slice)
+          {
+            'userid': userid,
+            'song_id': ev.song.id,
+            'song_json': _toDesktopCompatibleSongJson(ev.song),
+            'duration_secs': ev.durationSecs > 0 ? ev.durationSecs : (ev.song.durationSecs ?? 180),
+            'played_at': ev.playedAt,
+          },
+      ];
+      try {
+        await _http
+            .post(
+              Uri.parse('$url/rest/v1/user_listening_history?on_conflict=userid,song_id,played_at'),
+              headers: _headers(key, json: true, prefer: 'resolution=ignore-duplicates,return=minimal'),
+              body: jsonEncode(rows),
+            )
+            .timeout(const Duration(seconds: 15));
+      } catch (_) {}
+    }
+  }
+
+  /// Fetches synced recent searches, taste profile & preferences from `user_sync_state`.
+  Future<Map<String, dynamic>?> fetchSyncState({
+    required String userid,
+    String? customUrl,
+    String? customAnonKey,
+  }) async {
+    final url = _url(customUrl);
+    final key = _key(customAnonKey);
+    if (url.isEmpty || key.isEmpty || !userid.startsWith('CD-')) return null;
+    try {
+      final uri = Uri.parse('$url/rest/v1/user_sync_state').replace(queryParameters: {
+        'userid': 'eq.$userid',
+        'select': 'recent_searches,taste_genres,taste_artists,prefs_json,updated_at',
+        'limit': '1',
+      });
+      final resp = await _http.get(uri, headers: _headers(key)).timeout(const Duration(seconds: 10));
+      if (resp.statusCode != 200) return null;
+      final rows = jsonDecode(resp.body);
+      if (rows is List && rows.isNotEmpty && rows.first is Map<String, dynamic>) {
+        return rows.first as Map<String, dynamic>;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> upsertSyncState({
+    required String userid,
+    List<String>? recentSearches,
+    List<String>? tasteGenres,
+    List<String>? tasteArtists,
+    Map<String, dynamic>? prefsJson,
+    String? customUrl,
+    String? customAnonKey,
+  }) async {
+    final url = _url(customUrl);
+    final key = _key(customAnonKey);
+    if (url.isEmpty || key.isEmpty || !userid.startsWith('CD-')) return;
+    try {
+      final row = <String, dynamic>{
+        'userid': userid,
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+        if (recentSearches != null) 'recent_searches': recentSearches,
+        if (tasteGenres != null) 'taste_genres': tasteGenres,
+        if (tasteArtists != null) 'taste_artists': tasteArtists,
+        if (prefsJson != null) 'prefs_json': prefsJson,
+      };
+      await _http
+          .post(
+            Uri.parse('$url/rest/v1/user_sync_state?on_conflict=userid'),
+            headers: _headers(key, json: true, prefer: 'resolution=merge-duplicates,return=minimal'),
+            body: jsonEncode(row),
+          )
+          .timeout(const Duration(seconds: 10));
+    } catch (_) {}
+  }
+
+  /// Exposes song JSON serialization/parsing for Cadenza Connect live sessions.
+  Map<String, dynamic> encodeSongForCloud(SongItem song) => _toDesktopCompatibleSongJson(song);
+  SongItem decodeSongFromCloud(Map<String, dynamic> raw) => _parseDesktopOrMobileSong(raw);
 
   // --- Opt-In Anonymized Telemetry (`listening_events`) ---
 

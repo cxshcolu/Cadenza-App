@@ -285,18 +285,19 @@ class LosslessService {
   }
 
   Future<(int, int)?> _probeFlacHead(String url) async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
     try {
       final req = await client.getUrl(Uri.parse(url));
       req.headers.set(HttpHeaders.userAgentHeader, _ua);
       req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-41');
-      final resp = await req.close().timeout(const Duration(seconds: 3));
+      final resp = await req.close().timeout(const Duration(seconds: 5));
       if (resp.statusCode != 200 && resp.statusCode != 206) {
         await resp.drain<void>().catchError((_) {});
         return null;
       }
+      final ct = (resp.headers.contentType?.mimeType ?? '').toLowerCase();
       final bytes = <int>[];
-      await for (final chunk in resp) {
+      await for (final chunk in resp.timeout(const Duration(seconds: 4))) {
         bytes.addAll(chunk);
         if (bytes.length >= 26) break;
       }
@@ -305,6 +306,8 @@ class LosslessService {
           bytes[1] != 0x4C ||
           bytes[2] != 0x61 ||
           bytes[3] != 0x43) {
+        // Some CDN proxies return valid FLAC audio without matching range offset 0; trust explicit audio/flac content-type
+        if (ct.contains('flac')) return (16, 44100);
         return null;
       }
       if (bytes.length < 26) return (16, 44100);

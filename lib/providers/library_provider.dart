@@ -181,6 +181,28 @@ class LibraryController extends Notifier<LibraryState> {
         );
       }
       await db.mergeCloudHistory(cloudHistory);
+      // Backfill any local/offline plays not yet in Supabase (using ±15s window check)
+      final localHistory = await db.getAllHistoryEvents(limit: 1500);
+      final missing = <({SongItem song, int playedAt, int durationSecs})>[];
+      final cloudBySong = <String, List<int>>{};
+      for (final ev in cloudHistory) {
+        cloudBySong.putIfAbsent(ev.song.id, () => <int>[]).add(ev.playedAt);
+      }
+      for (final local in localHistory) {
+        final times = cloudBySong[local.song.id];
+        final alreadyInCloud = times != null && times.any((t) => (t - local.playedAt).abs() <= 15000);
+        if (!alreadyInCloud) {
+          missing.add(local);
+        }
+      }
+      if (missing.isNotEmpty) {
+        await cloud.pushCloudPlaysBatch(
+          userid: cid,
+          events: missing,
+          customUrl: acc.supabaseUrl,
+          customAnonKey: acc.supabaseAnonKey,
+        );
+      }
       await reload();
 
       if (pushLocalMissing) {
@@ -239,6 +261,22 @@ class LibraryController extends Notifier<LibraryState> {
           name,
           description: description,
           coverPath: coverPath,
+        );
+    await reload();
+    _pushPlaylistInBackground(id);
+    return id;
+  }
+
+  Future<String> saveQueueAsPlaylist(String name, List<SongItem> songs) async {
+    if (name.trim().isEmpty || songs.isEmpty) return '';
+    final id = 'pl_${DateTime.now().millisecondsSinceEpoch}';
+    final cover = songs.first.thumbnail.isNotEmpty ? songs.first.thumbnail : null;
+    await ref.read(libraryDbProvider).upsertCloudPlaylistLocal(
+          id: id,
+          name: name.trim(),
+          description: 'Saved from Live Queue (${songs.length} tracks)',
+          cover: cover,
+          songs: songs,
         );
     await reload();
     _pushPlaylistInBackground(id);

@@ -993,6 +993,23 @@ class InnerTubeService {
   Future<String?> resolveStreamUrl(String videoId) async =>
       (await resolveStream(videoId))?.url;
 
+  bool _isUserProfile(String subtitle, Map<String, dynamic>? nav) {
+    final pageType = (_dig(nav, [
+              'browseEndpoint',
+              'browseEndpointContextSupportedConfigs',
+              'browseEndpointContextMusicConfig',
+              'pageType',
+            ]) ??
+            '')
+        .toString();
+    if (pageType == 'MUSIC_PAGE_TYPE_USER_CHANNEL') return true;
+    final sub = subtitle.toLowerCase().trim();
+    if (sub.startsWith('profile') || sub.contains('• @') || sub.contains('· @')) {
+      return true;
+    }
+    return false;
+  }
+
   BrowseItem? _parseTwoRow(dynamic raw) {
     if (raw is! Map<String, dynamic>) return null;
     final title = _runsText(raw['title']);
@@ -1025,6 +1042,10 @@ class InnerTubeService {
       );
     }
     if (browseId != null && browseId.isNotEmpty) {
+      if (browseId.startsWith('UC') &&
+          _isUserProfile(subtitle, raw['navigationEndpoint'] as Map<String, dynamic>?)) {
+        return null;
+      }
       final kind = browseId.startsWith('UC')
           ? 'artist'
           : (browseId.startsWith('MPREb_') ? 'album' : 'playlist');
@@ -1064,6 +1085,10 @@ class InnerTubeService {
       );
     }
     if (browseId != null && browseId.isNotEmpty) {
+      if (browseId.startsWith('UC') &&
+          _isUserProfile(subtitle, card['onTap'] as Map<String, dynamic>?)) {
+        return null;
+      }
       final kind = browseId.startsWith('UC')
           ? 'artist'
           : (browseId.startsWith('MPREb_') ? 'album' : 'playlist');
@@ -1197,6 +1222,10 @@ class InnerTubeService {
       );
     }
     if (browseId != null && browseId.isNotEmpty) {
+      if (browseId.startsWith('UC') &&
+          _isUserProfile(subtitle, raw['navigationEndpoint'] as Map<String, dynamic>?)) {
+        return null;
+      }
       final kind = browseId.startsWith('UC')
           ? 'artist'
           : (browseId.startsWith('MPREb_') ? 'album' : 'playlist');

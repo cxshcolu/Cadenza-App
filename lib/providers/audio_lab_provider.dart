@@ -290,17 +290,22 @@ class AudioLabController extends Notifier<AudioLabState> {
     final p = await SharedPreferences.getInstance();
     await p.setString('al_quality', quality);
     if (quality == 'Lossless') {
-      cadenzaAudioHandler.triggerLosslessUpgrade();
+      cadenzaAudioHandler.triggerLosslessUpgrade(notify: true);
     }
   }
 
   Future<bool> verifyLossless() async {
     final ok = await LosslessService.verifyWithUser();
-    state = state.copyWith(losslessVerified: LosslessService.isSessionActive);
-    if (ok && state.audioQuality == 'Lossless') {
-      cadenzaAudioHandler.triggerLosslessUpgrade();
+    final active = LosslessService.isSessionActive || ok;
+    state = state.copyWith(losslessVerified: active);
+    if (active) {
+      if (state.audioQuality != 'Lossless') {
+        await setAudioQuality('Lossless');
+      } else {
+        cadenzaAudioHandler.triggerLosslessUpgrade(notify: true);
+      }
     }
-    return ok;
+    return active;
   }
 
   Future<void> setStudioOnly(bool enabled) async {
