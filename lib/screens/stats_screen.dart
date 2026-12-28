@@ -5,7 +5,9 @@ import '../models/song.dart';
 import '../providers/library_provider.dart';
 import '../providers/player_provider.dart';
 import '../theme/cadenza_theme.dart';
+import '../widgets/cadenza_motion.dart';
 import '../widgets/glass_surface.dart';
+import '../widgets/share_stats_sheet.dart';
 
 class StatsScreen extends ConsumerWidget {
   const StatsScreen({super.key});
@@ -32,9 +34,52 @@ class StatsScreen extends ConsumerWidget {
           style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1.2, color: CadenzaColors.textSecondary),
         ),
         const SizedBox(height: 2),
-        const Text(
-          'Statistics',
-          style: TextStyle(fontSize: 30, fontWeight: FontWeight.w900, color: CadenzaColors.text, letterSpacing: -0.6),
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                'Statistics',
+                style: TextStyle(fontSize: 30, fontWeight: FontWeight.w900, color: CadenzaColors.text, letterSpacing: -0.6),
+              ),
+            ),
+            SpringTap(
+              onTap: () => showShareStatsSheet(
+                context,
+                stats: stats,
+                librarySize: libSize,
+                monthLabel: monthStr,
+              ),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),
+                decoration: BoxDecoration(
+                  color: ref.watch(themeSettingsProvider.select((t) => t.accent)).withValues(alpha: 0.18),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(
+                    color: ref.watch(themeSettingsProvider.select((t) => t.accent)).withValues(alpha: 0.48),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.ios_share_rounded,
+                      size: 15,
+                      color: ref.watch(themeSettingsProvider.select((t) => t.accent)),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      'Share Stats',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        color: ref.watch(themeSettingsProvider.select((t) => t.accent)),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
         ),
         const SizedBox(height: 16),
 
