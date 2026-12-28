@@ -18,7 +18,7 @@ import 'glass_surface.dart';
 Future<void> showShareStatsSheet(
   BuildContext context, {
   required ListeningStats stats,
-  required int librarySize,
+  required int likedCount,
   required String monthLabel,
 }) {
   return showModalBottomSheet<void>(
@@ -27,7 +27,7 @@ Future<void> showShareStatsSheet(
     backgroundColor: Colors.transparent,
     builder: (_) => _ShareStatsSheet(
       stats: stats,
-      librarySize: librarySize,
+      likedCount: likedCount,
       monthLabel: monthLabel,
     ),
   );
@@ -35,12 +35,12 @@ Future<void> showShareStatsSheet(
 
 class _ShareStatsSheet extends ConsumerStatefulWidget {
   final ListeningStats stats;
-  final int librarySize;
+  final int likedCount;
   final String monthLabel;
 
   const _ShareStatsSheet({
     required this.stats,
-    required this.librarySize,
+    required this.likedCount,
     required this.monthLabel,
   });
 
@@ -339,8 +339,22 @@ class _ShareStatsSheetState extends ConsumerState<_ShareStatsSheet> {
     final remMins = s.totalMinutes % 60;
     final timeStr = hours > 0 ? '${hours}h ${remMins}m' : '${remMins}m';
     final topArtists = s.topArtists.take(3).toList();
-    final topTracks = s.topTracks.take(3).toList();
+    final topTracks = s.topTracks.take(4).toList();
     final maxPlays = topArtists.isNotEmpty ? topArtists.first.plays.clamp(1, 999999) : 1;
+
+    // Always alpha-blend onto an opaque dark Studio Slate base so exported PNGs are 100% opaque
+    // and match the preview 1:1 (even when the user's accent color is pure White).
+    const baseDark = Color(0xFF0A0D14);
+    const midDark = Color(0xFF121623);
+    final isBrightAccent = accent.computeLuminance() > 0.55;
+    final studioGlowCol = Color.alphaBlend(
+      accent.withValues(alpha: isBrightAccent ? 0.17 : 0.30),
+      midDark,
+    );
+    final liquidTopCol = Color.alphaBlend(
+      accent.withValues(alpha: isBrightAccent ? 0.16 : 0.28),
+      const Color(0xFF141827),
+    );
 
     final BoxDecoration bgDeco = switch (_style) {
       'obsidian' => const BoxDecoration(
@@ -355,29 +369,30 @@ class _ShareStatsSheetState extends ConsumerState<_ShareStatsSheet> {
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
             colors: [
-              accent.withValues(alpha: 0.34),
-              const Color(0xFF141827),
-              const Color(0xFF0B0E17),
+              liquidTopCol,
+              const Color(0xFF121624),
+              baseDark,
             ],
           ),
         ),
       _ => BoxDecoration(
           gradient: RadialGradient(
-            center: const Alignment(0.0, -0.75),
-            radius: 1.25,
+            center: const Alignment(0.0, -1.05),
+            radius: 1.15,
             colors: [
-              accent.withValues(alpha: 0.38),
-              const Color(0xFF121623),
-              const Color(0xFF0A0D14),
+              studioGlowCol,
+              midDark,
+              baseDark,
             ],
-            stops: const [0.0, 0.55, 1.0],
+            stops: const [0.0, 0.52, 1.0],
           ),
         ),
     };
 
-    final cardFill = _style == 'liquid'
-        ? Colors.white.withValues(alpha: 0.10)
-        : Colors.white.withValues(alpha: 0.06);
+    final cardFill = Color.alphaBlend(
+      Colors.white.withValues(alpha: _style == 'liquid' ? 0.08 : 0.05),
+      const Color(0xFF111521),
+    );
 
     return Container(
       decoration: bgDeco,
@@ -422,7 +437,7 @@ class _ShareStatsSheetState extends ConsumerState<_ShareStatsSheet> {
               const SizedBox(width: 8),
               Expanded(child: _miniStatBox('TOTAL PLAYS', '${s.totalPlays}', Colors.white, cardFill)),
               const SizedBox(width: 8),
-              Expanded(child: _miniStatBox('LIBRARY', '${widget.librarySize}', Colors.white, cardFill)),
+              Expanded(child: _miniStatBox('LIKED SONGS', '${widget.likedCount}', Colors.white, cardFill)),
             ],
           ),
           const SizedBox(height: 16),
@@ -464,6 +479,29 @@ class _ShareStatsSheetState extends ConsumerState<_ShareStatsSheet> {
                           ),
                         ),
                         const SizedBox(width: 8),
+                        ClipOval(
+                          child: SizedBox(
+                            width: 24,
+                            height: 24,
+                            child: topArtists[i].thumbnail.isNotEmpty
+                                ? CachedNetworkImage(
+                                    imageUrl: topArtists[i].thumbnail,
+                                    memCacheWidth: 72,
+                                    memCacheHeight: 72,
+                                    fit: BoxFit.cover,
+                                    errorWidget: (_, _, _) => Container(color: Colors.white12),
+                                  )
+                                : Container(
+                                    color: Colors.white12,
+                                    alignment: Alignment.center,
+                                    child: Text(
+                                      topArtists[i].title.isNotEmpty ? topArtists[i].title[0].toUpperCase() : '♪',
+                                      style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w800, color: Colors.white70),
+                                    ),
+                                  ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
                         Expanded(
                           child: Text(
                             topArtists[i].title,
@@ -495,85 +533,83 @@ class _ShareStatsSheetState extends ConsumerState<_ShareStatsSheet> {
           ),
           const SizedBox(height: 14),
 
-          // Top Tracks Block
-          Expanded(
-            child: Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(14),
-              decoration: BoxDecoration(
-                color: cardFill,
-                borderRadius: BorderRadius.circular(18),
-                border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'MOST PLAYED TRACKS',
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.1,
-                      color: Colors.white60,
-                    ),
+          // Top Tracks Block (compact & balanced with up to 4 tracks)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: cardFill,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'MOST PLAYED TRACKS',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 1.1,
+                    color: Colors.white60,
                   ),
-                  const SizedBox(height: 10),
-                  if (topTracks.isEmpty)
-                    const Text('Your top songs will appear here', style: TextStyle(fontSize: 12, color: Colors.white54))
-                  else
-                    for (var i = 0; i < topTracks.length; i++) ...[
-                      Row(
-                        children: [
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(8),
-                            child: SizedBox(
-                              width: 38,
-                              height: 38,
-                              child: topTracks[i].thumbnail.isNotEmpty
-                                  ? CachedNetworkImage(imageUrl: topTracks[i].thumbnail, fit: BoxFit.cover)
-                                  : Container(color: Colors.white12),
-                            ),
+                ),
+                const SizedBox(height: 10),
+                if (topTracks.isEmpty)
+                  const Text('Your top songs will appear here', style: TextStyle(fontSize: 12, color: Colors.white54))
+                else
+                  for (var i = 0; i < topTracks.length; i++) ...[
+                    Row(
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: SizedBox(
+                            width: 34,
+                            height: 34,
+                            child: topTracks[i].thumbnail.isNotEmpty
+                                ? CachedNetworkImage(imageUrl: topTracks[i].thumbnail, fit: BoxFit.cover)
+                                : Container(color: Colors.white12),
                           ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  topTracks[i].title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: Colors.white),
-                                ),
-                                Text(
-                                  topTracks[i].subtitle,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(fontSize: 11, color: Colors.white60),
-                                ),
-                              ],
-                            ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                topTracks[i].title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: Colors.white),
+                              ),
+                              Text(
+                                topTracks[i].subtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 10.5, color: Colors.white60),
+                              ),
+                            ],
                           ),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.10),
-                              borderRadius: BorderRadius.circular(7),
-                            ),
-                            child: Text(
-                              '${topTracks[i].plays}×',
-                              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Colors.white),
-                            ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.10),
+                            borderRadius: BorderRadius.circular(7),
                           ),
-                        ],
-                      ),
-                      if (i != topTracks.length - 1) const SizedBox(height: 10),
-                    ],
-                ],
-              ),
+                          child: Text(
+                            '${topTracks[i].plays}×',
+                            style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: Colors.white),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (i != topTracks.length - 1) const SizedBox(height: 8),
+                  ],
+              ],
             ),
           ),
-          const SizedBox(height: 14),
+          const Spacer(),
 
           // Footer
           Row(

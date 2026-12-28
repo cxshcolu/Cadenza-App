@@ -22,7 +22,7 @@ class StatsScreen extends ConsumerWidget {
     final remMins = stats.totalMinutes % 60;
     final timeLabel = hours > 0 ? '${hours}h ${remMins}m' : '${remMins}m';
     final avgMins = stats.totalPlays > 0 ? (stats.totalSeconds / 60.0 / stats.totalPlays) : 0.0;
-    final libSize = lib.likedSongs.length + lib.downloads.length;
+    final likedCount = lib.likedSongs.length;
     final maxArtistPlays = stats.topArtists.isNotEmpty ? stats.topArtists.first.plays : 1;
     final monthStr = _monthYear();
 
@@ -46,7 +46,7 @@ class StatsScreen extends ConsumerWidget {
               onTap: () => showShareStatsSheet(
                 context,
                 stats: stats,
-                librarySize: libSize,
+                likedCount: likedCount,
                 monthLabel: monthStr,
               ),
               child: Container(
@@ -96,7 +96,7 @@ class StatsScreen extends ConsumerWidget {
             _kpiCard('TOTAL PLAYS', '${stats.totalPlays}', monthStr, Icons.play_arrow_rounded),
             _kpiCard('TIME LISTENED', timeLabel, 'Active playback', Icons.schedule_rounded),
             _kpiCard('AVG PER TRACK', '${avgMins.toStringAsFixed(1)}m', 'Session pace', Icons.bar_chart_rounded),
-            _kpiCard('LIBRARY SIZE', '$libSize', 'Liked & offline tracks', Icons.library_music_rounded),
+            _kpiCard('LIKED SONGS', '$likedCount', 'Saved favorites', Icons.favorite_rounded),
           ],
         ),
         const SizedBox(height: 18),
@@ -131,6 +131,40 @@ class StatsScreen extends ConsumerWidget {
                         ),
                         alignment: Alignment.center,
                         child: Text('${i + 1}', style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800)),
+                      ),
+                      const SizedBox(width: 10),
+                      ClipOval(
+                        child: SizedBox(
+                          width: 32,
+                          height: 32,
+                          child: stats.topArtists[i].thumbnail.isNotEmpty
+                              ? CachedNetworkImage(
+                                  imageUrl: stats.topArtists[i].thumbnail,
+                                  memCacheWidth: 96,
+                                  memCacheHeight: 96,
+                                  fit: BoxFit.cover,
+                                  errorWidget: (_, _, _) => Container(
+                                    color: CadenzaColors.surfaceElevated,
+                                    alignment: Alignment.center,
+                                    child: Text(
+                                      stats.topArtists[i].title.isNotEmpty
+                                          ? stats.topArtists[i].title[0].toUpperCase()
+                                          : '♪',
+                                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                                    ),
+                                  ),
+                                )
+                              : Container(
+                                  color: CadenzaColors.surfaceElevated,
+                                  alignment: Alignment.center,
+                                  child: Text(
+                                    stats.topArtists[i].title.isNotEmpty
+                                        ? stats.topArtists[i].title[0].toUpperCase()
+                                        : '♪',
+                                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800),
+                                  ),
+                                ),
+                        ),
                       ),
                       const SizedBox(width: 10),
                       Expanded(
