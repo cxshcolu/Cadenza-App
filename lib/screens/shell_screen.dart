@@ -13,6 +13,7 @@ import '../services/animated_cover_service.dart';
 import '../services/connect_service.dart';
 import '../services/discord_rpc_service.dart';
 import '../services/scrobble_service.dart';
+import '../services/track_quality_filter.dart';
 import '../services/update_service.dart';
 import '../theme/cadenza_theme.dart';
 import '../widgets/cadenza_chrome.dart';
@@ -346,8 +347,16 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
             );
       }
       if (next.current != null && prev?.current?.id != next.current?.id) {
-        // Record previous track's opt-in anonymized telemetry event if enabled
+        // Record previous track's early-skip (<30s and <30%) for Mobile skip-aware suppression
         final prevSong = prev?.current;
+        if (prevSong != null) {
+          final listenedSec = prev?.position.inSeconds ?? 0;
+          final totalSec = prevSong.durationSecs ?? prev?.duration.inSeconds ?? 0;
+          if (listenedSec > 2 && listenedSec < 30 && (totalSec <= 0 || listenedSec < totalSec * 0.30)) {
+            unawaited(TrackQualityFilter.recordEarlySkip(prevSong.artist));
+          }
+        }
+        // Record previous track's opt-in anonymized telemetry event if enabled
         final pb = ref.read(playbackPrefsProvider);
         if (prevSong != null && pb.telemetryEnabled) {
           final listenedSec = prev?.position.inSeconds ?? 0;

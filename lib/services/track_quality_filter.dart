@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:math' as math;
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/song.dart';
 import 'innertube_service.dart';
 
@@ -374,5 +375,105 @@ class TrackQualityFilter {
     } catch (_) {
       return _appleChartsCache ?? const [];
     }
+  }
+
+  static const _kMainstreamDiskKey = 'cadenza_mainstream_charts_v1';
+  static const _kEarlySkipsKey = 'cadenza_early_skips_v1';
+  static Map<String, List<int>>? _earlySkipsCache;
+
+  /// Loads disk-cached resolved mainstream chart tracks if fresher than 6 hours (instant Home startup).
+  static Future<List<BrowseItem>?> loadCachedMainstreamSongs() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      final raw = p.getString(_kMainstreamDiskKey);
+      if (raw == null || raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map<String, dynamic>) return null;
+      final ts = (decoded['ts'] as num?)?.toInt() ?? 0;
+      if (DateTime.now().millisecondsSinceEpoch - ts > 6 * 3600 * 1000) return null;
+      final list = decoded['songs'];
+      if (list is! List || list.length < 4) return null;
+      final out = <BrowseItem>[];
+      for (final m in list.whereType<Map<String, dynamic>>()) {
+        final s = SongItem.fromJson(m);
+        if (s.id.isNotEmpty) {
+          out.add(BrowseItem(
+            id: s.id,
+            title: s.title,
+            subtitle: s.artist,
+            thumbnail: s.thumbnail,
+            kind: 'song',
+            song: s,
+          ));
+        }
+      }
+      return out.length >= 4 ? out : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Persists resolved mainstream chart songs for 6 hours.
+  static Future<void> saveCachedMainstreamSongs(List<BrowseItem> items) async {
+    final songs = items.where((b) => b.song != null).map((b) => b.song!.toJson()).toList();
+    if (songs.length < 4) return;
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setString(
+        _kMainstreamDiskKey,
+        jsonEncode({'ts': DateTime.now().millisecondsSinceEpoch, 'songs': songs}),
+      );
+    } catch (_) {}
+  }
+
+  static Future<Map<String, List<int>>> _loadEarlySkips() async {
+    if (_earlySkipsCache != null) return _earlySkipsCache!;
+    final map = <String, List<int>>{};
+    try {
+      final p = await SharedPreferences.getInstance();
+      final raw = p.getString(_kEarlySkipsKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          final cutoff = DateTime.now().millisecondsSinceEpoch - 14 * 86400 * 1000;
+          decoded.forEach((k, v) {
+            if (v is List) {
+              final recent = v.whereType<num>().map((e) => e.toInt()).where((t) => t >= cutoff).toList();
+              if (recent.isNotEmpty) map[k.toString()] = recent;
+            }
+          });
+        }
+      }
+    } catch (_) {}
+    _earlySkipsCache = map;
+    return map;
+  }
+
+  /// Records an early skip (< 30s and < 30% played) for Mobile skip-aware suppression (matches Desktop TD-SA-DR).
+  static Future<void> recordEarlySkip(String artist) async {
+    final lead = artist.split(RegExp(r'[,&]')).first.trim().toLowerCase();
+    if (lead.isEmpty) return;
+    final map = await _loadEarlySkips();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final cutoff = now - 14 * 86400 * 1000;
+    final list = (map[lead] ?? <int>[]).where((t) => t >= cutoff).toList()..add(now);
+    map[lead] = list;
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setString(_kEarlySkipsKey, jsonEncode(map));
+    } catch (_) {}
+  }
+
+  /// Returns true if an artist was early-skipped 3+ times in the last 14 days.
+  static Future<Set<String>> suppressedArtists() async {
+    final map = await _loadEarlySkips();
+    final cutoff = DateTime.now().millisecondsSinceEpoch - 14 * 86400 * 1000;
+    final out = <String>{};
+    map.forEach((artist, times) {
+      if (times.where((t) => t >= cutoff).length >= 3) {
+        out.add(artist);
+      }
+    });
+    return out;
   }
 }

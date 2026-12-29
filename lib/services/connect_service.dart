@@ -289,14 +289,16 @@ class ConnectController extends Notifier<ConnectState> {
     unawaited(_ensureRealtimeWs());
     unawaited(_heartbeat());
     _heartbeatTimer = Timer.periodic(const Duration(seconds: 9), (_) {
-      if (_inForeground) {
+      if (_inForeground || cadenzaAudioHandler.player.playing || state.isPlayingRemotely) {
         unawaited(_ensureRealtimeWs());
         unawaited(_heartbeat());
       }
     });
-    // Fallback REST sync every 5s (instant commands & state travel over Realtime WebSocket in <100ms!)
+    // Fallback REST sync every 4.5s (also stays active in background while playing or remote-controlling)
     _pollTimer = Timer.periodic(const Duration(milliseconds: 4500), (_) {
-      if (_inForeground) unawaited(_pollTick());
+      if (_inForeground || cadenzaAudioHandler.player.playing || state.isPlayingRemotely) {
+        unawaited(_pollTick());
+      }
     });
     _remoteTickTimer?.cancel();
     _remoteTickTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
@@ -346,7 +348,8 @@ class ConnectController extends Notifier<ConnectState> {
 
   /// Connects to Supabase Realtime WebSocket channel `cadenza-connect:<userid>` for sub-150ms instant sync.
   Future<void> _ensureRealtimeWs() async {
-    if (_wsConnecting || !_inForeground) return;
+    if (_wsConnecting) return;
+    if (!_inForeground && !cadenzaAudioHandler.player.playing && !state.isPlayingRemotely) return;
     final c = _creds();
     if (c == null) return;
     final (cid, url, key) = c;
@@ -747,6 +750,20 @@ class ConnectController extends Notifier<ConnectState> {
             await cadenzaAudioHandler.playSongs([song], 0);
           }
         }
+      case 'play_next':
+        if (cmd['song_json'] is Map<String, dynamic>) {
+          final song = cloud.decodeSongFromCloud(cmd['song_json'] as Map<String, dynamic>);
+          if (song.id.isNotEmpty) cadenzaAudioHandler.playNext(song);
+        }
+      case 'add_to_queue':
+        if (cmd['song_json'] is Map<String, dynamic>) {
+          final song = cloud.decodeSongFromCloud(cmd['song_json'] as Map<String, dynamic>);
+          if (song.id.isNotEmpty) cadenzaAudioHandler.addToQueue(song);
+        }
+      case 'toggle_shuffle':
+        cadenzaAudioHandler.toggleShuffle();
+      case 'cycle_repeat':
+        cadenzaAudioHandler.cycleRepeat();
       case 'transfer':
         final posMs = (cmd['position_ms'] as num?)?.toInt() ?? 0;
         final qList = <SongItem>[];

@@ -170,6 +170,11 @@ class LibraryDb {
     );
   }
 
+  Future<void> removeLikedLocal(String songId) async {
+    final db = await _open();
+    await db.delete('liked_songs', where: 'id = ?', whereArgs: [songId]);
+  }
+
   // --- Playlists ---
 
   Future<List<UserPlaylist>> getPlaylists() async {

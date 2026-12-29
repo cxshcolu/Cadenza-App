@@ -262,12 +262,40 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
     }
     await cadenzaAudioHandler.seek(pos);
   }
-  void toggleShuffle() => cadenzaAudioHandler.toggleShuffle();
-  void cycleRepeat() => cadenzaAudioHandler.cycleRepeat();
+  void toggleShuffle() {
+    if (_isRemoteSafe()) {
+      unawaited(ref.read(connectProvider.notifier).sendRemoteCommand('toggle_shuffle'));
+      return;
+    }
+    cadenzaAudioHandler.toggleShuffle();
+  }
+
+  void cycleRepeat() {
+    if (_isRemoteSafe()) {
+      unawaited(ref.read(connectProvider.notifier).sendRemoteCommand('cycle_repeat'));
+      return;
+    }
+    cadenzaAudioHandler.cycleRepeat();
+  }
+
   Future<void> setSpeed(double s) => cadenzaAudioHandler.setPlaybackSpeed(s);
   void removeFromQueue(int idx) => cadenzaAudioHandler.removeAt(idx);
-  void playNext(SongItem song) => cadenzaAudioHandler.playNext(song);
-  void addToQueue(SongItem song) => cadenzaAudioHandler.addToQueue(song);
+
+  void playNext(SongItem song) {
+    if (_isRemoteSafe()) {
+      unawaited(ref.read(connectProvider.notifier).sendRemoteCommand('play_next', song: song));
+      return;
+    }
+    cadenzaAudioHandler.playNext(song);
+  }
+
+  void addToQueue(SongItem song) {
+    if (_isRemoteSafe()) {
+      unawaited(ref.read(connectProvider.notifier).sendRemoteCommand('add_to_queue', song: song));
+      return;
+    }
+    cadenzaAudioHandler.addToQueue(song);
+  }
   void reorderQueue(int oldIdx, int newIdx) => cadenzaAudioHandler.reorderQueue(oldIdx, newIdx);
   void setSleepTimer(Duration? d, {bool afterTrack = false}) =>
       cadenzaAudioHandler.setSleepTimer(d, afterTrack: afterTrack);

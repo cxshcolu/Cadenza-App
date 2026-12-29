@@ -152,33 +152,60 @@ class CloudSyncService {
 
   // --- Cloud Liked Songs (`user_liked_songs`) ---
 
-  Future<List<SongItem>> fetchCloudLiked({
+  /// Fetches all cloud liked songs for [userid], separating active likes from soft-deleted (unliked) IDs
+  /// so unliked songs stay unliked across devices & re-logins.
+  Future<({List<SongItem> active, Set<String> unlikedIds})> fetchCloudLikedState({
     required String userid,
     String? customUrl,
     String? customAnonKey,
   }) async {
     final url = _url(customUrl);
     final key = _key(customAnonKey);
-    if (url.isEmpty || key.isEmpty || !userid.startsWith('CD-')) return const [];
+    if (url.isEmpty || key.isEmpty || !userid.startsWith('CD-')) {
+      return (active: const <SongItem>[], unlikedIds: const <String>{});
+    }
     try {
       final uri = Uri.parse('$url/rest/v1/user_liked_songs').replace(queryParameters: {
         'userid': 'eq.$userid',
-        'deleted_at': 'is.null',
         'select': 'userid,song_id,song_json,liked_at,deleted_at',
       });
       final resp = await _http.get(uri, headers: _headers(key)).timeout(const Duration(seconds: 12));
-      if (resp.statusCode < 200 || resp.statusCode >= 300) return const [];
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        return (active: const <SongItem>[], unlikedIds: const <String>{});
+      }
       final rows = jsonDecode(resp.body) as List<dynamic>;
-      return rows
-          .whereType<Map<String, dynamic>>()
-          .map((r) => r['song_json'])
-          .whereType<Map<String, dynamic>>()
-          .map(_parseDesktopOrMobileSong)
-          .where((s) => s.id.isNotEmpty)
-          .toList();
+      final active = <SongItem>[];
+      final unlikedIds = <String>{};
+      for (final r in rows.whereType<Map<String, dynamic>>()) {
+        final sid = (r['song_id'] ?? '').toString();
+        final del = r['deleted_at']?.toString().trim() ?? '';
+        if (del.isNotEmpty) {
+          if (sid.isNotEmpty) unlikedIds.add(sid);
+          continue;
+        }
+        final sj = r['song_json'];
+        if (sj is Map<String, dynamic>) {
+          final parsed = _parseDesktopOrMobileSong(sj);
+          if (parsed.id.isNotEmpty) active.add(parsed);
+        }
+      }
+      return (active: active, unlikedIds: unlikedIds);
     } catch (_) {
-      return const [];
+      return (active: const <SongItem>[], unlikedIds: const <String>{});
     }
+  }
+
+  Future<List<SongItem>> fetchCloudLiked({
+    required String userid,
+    String? customUrl,
+    String? customAnonKey,
+  }) async {
+    final res = await fetchCloudLikedState(
+      userid: userid,
+      customUrl: customUrl,
+      customAnonKey: customAnonKey,
+    );
+    return res.active;
   }
 
   Future<void> syncCloudLike({

@@ -1578,7 +1578,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     Navigator.of(context).push(
       cadenzaLiquidRevealRoute<void>(
         ArtistScreen(
-          browseId: artistId!,
+          browseId: artistId,
           initialName: song.artist,
           initialThumb: thumb,
         ),

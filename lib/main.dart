@@ -21,7 +21,6 @@ import 'services/soundcloud_service.dart';
 import 'services/stream_proxy_service.dart';
 import 'services/widget_sync_service.dart';
 import 'theme/cadenza_theme.dart';
-import 'widgets/glass_surface.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();

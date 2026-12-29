@@ -22,43 +22,6 @@ const _kSeasonalTerms = [
   'carol',
 ];
 
-const _kCompilationSpamTerms = [
-  'playlist',
-  'compilation',
-  'nonstop',
-  'non-stop',
-  '1 hour',
-  '2 hour',
-  '3 hour',
-  '10 hour',
-  'best of ',
-  'top 50',
-  'top 100',
-  'top 40',
-  'top 20',
-  'songs of 20',
-  'hits 202',
-  'hits of 20',
-  'megamix',
-  'full album',
-  'music mix',
-  'mix 202',
-  'mashup',
-  'slowed',
-  'sped up',
-  '8d audio',
-  'nightcore',
-  'karaoke',
-  'instrumental',
-  'lofi beats',
-  'study music',
-  'sleep music',
-  '30 songs',
-  '50 songs',
-  '20 songs',
-  'medley',
-];
-
 const _kGenreCanonicalArtists = <String, List<String>>{
   'hip-hop': ['Lil Tecca', 'Drake', 'Travis Scott', 'Future', 'Kendrick Lamar'],
   'rap': ['Drake', 'Lil Tecca', 'Future', 'Post Malone', '21 Savage'],
@@ -166,6 +129,8 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
             TrackQualityFilter.hasRegionalNonLatinScript(s.artist),
       );
 
+  final suppressed = await TrackQualityFilter.suppressedArtists();
+
   List<BrowseItem> pickStudioSongs(List<BrowseItem> raw, {int limit = 12, int maxPerArtist = 2}) {
     final ordered = prioritizeExplicitBrowseItems(raw, hideExplicit: pbPrefs.hideExplicit);
     final out = <BrowseItem>[];
@@ -181,9 +146,10 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
       )) {
         continue;
       }
+      final lead = it.song!.artist.split(RegExp(r'[,&]')).first.trim().toLowerCase();
+      if (suppressed.contains(lead)) continue;
       final key = TrackQualityFilter.dedupeKey(it.song!);
       if (!seenKeys.add(key)) continue;
-      final lead = it.song!.artist.split(RegExp(r'[,&]')).first.trim().toLowerCase();
       if (maxPerArtist > 0 && lead.isNotEmpty) {
         final c = artistCounts[lead] ?? 0;
         if (c >= maxPerArtist) continue;
@@ -232,9 +198,12 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
       ? prefs.tasteGenres.take(4).toList()
       : const ['Hip-Hop', 'R&B', 'Pop', 'Indie'];
 
-  // Run personalized studio-song fetches + Apple Music US Top Songs + live YouTube Music Home in parallel
+  // Use 6-hour disk cache for Trending Mainstream Now so repeat Home opens are instant!
+  final cachedMainstream = await TrackQualityFilter.loadCachedMainstreamSongs();
   final liveHomeFuture = yt.fetchHome().catchError((_) => <HomeSection>[]);
-  final appleChartsFuture = TrackQualityFilter.fetchAppleMusicTopSongs();
+  final appleChartsFuture = cachedMainstream != null
+      ? Future.value(const <({String title, String artist, String artwork})>[])
+      : TrackQualityFilter.fetchAppleMusicTopSongs();
 
   final relatedFutures = seedSongs.map((s) async {
     final items = await yt.fetchRelated(s.id).catchError((_) => <BrowseItem>[]);
@@ -268,9 +237,9 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
   final artistResults = await Future.wait(artistFutures);
   final genreResults = await Future.wait(genreFutures);
 
-  // Resolve top 10 real-time mainstream Apple Music chart songs to official studio tracks
-  final mainstreamItems = <BrowseItem>[];
-  if (appleCharts.isNotEmpty) {
+  // Resolve top 10 real-time mainstream Apple Music chart songs (or use 6-hour disk cache)
+  final mainstreamItems = <BrowseItem>[...?cachedMainstream];
+  if (mainstreamItems.isEmpty && appleCharts.isNotEmpty) {
     final resolved = await Future.wait(
       appleCharts.take(10).map((c) async {
         try {
@@ -288,6 +257,9 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
     );
     for (final item in resolved) {
       if (item != null) mainstreamItems.add(item);
+    }
+    if (mainstreamItems.length >= 4) {
+      await TrackQualityFilter.saveCachedMainstreamSongs(mainstreamItems);
     }
   }
 
@@ -351,6 +323,7 @@ Future<void> playSongWithRadio(WidgetRef ref, SongItem song) async {
   await ctrl.playList([song], 0);
   if (!pbPrefs.autoplayRadio) return;
   try {
+    final suppressed = await TrackQualityFilter.suppressedArtists();
     final radio = await ref.read(innerTubeProvider).fetchRadio(song.id);
     final seenKeys = <String>{TrackQualityFilter.dedupeKey(song)};
     var lastArtist = song.artist.split(RegExp(r'[,&]')).first.trim().toLowerCase();
@@ -366,9 +339,10 @@ Future<void> playSongWithRadio(WidgetRef ref, SongItem song) async {
       )) {
         continue;
       }
+      final lead = next.artist.split(RegExp(r'[,&]')).first.trim().toLowerCase();
+      if (suppressed.contains(lead)) continue;
       final key = TrackQualityFilter.dedupeKey(next);
       if (!seenKeys.add(key)) continue;
-      final lead = next.artist.split(RegExp(r'[,&]')).first.trim().toLowerCase();
       if (lead.isNotEmpty && lead == lastArtist && added > 0) continue;
       lastArtist = lead;
       cadenzaAudioHandler.addToQueue(next);

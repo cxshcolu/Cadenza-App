@@ -157,18 +157,24 @@ class LibraryController extends Notifier<LibraryState> {
       final db = ref.read(libraryDbProvider);
 
       final results = await Future.wait([
-        cloud.fetchCloudLiked(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey),
+        cloud.fetchCloudLikedState(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey),
         cloud.fetchCloudPlaylistsState(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey),
         cloud.fetchCloudHistory(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey),
       ]);
 
-      final cloudLiked = results[0] as List<SongItem>;
+      final cloudLikedState = results[0] as ({List<SongItem> active, Set<String> unlikedIds});
+      final cloudLiked = cloudLikedState.active;
+      final unlikedIds = cloudLikedState.unlikedIds;
       final cloudPlState = results[1] as ({List<UserPlaylist> active, Set<String> deletedIds});
       final cloudPlaylists = cloudPlState.active;
       final deletedPlaylistIds = cloudPlState.deletedIds;
       final cloudHistory = results[2] as List<({SongItem song, int playedAt, int durationSecs})>;
       final allCloudIds = <String>{...cloudPlaylists.map((p) => p.id), ...deletedPlaylistIds};
 
+      // Remove any songs unliked on another device so they stay unliked
+      for (final unlikedId in unlikedIds) {
+        await db.removeLikedLocal(unlikedId);
+      }
       for (final s in cloudLiked) {
         await db.upsertLikedLocal(s);
       }
@@ -247,7 +253,7 @@ class LibraryController extends Notifier<LibraryState> {
     await reload();
     final acc = ref.read(accountProvider);
     if (acc.activeCadenzaId.startsWith('CD-')) {
-      ref.read(cloudSyncProvider).syncCloudLike(
+      await ref.read(cloudSyncProvider).syncCloudLike(
             userid: acc.activeCadenzaId,
             song: song,
             liked: likedNow,

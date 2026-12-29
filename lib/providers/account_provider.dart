@@ -373,7 +373,7 @@ setTimeout(function(){ window.location.replace("cadenza://callback?done=1"); }, 
       _pendingProvider = 'google';
       state = state.copyWith(googleWaiting: true);
       final uri = _svc.buildDirectGoogleAuthUri(port);
-      return launchUrl(uri, mode: LaunchMode.externalApplication);
+      return await launchUrl(uri, mode: LaunchMode.externalApplication);
     } catch (_) {
       state = state.copyWith(googleWaiting: false, lastNotice: 'Could not start Google sign-in.');
       return false;
