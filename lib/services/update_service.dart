@@ -30,7 +30,7 @@ class AppUpdateInfo {
 
 /// Checks GitHub Releases (`cxshcolu/Cadenza-App`) for updates, current patch notes, and previous version downgrade.
 class UpdateService {
-  static const currentVersion = '1.0.0';
+  static const currentVersion = '1.1.1';
   static const _releasesApi = 'https://api.github.com/repos/cxshcolu/Cadenza-App/releases?per_page=15';
   static const fallbackReleasesUrl = 'https://github.com/cxshcolu/Cadenza-App/releases';
   static const _snoozeKey = 'upd_snooze_until_ms';

@@ -319,6 +319,21 @@ class AccountController extends Notifier<AccountState> {
 
   Future<bool> startGoogleBind() async {
     try {
+      // If no direct Google OAuth client ID was baked into the build, use Supabase Google OAuth (redirects cleanly to cadenza://callback)
+      if (AccountService.defaultGoogleClientId.trim().isEmpty) {
+        final uri = _svc.buildOAuthAuthorizeUri(
+          provider: 'google',
+          customUrl: state.supabaseUrl,
+        );
+        if (uri == null) {
+          state = state.copyWith(googleWaiting: false, lastNotice: 'Google sign-in is not configured.');
+          return false;
+        }
+        _pendingProvider = 'google';
+        state = state.copyWith(googleWaiting: true);
+        return await launchUrl(uri, mode: LaunchMode.externalApplication);
+      }
+
       await _localOAuthServer?.close(force: true);
       _localOAuthServer = null;
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -337,10 +352,10 @@ class AccountController extends Notifier<AccountState> {
 <div style="text-align:center;max-width:320px">
 <h2 style="margin:0 0 8px">Signed in to Cadenza</h2>
 <p style="color:#9aa3b2;font-size:14px;margin:0 0 22px">Returning you to the app…</p>
-<a id="openBtn" href="intent://callback?done=1#Intent;scheme=cadenza;package=com.cxshcolu.cadenza;end" style="display:inline-block;background:#fff;color:#000;font-weight:800;text-decoration:none;padding:12px 24px;border-radius:12px">Return to Cadenza</a>
+<a id="openBtn" href="intent://callback?done=1#Intent;scheme=cadenza;package=com.cxshcolu.cadenza_mobile;end" style="display:inline-block;background:#fff;color:#000;font-weight:800;text-decoration:none;padding:12px 24px;border-radius:12px">Return to Cadenza</a>
 </div>
 <script>
-setTimeout(function(){ window.location.href = "intent://callback?done=1#Intent;scheme=cadenza;package=com.cxshcolu.cadenza;end"; }, 120);
+setTimeout(function(){ window.location.href = "intent://callback?done=1#Intent;scheme=cadenza;package=com.cxshcolu.cadenza_mobile;end"; }, 120);
 </script></body></html>''');
         await res.close();
         Future<void>.delayed(const Duration(seconds: 2), () {

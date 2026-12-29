@@ -349,10 +349,11 @@ static void worker_loop() {
                     g_api.Verifier_Verifier(&verifier, &vs);
                     g_verifier = from_dstr(vs);
                     g_api.Verifier_Challenge(&verifier, &challenge);
-                    const std::string minScopes = "identify activities.write";
+                    DiscordString scopes{nullptr, 0};
+                    g_api.Client_GetDefaultPresenceScopes(&scopes);
                     g_api.AuthArgs_Init(&args);
                     g_api.AuthArgs_SetClientId(&args, cmd.appId);
-                    g_api.AuthArgs_SetScopes(&args, to_dstr(minScopes));
+                    g_api.AuthArgs_SetScopes(&args, scopes);
                     g_api.AuthArgs_SetCodeChallenge(&args, &challenge);
                     g_api.Client_Authorize(&g_client, &args, on_authorize, nullptr, nullptr);
                     g_api.AuthArgs_Drop(&args);
