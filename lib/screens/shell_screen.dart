@@ -7,6 +7,7 @@ import '../providers/account_provider.dart';
 import '../providers/library_provider.dart';
 import '../providers/playback_prefs_provider.dart';
 import '../providers/player_provider.dart';
+import '../providers/prefs_provider.dart';
 import '../providers/toast_provider.dart';
 import '../services/animated_cover_service.dart';
 import '../services/connect_service.dart';
@@ -103,7 +104,13 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
       final enabled = ref.read(themeSettingsProvider).animatedCovers &&
           !ref.read(playbackPrefsProvider).dataSaver;
       if (song != null && enabled) {
-        AnimatedCoverService.instance.prepareForSong(song, playing: st.playing, enabled: true);
+        final edgeToEdge = ref.read(appPrefsProvider).edgeToEdgePlayer;
+        AnimatedCoverService.instance.prepareForSong(
+          song,
+          playing: st.playing,
+          enabled: true,
+          preferTall: edgeToEdge,
+        );
       }
     });
   }
@@ -391,13 +398,18 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
         // maximizing the Full Player displays motion on frame 0 with zero buffering delay!
         final animEnabled = ref.read(themeSettingsProvider).animatedCovers &&
             !ref.read(playbackPrefsProvider).dataSaver;
+        final edgeToEdge = ref.read(appPrefsProvider).edgeToEdgePlayer;
         AnimatedCoverService.instance.prepareForSong(
           next.current!,
           playing: next.playing,
           enabled: animEnabled,
+          preferTall: edgeToEdge,
         );
         if (animEnabled && next.index + 1 < next.queue.length) {
-          AnimatedCoverService.instance.resolveAnimatedCoverUrl(next.queue[next.index + 1]);
+          AnimatedCoverService.instance.resolveAnimatedCoverUrl(
+            next.queue[next.index + 1],
+            preferTall: edgeToEdge,
+          );
         }
       } else if (prev?.playing != next.playing) {
         AnimatedCoverService.instance.setPlaying(next.playing);
@@ -415,6 +427,7 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
             st.current!,
             playing: st.playing,
             enabled: true,
+            preferTall: ref.read(appPrefsProvider).edgeToEdgePlayer,
           );
         } else {
           AnimatedCoverService.instance.releaseActive();
@@ -431,6 +444,7 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
             st.current!,
             playing: st.playing,
             enabled: true,
+            preferTall: ref.read(appPrefsProvider).edgeToEdgePlayer,
           );
         } else {
           AnimatedCoverService.instance.releaseActive();

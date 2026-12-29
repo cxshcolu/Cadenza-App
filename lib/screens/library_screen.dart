@@ -332,7 +332,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       padding: const EdgeInsets.fromLTRB(CadenzaMetrics.gutter, 2, CadenzaMetrics.gutter, 150),
       mainAxisSpacing: 16,
       crossAxisSpacing: 14,
-      childAspectRatio: 0.78,
+      childAspectRatio: 0.72,
       children: cards,
     );
   }

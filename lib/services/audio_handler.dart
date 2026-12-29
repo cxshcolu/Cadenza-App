@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -33,6 +34,11 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   StreamUrlResolver? streamResolver;
   Future<ResolvedStream?> Function(SongItem song)? losslessUpgrader;
   LocalStreamProxy? streamProxy;
+  bool Function()? isRemoteActive;
+  Future<void> Function(String action, {int? positionMs})? onRemoteMediaAction;
+  String? _lastRemoteNotifSongId;
+  bool? _lastRemoteNotifPlaying;
+  int _lastRemoteNotifMs = 0;
   int _loadGeneration = 0;
 
   List<SongItem> _songs = [];
@@ -188,7 +194,10 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
         _persistSessionNow();
       }
     }));
-    _playerSubs.add(p.positionStream.listen(_positionCtrl.add));
+    _playerSubs.add(p.positionStream.listen((pos) {
+      _positionCtrl.add(pos);
+      _checkAutoFadeOut(pos);
+    }));
     _playerSubs.add(p.durationStream.listen(_durationCtrl.add));
   }
 
@@ -404,6 +413,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   Future<void> _loadAndPlay(SongItem song) async {
     final gen = ++_loadGeneration;
     _fadeTimer?.cancel();
+    _outroFadeTriggered = false;
     _currentCodec = null;
     // Reset previous track playback immediately so switching tracks never stays stuck at an old timestamp
     final restoringThisSong = _pendingRestoreSongId == song.id && _pendingRestorePos != null;
@@ -567,7 +577,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
         await _player.setPitch(_pitch);
         _reapplyAllAndroidFx();
 
-        if (_transitionMode == 'Smooth Fade' && _fadeSeconds > 0) {
+        if (_transitionMode != 'Gapless' && _fadeSeconds > 0) {
           await _player.setVolume(0.05);
           unawaited(_player.play().catchError((_) {}));
           _runFadeIn();
@@ -584,7 +594,8 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
         }
         _scheduleNextTrackPreload();
         return;
-      } catch (_) {
+      } catch (e) {
+        debugPrint('[cadenza-play] _loadAndPlay attempt=$attempt song=${song.id} err=$e');
         if (attempt < 2) {
           await Future<void>.delayed(Duration(milliseconds: 250 * (attempt + 1)));
           continue;
@@ -837,19 +848,48 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     });
   }
 
+  bool _outroFadeTriggered = false;
+
+  void _checkAutoFadeOut(Duration pos) {
+    if (_transitionMode == 'Gapless' || _fadeSeconds <= 0) return;
+    if (!_player.playing || _repeat == RepeatKind.one) return;
+    if (_index < 0 || _index + 1 >= _songs.length) return;
+    final dur = _player.duration;
+    if (dur == null || dur.inSeconds < _fadeSeconds + 4) return;
+    final remMs = dur.inMilliseconds - pos.inMilliseconds;
+    final fadeMs = _fadeSeconds * 1000;
+    if (remMs > fadeMs) {
+      _outroFadeTriggered = false;
+      return;
+    }
+    if (remMs > 350) {
+      final vol = (remMs / fadeMs).clamp(0.08, 1.0);
+      _player.setVolume(vol);
+    } else if (!_outroFadeTriggered) {
+      _outroFadeTriggered = true;
+      unawaited(skipToNext());
+    }
+  }
+
   void _runFadeIn() {
     _fadeTimer?.cancel();
-    final steps = (_fadeSeconds * 15).clamp(8, 90);
+    _outroFadeTriggered = false;
+    final fadeMs = (_fadeSeconds * 1000).clamp(600, 12000);
+    const stepMs = 50;
+    final steps = (fadeMs / stepMs).round().clamp(10, 240);
     var step = 0;
-    _fadeTimer = Timer.periodic(const Duration(milliseconds: 66), (t) {
+    _fadeTimer = Timer.periodic(const Duration(milliseconds: stepMs), (t) {
       step++;
-      final vol = (step / steps).clamp(0.05, 1.0);
+      final p = (step / steps).clamp(0.0, 1.0);
+      // Equal-power sine curve for silky musical fade-in
+      final vol = math.sin(p * math.pi * 0.5).clamp(0.05, 1.0);
       _player.setVolume(vol);
       if (step >= steps) t.cancel();
     });
   }
 
   Future<void> _handleTrackCompleted() async {
+    if (_outroFadeTriggered) return;
     if (_sleepAfterTrack) {
       _sleepAfterTrack = false;
       _sleepUntil = null;
@@ -1066,8 +1106,70 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
 
   Future<void> stopAudioVisualizer() async {}
 
-  @override
-  Future<void> play() async {
+  /// Hydrates the last-played track/queue from Cadenza Connect on cold startup (without auto-playing)
+  /// so both Mobile and Desktop start on the same synced last-played song.
+  void hydrateLastPlayed(SongItem song, List<SongItem> queue, int index, int positionMs) {
+    if (_player.playing || _player.processingState != ProcessingState.idle) return;
+    if (currentSong?.id == song.id) return;
+    final list = queue.isNotEmpty ? List<SongItem>.from(queue) : <SongItem>[song];
+    final safeIdx = index.clamp(0, list.length - 1);
+    _songs = list;
+    _index = safeIdx;
+    _pendingRestorePos = Duration(milliseconds: positionMs.clamp(0, 99999999));
+    _pendingRestoreSongId = list[safeIdx].id;
+    mediaItem.add(_toMediaItem(list[safeIdx]));
+    _stateController.add(null);
+    unawaited(_persistSessionNow());
+  }
+
+  /// Keeps Android's media notification & floating island / Magic Capsule alive while acting as a remote device.
+  void syncRemoteNotification({
+    required SongItem song,
+    required bool playing,
+    required int positionMs,
+    required String deviceName,
+  }) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final songChanged = _lastRemoteNotifSongId != song.id;
+    final playChanged = _lastRemoteNotifPlaying != playing;
+    if (!songChanged && !playChanged && (now - _lastRemoteNotifMs) < 1200) return;
+    _lastRemoteNotifSongId = song.id;
+    _lastRemoteNotifPlaying = playing;
+    _lastRemoteNotifMs = now;
+    if (songChanged) {
+      mediaItem.add(MediaItem(
+        id: song.id,
+        title: song.title,
+        artist: song.artist,
+        album: 'Playing on $deviceName',
+        duration: song.durationSecs != null ? Duration(seconds: song.durationSecs!) : null,
+        artUri: song.thumbnail.isNotEmpty ? Uri.tryParse(song.thumbnail) : null,
+      ));
+    }
+    playbackState.add(
+      playbackState.value.copyWith(
+        controls: [
+          MediaControl.skipToPrevious,
+          playing ? MediaControl.pause : MediaControl.play,
+          MediaControl.skipToNext,
+        ],
+        systemActions: const {
+          MediaAction.seek,
+          MediaAction.seekForward,
+          MediaAction.seekBackward,
+        },
+        androidCompactActionIndices: const [0, 1, 2],
+        processingState: AudioProcessingState.ready,
+        playing: playing,
+        updatePosition: Duration(milliseconds: positionMs.clamp(0, 99999999)),
+        bufferedPosition: Duration(milliseconds: positionMs.clamp(0, 99999999)),
+        speed: playing ? 1.0 : 0.0,
+        queueIndex: _index >= 0 ? _index : 0,
+      ),
+    );
+  }
+
+  Future<void> playLocal() async {
     // If restored from saved session while idle (never loaded yet), resolve & play now
     if (_player.processingState == ProcessingState.idle && currentSong != null) {
       await _loadAndPlay(currentSong!);
@@ -1082,14 +1184,12 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     }
   }
 
-  @override
-  Future<void> pause() async {
+  Future<void> pauseLocal() async {
     await _player.pause();
     unawaited(_persistSessionNow());
   }
 
-  @override
-  Future<void> seek(Duration position) async {
+  Future<void> seekLocal(Duration position) async {
     if (_player.processingState == ProcessingState.idle && currentSong != null) {
       _pendingRestorePos = position;
       _pendingRestoreSongId = currentSong!.id;
@@ -1101,18 +1201,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     unawaited(_persistSessionNow());
   }
 
-  @override
-  Future<void> stop() async {
-    _fadeTimer?.cancel();
-    _eightDTimer?.cancel();
-    _persistTimer?.cancel();
-    await _persistSessionNow();
-    await _player.stop();
-    await super.stop();
-  }
-
-  @override
-  Future<void> skipToNext() async {
+  Future<void> skipToNextLocal() async {
     if (_songs.isEmpty) return;
     int nextIdx;
     if (_shuffle && _songs.length > 1) {
@@ -1127,8 +1216,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     await jumpToIndex(nextIdx);
   }
 
-  @override
-  Future<void> skipToPrevious() async {
+  Future<void> skipToPreviousLocal() async {
     if (_songs.isEmpty) return;
     if (_player.position.inSeconds > 3) {
       await _player.seek(Duration.zero);
@@ -1143,6 +1231,61 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     }
   }
 
+  @override
+  Future<void> play() async {
+    if (isRemoteActive?.call() == true && onRemoteMediaAction != null) {
+      await onRemoteMediaAction!('play');
+      return;
+    }
+    await playLocal();
+  }
+
+  @override
+  Future<void> pause() async {
+    if (isRemoteActive?.call() == true && onRemoteMediaAction != null) {
+      await onRemoteMediaAction!('pause');
+      return;
+    }
+    await pauseLocal();
+  }
+
+  @override
+  Future<void> seek(Duration position) async {
+    if (isRemoteActive?.call() == true && onRemoteMediaAction != null) {
+      await onRemoteMediaAction!('seek', positionMs: position.inMilliseconds);
+      return;
+    }
+    await seekLocal(position);
+  }
+
+  @override
+  Future<void> stop() async {
+    _fadeTimer?.cancel();
+    _eightDTimer?.cancel();
+    _persistTimer?.cancel();
+    await _persistSessionNow();
+    await _player.stop();
+    await super.stop();
+  }
+
+  @override
+  Future<void> skipToNext() async {
+    if (isRemoteActive?.call() == true && onRemoteMediaAction != null) {
+      await onRemoteMediaAction!('next');
+      return;
+    }
+    await skipToNextLocal();
+  }
+
+  @override
+  Future<void> skipToPrevious() async {
+    if (isRemoteActive?.call() == true && onRemoteMediaAction != null) {
+      await onRemoteMediaAction!('prev');
+      return;
+    }
+    await skipToPreviousLocal();
+  }
+
   MediaItem _toMediaItem(SongItem s) => MediaItem(
         id: s.id,
         title: s.title,
@@ -1153,6 +1296,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
       );
 
   void _broadcastState(PlaybackEvent event) {
+    if (isRemoteActive?.call() == true) return;
     final playing = _player.playing;
     playbackState.add(
       playbackState.value.copyWith(

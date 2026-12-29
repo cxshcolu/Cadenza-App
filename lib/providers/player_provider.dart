@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:just_audio/just_audio.dart';
 import '../models/song.dart';
@@ -92,33 +93,41 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
 
   final CadenzaPlayerState initialState;
 
+  bool _isRemoteSafe() {
+    try {
+      return ref.read(connectProvider).isPlayingRemotely;
+    } catch (_) {
+      return false;
+    }
+  }
+
   @override
   CadenzaPlayerState build() {
     final h = cadenzaAudioHandler;
     _subs.add(h.playingStream.listen((p) {
-      if (ref.read(connectProvider).isPlayingRemotely) return;
+      if (_isRemoteSafe()) return;
       state = state.copyWith(playing: p);
     }));
     _subs.add(h.processingStateStream.listen((st) {
-      if (ref.read(connectProvider).isPlayingRemotely) return;
+      if (_isRemoteSafe()) return;
       final buf = st == ProcessingState.loading || st == ProcessingState.buffering;
       state = state.copyWith(buffering: buf);
     }));
     _subs.add(h.positionStream.listen((pos) {
-      if (ref.read(connectProvider).isPlayingRemotely) return;
+      if (_isRemoteSafe()) return;
       final eff = (pos == Duration.zero && h.effectivePosition > Duration.zero)
           ? h.effectivePosition
           : pos;
       state = state.copyWith(position: eff);
     }));
     _subs.add(h.durationStream.listen((dur) {
-      if (ref.read(connectProvider).isPlayingRemotely) return;
+      if (_isRemoteSafe()) return;
       if (dur != null) {
         state = state.copyWith(duration: dur);
       }
     }));
     _subs.add(h.onMetaChanged.listen((_) {
-      if (ref.read(connectProvider).isPlayingRemotely) return;
+      if (_isRemoteSafe()) return;
       final dur = h.player.duration ??
           (h.currentSong?.durationSecs != null
               ? Duration(seconds: h.currentSong!.durationSecs!)
@@ -170,15 +179,20 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
   void syncFromRemote(LiveSessionState remote, {int? serverNowMs, int? overridePositionMs}) {
     final s = remote.song;
     if (s == null) return;
-    final dur = s.durationSecs != null && s.durationSecs! > 0
-        ? Duration(seconds: s.durationSecs!)
-        : (state.current?.id == s.id ? state.duration : const Duration(minutes: 3));
+    final sameSong = state.current != null && state.current!.id == s.id;
+    final keepSong = sameSong ? state.current! : s;
+    final dur = keepSong.durationSecs != null && keepSong.durationSecs! > 0
+        ? Duration(seconds: keepSong.durationSecs!)
+        : (sameSong ? state.duration : const Duration(minutes: 3));
     final rawMs = overridePositionMs ??
         (serverNowMs != null ? remote.livePositionMsAt(serverNowMs) : remote.livePositionMs);
     final pos = Duration(milliseconds: rawMs.clamp(0, dur.inMilliseconds > 0 ? dur.inMilliseconds : 99999999));
+    final sameQueue = sameSong &&
+        state.queue.length == (remote.queue.isNotEmpty ? remote.queue.length : 1) &&
+        state.index == remote.queueIndex.clamp(0, (remote.queue.isNotEmpty ? remote.queue.length : 1) - 1);
     state = state.copyWith(
-      current: s,
-      queue: remote.queue.isNotEmpty ? remote.queue : [s],
+      current: keepSong,
+      queue: sameQueue ? state.queue : (remote.queue.isNotEmpty ? remote.queue : [keepSong]),
       index: remote.queueIndex.clamp(0, (remote.queue.isNotEmpty ? remote.queue.length : 1) - 1),
       playing: remote.isPlaying,
       buffering: false,
@@ -188,17 +202,24 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
   }
 
   Future<void> playList(List<SongItem> songs, int startIndex) async {
-    final connect = ref.read(connectProvider);
-    if (connect.isPlayingRemotely) {
-      await ref.read(connectProvider.notifier).sendRemotePlayList(songs, startIndex);
-      return;
+    try {
+      final connect = ref.read(connectProvider);
+      debugPrint('[cadenza-play] playList count=${songs.length} idx=$startIndex remote=${connect.isPlayingRemotely} remotePlaying=${connect.remoteSession?.isPlaying}');
+      if (connect.isPlayingRemotely && (connect.remoteSession?.isPlaying == true)) {
+        await ref.read(connectProvider.notifier).sendRemotePlayList(songs, startIndex);
+        return;
+      }
+      if (connect.remoteSession != null) {
+        ref.read(connectProvider.notifier).claimLocalPlayback();
+      }
+    } catch (e) {
+      debugPrint('[cadenza-play] connect check err: $e');
     }
     await cadenzaAudioHandler.playSongs(songs, startIndex);
   }
 
   Future<void> jumpTo(int index) async {
-    final connect = ref.read(connectProvider);
-    if (connect.isPlayingRemotely) {
+    if (_isRemoteSafe()) {
       await ref.read(connectProvider.notifier).sendRemoteCommand('jump', queueIndex: index);
       return;
     }
@@ -206,9 +227,8 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
   }
 
   Future<void> togglePlay() async {
-    final connect = ref.read(connectProvider);
-    if (connect.isPlayingRemotely) {
-      final isPlaying = connect.remoteSession?.isPlaying ?? state.playing;
+    if (_isRemoteSafe()) {
+      final isPlaying = ref.read(connectProvider).remoteSession?.isPlaying ?? state.playing;
       await ref.read(connectProvider.notifier).sendRemoteCommand(isPlaying ? 'pause' : 'play');
       return;
     }
@@ -220,7 +240,7 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
   }
 
   Future<void> next() async {
-    if (ref.read(connectProvider).isPlayingRemotely) {
+    if (_isRemoteSafe()) {
       await ref.read(connectProvider.notifier).sendRemoteCommand('next');
       return;
     }
@@ -228,7 +248,7 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
   }
 
   Future<void> previous() async {
-    if (ref.read(connectProvider).isPlayingRemotely) {
+    if (_isRemoteSafe()) {
       await ref.read(connectProvider.notifier).sendRemoteCommand('prev');
       return;
     }
@@ -236,7 +256,7 @@ class PlayerController extends Notifier<CadenzaPlayerState> {
   }
 
   Future<void> seek(Duration pos) async {
-    if (ref.read(connectProvider).isPlayingRemotely) {
+    if (_isRemoteSafe()) {
       await ref.read(connectProvider.notifier).sendRemoteCommand('seek', positionMs: pos.inMilliseconds);
       return;
     }

@@ -352,10 +352,10 @@ class AccountController extends Notifier<AccountState> {
 <div style="text-align:center;max-width:320px">
 <h2 style="margin:0 0 8px">Signed in to Cadenza</h2>
 <p style="color:#9aa3b2;font-size:14px;margin:0 0 22px">Returning you to the app…</p>
-<a id="openBtn" href="intent://callback?done=1#Intent;scheme=cadenza;package=com.cxshcolu.cadenza_mobile;end" style="display:inline-block;background:#fff;color:#000;font-weight:800;text-decoration:none;padding:12px 24px;border-radius:12px">Return to Cadenza</a>
+<a id="openBtn" href="cadenza://callback?done=1" style="display:inline-block;background:#fff;color:#000;font-weight:800;text-decoration:none;padding:12px 24px;border-radius:12px">Return to Cadenza</a>
 </div>
 <script>
-setTimeout(function(){ window.location.href = "intent://callback?done=1#Intent;scheme=cadenza;package=com.cxshcolu.cadenza_mobile;end"; }, 120);
+setTimeout(function(){ window.location.replace("cadenza://callback?done=1"); }, 120);
 </script></body></html>''');
         await res.close();
         Future<void>.delayed(const Duration(seconds: 2), () {

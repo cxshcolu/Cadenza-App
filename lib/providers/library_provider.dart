@@ -158,17 +158,23 @@ class LibraryController extends Notifier<LibraryState> {
 
       final results = await Future.wait([
         cloud.fetchCloudLiked(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey),
-        cloud.fetchCloudPlaylists(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey),
+        cloud.fetchCloudPlaylistsState(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey),
         cloud.fetchCloudHistory(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey),
       ]);
 
       final cloudLiked = results[0] as List<SongItem>;
-      final cloudPlaylists = results[1] as List<UserPlaylist>;
+      final cloudPlState = results[1] as ({List<UserPlaylist> active, Set<String> deletedIds});
+      final cloudPlaylists = cloudPlState.active;
+      final deletedPlaylistIds = cloudPlState.deletedIds;
       final cloudHistory = results[2] as List<({SongItem song, int playedAt, int durationSecs})>;
-      final cloudIds = cloudPlaylists.map((p) => p.id).toSet();
+      final allCloudIds = <String>{...cloudPlaylists.map((p) => p.id), ...deletedPlaylistIds};
 
       for (final s in cloudLiked) {
         await db.upsertLikedLocal(s);
+      }
+      // Remove any playlists soft-deleted in the cloud so they stay deleted across devices & re-logins
+      for (final delId in deletedPlaylistIds) {
+        await db.deletePlaylist(delId);
       }
       for (final pl in cloudPlaylists) {
         await db.upsertCloudPlaylistLocal(
@@ -207,7 +213,7 @@ class LibraryController extends Notifier<LibraryState> {
 
       if (pushLocalMissing) {
         for (final localPl in state.playlists) {
-          if (!cloudIds.contains(localPl.id)) {
+          if (!allCloudIds.contains(localPl.id)) {
             await cloud.upsertCloudPlaylist(
               userid: cid,
               playlist: localPl,
@@ -333,7 +339,7 @@ class LibraryController extends Notifier<LibraryState> {
     await reload();
     final acc = ref.read(accountProvider);
     if (acc.activeCadenzaId.startsWith('CD-')) {
-      ref.read(cloudSyncProvider).deleteCloudPlaylist(
+      await ref.read(cloudSyncProvider).deleteCloudPlaylist(
             userid: acc.activeCadenzaId,
             playlistId: id,
             customUrl: acc.supabaseUrl,

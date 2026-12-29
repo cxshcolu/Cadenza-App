@@ -26,39 +26,67 @@ class CloudSyncService {
 
   // --- Cloud Playlists (`user_playlists`) ---
 
-  Future<List<UserPlaylist>> fetchCloudPlaylists({
+  /// Fetches all cloud playlists for [userid], separating active playlists from soft-deleted IDs
+  /// so deleted playlists are removed locally and never resurrected on re-login.
+  Future<({List<UserPlaylist> active, Set<String> deletedIds})> fetchCloudPlaylistsState({
     required String userid,
     String? customUrl,
     String? customAnonKey,
   }) async {
     final url = _url(customUrl);
     final key = _key(customAnonKey);
-    if (url.isEmpty || key.isEmpty || !userid.startsWith('CD-')) return const [];
+    if (url.isEmpty || key.isEmpty || !userid.startsWith('CD-')) {
+      return (active: const <UserPlaylist>[], deletedIds: const <String>{});
+    }
     try {
       final uri = Uri.parse('$url/rest/v1/user_playlists').replace(queryParameters: {
         'userid': 'eq.$userid',
-        'deleted_at': 'is.null',
         'select': 'id,userid,name,description,is_pinned,cover,songs_json,deleted_at',
       });
       final resp = await _http.get(uri, headers: _headers(key)).timeout(const Duration(seconds: 12));
-      if (resp.statusCode < 200 || resp.statusCode >= 300) return const [];
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        return (active: const <UserPlaylist>[], deletedIds: const <String>{});
+      }
       final rows = jsonDecode(resp.body) as List<dynamic>;
-      return rows.whereType<Map<String, dynamic>>().map((r) {
+      final active = <UserPlaylist>[];
+      final deletedIds = <String>{};
+      for (final r in rows.whereType<Map<String, dynamic>>()) {
+        final id = (r['id'] ?? '').toString();
+        if (id.isEmpty) continue;
+        final del = r['deleted_at']?.toString().trim() ?? '';
+        if (del.isNotEmpty) {
+          deletedIds.add(id);
+          continue;
+        }
         final rawSongs = (r['songs_json'] as List<dynamic>?) ?? const [];
         final songs = rawSongs.whereType<Map<String, dynamic>>().map(_parseDesktopOrMobileSong).toList();
-        return UserPlaylist(
-          id: (r['id'] ?? '').toString(),
+        active.add(UserPlaylist(
+          id: id,
           name: (r['name'] ?? 'Playlist').toString(),
           description: r['description']?.toString(),
           coverPath: r['cover']?.toString(),
           isPinned: r['is_pinned'] == true,
           songs: songs,
           createdAt: DateTime.now().millisecondsSinceEpoch,
-        );
-      }).where((p) => p.id.isNotEmpty).toList();
+        ));
+      }
+      return (active: active, deletedIds: deletedIds);
     } catch (_) {
-      return const [];
+      return (active: const <UserPlaylist>[], deletedIds: const <String>{});
     }
+  }
+
+  Future<List<UserPlaylist>> fetchCloudPlaylists({
+    required String userid,
+    String? customUrl,
+    String? customAnonKey,
+  }) async {
+    final res = await fetchCloudPlaylistsState(
+      userid: userid,
+      customUrl: customUrl,
+      customAnonKey: customAnonKey,
+    );
+    return res.active;
   }
 
   Future<void> upsertCloudPlaylist({
@@ -107,13 +135,18 @@ class CloudSyncService {
         'id': 'eq.$playlistId',
         'userid': 'eq.$userid',
       });
-      await _http
+      final resp = await _http
           .patch(
             uri,
-            headers: _headers(key, json: true),
+            headers: _headers(key, json: true, prefer: 'return=minimal'),
             body: jsonEncode({'deleted_at': DateTime.now().toUtc().toIso8601String()}),
           )
           .timeout(const Duration(seconds: 10));
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        await _http
+            .delete(uri, headers: _headers(key, prefer: 'return=minimal'))
+            .timeout(const Duration(seconds: 10));
+      }
     } catch (_) {}
   }
 

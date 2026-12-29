@@ -91,7 +91,7 @@ class StatsScreen extends ConsumerWidget {
           padding: EdgeInsets.zero,
           mainAxisSpacing: 10,
           crossAxisSpacing: 10,
-          childAspectRatio: 1.48,
+          childAspectRatio: 1.32,
           children: [
             _kpiCard('TOTAL PLAYS', '${stats.totalPlays}', monthStr, Icons.play_arrow_rounded),
             _kpiCard('TIME LISTENED', timeLabel, 'Active playback', Icons.schedule_rounded),
@@ -305,7 +305,7 @@ class StatsScreen extends ConsumerWidget {
   Widget _kpiCard(String label, String value, String sub, IconData icon) {
     return GlassSurface(
       borderRadius: 18,
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.all(13),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -313,10 +313,15 @@ class StatsScreen extends ConsumerWidget {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                label,
-                style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, letterSpacing: 0.6, color: CadenzaColors.textSecondary),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, letterSpacing: 0.6, color: CadenzaColors.textSecondary),
+                ),
               ),
+              const SizedBox(width: 6),
               Container(
                 width: 24,
                 height: 24,
@@ -328,11 +333,23 @@ class StatsScreen extends ConsumerWidget {
               ),
             ],
           ),
-          Text(
-            value,
-            style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w900, color: CadenzaColors.text, letterSpacing: -0.6),
+          Flexible(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Text(
+                value,
+                maxLines: 1,
+                style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w900, color: CadenzaColors.text, letterSpacing: -0.6),
+              ),
+            ),
           ),
-          Text(sub, style: const TextStyle(fontSize: 11, color: CadenzaColors.textSecondary)),
+          Text(
+            sub,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 11, color: CadenzaColors.textSecondary),
+          ),
         ],
       ),
     );

@@ -583,14 +583,27 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
         ),
         const SizedBox(height: 20),
 
-        _hubSectionTitle('APPEARANCE & PLAYER'),
+        _hubSectionTitle('AUDIO & PLAYBACK'),
+        GlassSurface(
+          borderRadius: 22,
+          child: Column(
+            children: [
+              _hubItem(Icons.volume_up_rounded, 'Sound Deck', 'Equalizer, FLAC, Speed, Reverb & Transition', () => _openSub(2, 0), tint: CadenzaColors.cyan),
+              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
+              _hubItem(Icons.play_arrow_rounded, 'Playback', ref.watch(audioLabProvider).transitionMode, () => _openSub(2, 1), tint: const Color(0xFF38BDF8)),
+              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
+              _hubItem(Icons.chat_bubble_outline_rounded, 'Now playing', prefs.edgeToEdgePlayer ? 'Edge to edge' : 'Studio Square', () => _openSub(1, 1), tint: const Color(0xFFA78BFA)),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+
+        _hubSectionTitle('APPEARANCE & PERFORMANCE'),
         GlassSurface(
           borderRadius: 22,
           child: Column(
             children: [
               _hubItem(Icons.auto_awesome_rounded, 'Customisation', 'Theme, Liquid Glass & wallpaper', () => _openSub(1, 0), tint: theme.accent),
-              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
-              _hubItem(Icons.chat_bubble_outline_rounded, 'Now playing', prefs.edgeToEdgePlayer ? 'Edge to edge' : 'Studio Square', () => _openSub(1, 1), tint: const Color(0xFFA78BFA)),
               const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
               _hubItem(
                 Icons.speed_rounded,
@@ -608,33 +621,29 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
         ),
         const SizedBox(height: 20),
 
-        _hubSectionTitle('AUDIO'),
+        _hubSectionTitle('INTEGRATIONS & LIBRARY'),
         GlassSurface(
           borderRadius: 22,
           child: Column(
             children: [
-              _hubItem(Icons.volume_up_rounded, 'Sound Deck', 'Equalizer, Reverb, Speed & 8D', () => _openSub(2, 0), tint: CadenzaColors.cyan),
+              _hubItem(Icons.hub_outlined, 'Integrations', discord.hubSubtitle, () => _openSub(0, 1), tint: const Color(0xFF818CF8)),
               const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
-              _hubItem(Icons.play_arrow_rounded, 'Playback', ref.watch(audioLabProvider).transitionMode, () => _openSub(2, 1), tint: const Color(0xFF38BDF8)),
+              _hubItem(Icons.folder_open_rounded, 'Local music', '${ref.watch(localMusicProvider).length} device tracks', () => _openSub(3, 0), tint: CadenzaColors.emerald),
+              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
+              _hubItem(Icons.sd_storage_outlined, 'Storage & Telemetry', '${ref.watch(libraryProvider).downloads.length} offline tracks', () => _openSub(3, 1), tint: const Color(0xFFFB7185)),
             ],
           ),
         ),
         const SizedBox(height: 20),
 
-        _hubSectionTitle('GENERAL & INTEGRATIONS'),
+        _hubSectionTitle('SYSTEM'),
         GlassSurface(
           borderRadius: 22,
           child: Column(
             children: [
               _hubItem(Icons.tune_rounded, 'App behaviour', 'Explicit filter, Data saver & Language', () => _openSub(0, 2), tint: const Color(0xFFF59E0B)),
               const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
-              _hubItem(Icons.hub_outlined, 'Integrations', discord.hubSubtitle, () => _openSub(0, 1), tint: const Color(0xFF818CF8)),
-              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
               _hubItem(Icons.settings_outlined, 'Advanced', 'Updates, patch notes & downgrade', () => _openSub(0, 3), tint: const Color(0xFF94A3B8)),
-              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
-              _hubItem(Icons.folder_open_rounded, 'Local music', '${ref.watch(localMusicProvider).length} device tracks', () => _openSub(3, 0), tint: CadenzaColors.emerald),
-              const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
-              _hubItem(Icons.sd_storage_outlined, 'Storage & Telemetry', '${ref.watch(libraryProvider).downloads.length} offline tracks', () => _openSub(3, 1), tint: const Color(0xFFFB7185)),
             ],
           ),
         ),
@@ -2699,33 +2708,44 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
         ),
       ),
       const SizedBox(height: 14),
+      _sectionHeader('RELATED'),
       GlassSurface(
         borderRadius: 20,
-        padding: const EdgeInsets.all(16),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text('Transition', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final t in const ['Smooth Fade', 'Gapless', 'Crossfade'])
-                  _optionPill(t, lab.transitionMode == t, () => labCtrl.setTransition(mode: t)),
-              ],
+            _hubItem(
+              Icons.compare_arrows_rounded,
+              'Transition',
+              lab.transitionMode == 'Gapless' ? 'Gapless · Open in Sound Deck' : '${lab.transitionMode} · ${lab.fadeSeconds}s',
+              () {
+                _openSub(2, 0);
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  _audioLabKey.currentState?.openPage(AudioLabPage.transition);
+                });
+              },
+              tint: theme.accent,
             ),
-            if (lab.transitionMode != 'Gapless') ...[
-              const SizedBox(height: 12),
-              _sliderRow(
-                'Fade Duration',
-                '${lab.fadeSeconds}s',
-                lab.fadeSeconds.toDouble(),
-                1,
-                12,
-                (v) => labCtrl.setTransition(fadeSeconds: v.round()),
-              ),
-            ],
+            const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
+            _hubItem(
+              Icons.auto_awesome_rounded,
+              'Audio Quality',
+              '${lab.audioQuality} · Open in Sound Deck',
+              () {
+                _openSub(2, 0);
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  _audioLabKey.currentState?.openPage(AudioLabPage.quality);
+                });
+              },
+              tint: CadenzaColors.cyan,
+            ),
+            const Divider(height: 1, indent: 68, color: Color(0x14FFFFFF)),
+            _hubItem(
+              Icons.chat_bubble_outline_rounded,
+              'Now playing',
+              'Lyrics, cover layout & visualizer',
+              () => _openSub(1, 1),
+              tint: const Color(0xFFA78BFA),
+            ),
           ],
         ),
       ),

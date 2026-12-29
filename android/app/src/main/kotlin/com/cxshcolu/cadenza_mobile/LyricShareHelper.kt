@@ -1,6 +1,7 @@
 package com.cxshcolu.cadenza_mobile
 
 import android.app.Activity
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -139,16 +140,23 @@ class LyricShareHelper(
         return try {
             when (target) {
                 "instagram_story" -> {
-                    val intent = Intent("com.instagram.share.ADD_TO_STORY").apply {
-                        setDataAndType(uri, mime)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        putExtra("source_application", activity.packageName)
-                    }
+                    // Use Instagram's direct Story Share handler via ACTION_SEND (works without a Meta App ID,
+                    // avoiding Instagram's "Something went wrong" rejection on ADD_TO_STORY!)
                     activity.grantUriPermission("com.instagram.android", uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    if (intent.resolveActivity(activity.packageManager) != null) {
-                        activity.startActivity(intent)
+                    val storyIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = mime
+                        setClassName(
+                            "com.instagram.android",
+                            "com.instagram.share.handleractivity.StoryShareHandlerActivity"
+                        )
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        clipData = ClipData.newRawUri("", uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    try {
+                        activity.startActivity(storyIntent)
                         true
-                    } else {
+                    } catch (_: Throwable) {
                         shareViaPackage(uri, mime, "com.instagram.android")
                     }
                 }
@@ -156,6 +164,7 @@ class LyricShareHelper(
                 "facebook_story" -> {
                     val intent = Intent("com.facebook.stories.ADD_TO_STORY").apply {
                         setDataAndType(uri, mime)
+                        clipData = ClipData.newRawUri("", uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         putExtra("com.facebook.platform.extra.APPLICATION_ID", activity.packageName)
                     }
@@ -189,6 +198,7 @@ class LyricShareHelper(
                     val intent = Intent(Intent.ACTION_SEND).apply {
                         type = mime
                         putExtra(Intent.EXTRA_STREAM, uri)
+                        clipData = ClipData.newRawUri("", uri)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                     activity.startActivity(Intent.createChooser(intent, "Share Cadenza Lyrics"))
@@ -205,6 +215,7 @@ class LyricShareHelper(
             type = mime
             setPackage(pkg)
             putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri("", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         activity.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -215,6 +226,7 @@ class LyricShareHelper(
             val fallback = Intent(Intent.ACTION_SEND).apply {
                 type = mime
                 putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri("", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             activity.startActivity(Intent.createChooser(fallback, "Share Cadenza Lyrics"))
@@ -377,6 +389,186 @@ class LyricShareHelper(
         }
     }
 
+    private data class EncodedAudioPacket(val data: ByteArray, val ptsUs: Long, val flags: Int)
+
+    /// Decodes ANY audio format (FLAC, Opus/WebM, Vorbis, MP3, AAC) for the slice [startUs..endUs]
+    /// and encodes it to clean AAC-LC (audio/mp4a-latm) so MP4 muxing & Instagram Stories ALWAYS have audio!
+    private fun transcodeAudioSliceToAac(
+        ex: MediaExtractor,
+        srcFormat: MediaFormat,
+        startUs: Long,
+        endUs: Long
+    ): Pair<MediaFormat, List<EncodedAudioPacket>>? {
+        val srcMime = srcFormat.getString(MediaFormat.KEY_MIME) ?: return null
+        var decoder: MediaCodec? = null
+        var encoder: MediaCodec? = null
+        try {
+            var sampleRate = if (srcFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                srcFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else 44100
+            var channels = if (srcFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                srcFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            } else 2
+
+            decoder = MediaCodec.createDecoderByType(srcMime)
+            decoder.configure(srcFormat, null, null, 0)
+            decoder.start()
+
+            val encFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 256 * 1024)
+            }
+            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            encoder.start()
+
+            ex.seekTo(max(0L, startUs - 500_000L), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+
+            val decInfo = MediaCodec.BufferInfo()
+            val encInfo = MediaCodec.BufferInfo()
+            var decInputDone = false
+            var decOutputDone = false
+            var encInputDone = false
+            var encOutputDone = false
+            var outFormat: MediaFormat? = null
+            val packets = ArrayList<EncodedAudioPacket>(512)
+            var lastPtsUs = -1L
+            var totalPcmSamplesEncoded = 0L
+
+            fun feedPcmToEncoder(pcm: ByteArray, offset: Int, len: Int, eos: Boolean) {
+                var pos = offset
+                val end = offset + len
+                while (pos < end || (eos && !encInputDone)) {
+                    val inIdx = encoder!!.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val inBuf = encoder!!.getInputBuffer(inIdx) ?: break
+                        inBuf.clear()
+                        val chunk = min(inBuf.remaining(), end - pos)
+                        if (chunk > 0) {
+                            inBuf.put(pcm, pos, chunk)
+                            val ptsUs = (totalPcmSamplesEncoded * 1_000_000L) / sampleRate.toLong()
+                            totalPcmSamplesEncoded += (chunk / (2 * channels)).toLong()
+                            val flags = if (eos && pos + chunk >= end) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
+                            encoder!!.queueInputBuffer(inIdx, 0, chunk, ptsUs, flags)
+                            if (flags != 0) encInputDone = true
+                            pos += chunk
+                        } else if (eos && !encInputDone) {
+                            val ptsUs = (totalPcmSamplesEncoded * 1_000_000L) / sampleRate.toLong()
+                            encoder!!.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            encInputDone = true
+                        }
+                    }
+                    // Drain any ready AAC packets
+                    while (true) {
+                        val outIdx = encoder!!.dequeueOutputBuffer(encInfo, 0)
+                        if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            outFormat = encoder!!.outputFormat
+                        } else if (outIdx >= 0) {
+                            val outBuf = encoder!!.getOutputBuffer(outIdx)
+                            if (outBuf != null && encInfo.size > 0 && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                val bytes = ByteArray(encInfo.size)
+                                outBuf.position(encInfo.offset)
+                                outBuf.limit(encInfo.offset + encInfo.size)
+                                outBuf.get(bytes)
+                                var pts = encInfo.presentationTimeUs
+                                if (pts <= lastPtsUs) pts = lastPtsUs + 1L
+                                lastPtsUs = pts
+                                packets.add(EncodedAudioPacket(bytes, pts, encInfo.flags))
+                            }
+                            encoder!!.releaseOutputBuffer(outIdx, false)
+                            if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                encOutputDone = true
+                                break
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+
+            while (!decOutputDone) {
+                if (!decInputDone) {
+                    val inIdx = decoder.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val inBuf = decoder.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sz = ex.readSampleData(inBuf, 0)
+                            val sampleUs = ex.sampleTime
+                            if (sz < 0 || sampleUs < 0L || sampleUs > endUs + 250_000L) {
+                                decoder.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                decInputDone = true
+                            } else {
+                                decoder.queueInputBuffer(inIdx, 0, sz, sampleUs, 0)
+                                ex.advance()
+                            }
+                        }
+                    }
+                }
+                val outIdx = decoder.dequeueOutputBuffer(decInfo, 10_000)
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val nf = decoder.outputFormat
+                    if (nf.containsKey(MediaFormat.KEY_SAMPLE_RATE)) sampleRate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    if (nf.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = max(1, nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
+                } else if (outIdx >= 0) {
+                    val outBuf = decoder.getOutputBuffer(outIdx)
+                    val ptsUs = decInfo.presentationTimeUs
+                    if (outBuf != null && decInfo.size > 0 && ptsUs >= startUs && ptsUs <= endUs) {
+                        val pcm = ByteArray(decInfo.size)
+                        outBuf.position(decInfo.offset)
+                        outBuf.limit(decInfo.offset + decInfo.size)
+                        outBuf.get(pcm)
+                        feedPcmToEncoder(pcm, 0, pcm.size, false)
+                    }
+                    decoder.releaseOutputBuffer(outIdx, false)
+                    if ((decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0 || ptsUs > endUs) {
+                        decOutputDone = true
+                    }
+                }
+            }
+
+            // Signal EOS to AAC encoder and drain remaining packets
+            feedPcmToEncoder(ByteArray(0), 0, 0, true)
+            var drainTries = 0
+            while (!encOutputDone && drainTries < 200) {
+                drainTries++
+                val outIdx = encoder.dequeueOutputBuffer(encInfo, 10_000)
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    outFormat = encoder.outputFormat
+                } else if (outIdx >= 0) {
+                    val outBuf = encoder.getOutputBuffer(outIdx)
+                    if (outBuf != null && encInfo.size > 0 && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                        val bytes = ByteArray(encInfo.size)
+                        outBuf.position(encInfo.offset)
+                        outBuf.limit(encInfo.offset + encInfo.size)
+                        outBuf.get(bytes)
+                        var pts = encInfo.presentationTimeUs
+                        if (pts <= lastPtsUs) pts = lastPtsUs + 1L
+                        lastPtsUs = pts
+                        packets.add(EncodedAudioPacket(bytes, pts, encInfo.flags))
+                    }
+                    encoder.releaseOutputBuffer(outIdx, false)
+                    if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        encOutputDone = true
+                    }
+                } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    break
+                }
+            }
+            val fmt = outFormat ?: return null
+            if (packets.isEmpty()) return null
+            return Pair(fmt, packets)
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            try { decoder?.stop() } catch (_: Throwable) {}
+            try { decoder?.release() } catch (_: Throwable) {}
+            try { encoder?.stop() } catch (_: Throwable) {}
+            try { encoder?.release() } catch (_: Throwable) {}
+        }
+    }
+
     private fun exportKaraokeVideo(args: Map<*, *>): String {
         notifyProgress(0.02, "Preparing artwork & audio…")
         val width = (args["width"] as? Number)?.toInt() ?: 720
@@ -453,21 +645,22 @@ class LyricShareHelper(
 
         val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
-        // Probe optional audio source for direct muxing (download HTTP streams locally first so seekTo is 100% exact!)
+        // Probe audio source (supports AAC direct mux AND transcodes FLAC/Opus/WebM/Vorbis/MP3 to clean AAC-LC!)
         var audioExtractor: MediaExtractor? = null
         var audioSrcTrack = -1
         var audioFormat: MediaFormat? = null
+        var transcodedAudioPackets: List<EncodedAudioPacket>? = null
         var tempAudioFile: File? = null
         if (!audioSource.isNullOrBlank()) {
             try {
                 var localAudioPath: String? = null
                 if (audioSource.startsWith("http://") || audioSource.startsWith("https://")) {
                     notifyProgress(0.04, "Caching audio for exact sync…")
-                    val cachedTmp = File(exportDir, "audio_src_${audioSource.hashCode().toUInt()}.m4a")
+                    val cachedTmp = File(exportDir, "audio_src_${audioSource.hashCode().toUInt()}.aud")
                     if (!cachedTmp.exists() || cachedTmp.length() < 8000L) {
                         val conn = (URL(audioSource).openConnection() as HttpURLConnection).apply {
                             connectTimeout = 8000
-                            readTimeout = 15000
+                            readTimeout = 20000
                             setRequestProperty("User-Agent", "Cadenza")
                         }
                         conn.inputStream.use { inp ->
@@ -485,18 +678,34 @@ class LyricShareHelper(
                 if (localAudioPath != null) {
                     val ex = MediaExtractor()
                     ex.setDataSource(localAudioPath)
+                    var srcMime = ""
                     for (i in 0 until ex.trackCount) {
                         val fmt = ex.getTrackFormat(i)
                         val m = fmt.getString(MediaFormat.KEY_MIME) ?: ""
-                        if (m.startsWith("audio/mp4a") || m == "audio/mpeg") {
+                        if (m.startsWith("audio/")) {
                             audioSrcTrack = i
                             audioFormat = fmt
+                            srcMime = m
                             break
                         }
                     }
-                    if (audioSrcTrack >= 0) {
+                    if (audioSrcTrack >= 0 && audioFormat != null) {
                         ex.selectTrack(audioSrcTrack)
-                        audioExtractor = ex
+                        if (srcMime.startsWith("audio/mp4a")) {
+                            audioExtractor = ex
+                        } else {
+                            notifyProgress(0.05, "Encoding audio track…")
+                            val startUs = audioStartMs * 1000L
+                            val endUs = (audioStartMs + durationMs) * 1000L
+                            val res = transcodeAudioSliceToAac(ex, audioFormat!!, startUs, endUs)
+                            ex.release()
+                            if (res != null) {
+                                audioFormat = res.first
+                                transcodedAudioPackets = res.second
+                            } else {
+                                audioFormat = null
+                            }
+                        }
                     } else {
                         ex.release()
                     }
@@ -505,6 +714,7 @@ class LyricShareHelper(
                 try { audioExtractor?.release() } catch (_: Throwable) {}
                 audioExtractor = null
                 audioFormat = null
+                transcodedAudioPackets = null
             }
         }
 
@@ -525,9 +735,10 @@ class LyricShareHelper(
                 } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     if (!muxerStarted) {
                         videoTrack = muxer.addTrack(encoder.outputFormat)
-                        if (audioFormat != null) {
+                        val af = audioFormat
+                        if (af != null) {
                             try {
-                                audioTrack = muxer.addTrack(audioFormat)
+                                audioTrack = muxer.addTrack(af)
                             } catch (_: Throwable) {
                                 audioTrack = -1
                             }
@@ -601,7 +812,17 @@ class LyricShareHelper(
             notifyProgress(0.92, "Syncing audio track…")
 
             // Mux synced audio slice [audioStartMs..audioStartMs+durationMs] with exact millisecond alignment to video t=0
-            if (muxerStarted && audioTrack >= 0 && audioExtractor != null) {
+            if (muxerStarted && audioTrack >= 0 && transcodedAudioPackets != null) {
+                val aInfo = MediaCodec.BufferInfo()
+                for (pkt in transcodedAudioPackets!!) {
+                    val buf = ByteBuffer.wrap(pkt.data)
+                    aInfo.offset = 0
+                    aInfo.size = pkt.data.size
+                    aInfo.presentationTimeUs = pkt.ptsUs
+                    aInfo.flags = pkt.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM.inv()
+                    muxer.writeSampleData(audioTrack, buf, aInfo)
+                }
+            } else if (muxerStarted && audioTrack >= 0 && audioExtractor != null) {
                 val ex = audioExtractor
                 val startUs = audioStartMs * 1000L
                 val endUs = (audioStartMs + durationMs) * 1000L

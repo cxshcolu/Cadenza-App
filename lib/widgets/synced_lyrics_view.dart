@@ -769,7 +769,7 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     }
     if (old.position != widget.position) {
       final deltaMs = widget.position.inMilliseconds - _smoothPos.inMilliseconds;
-      final jumpedFar = deltaMs.abs() > 1400;
+      final jumpedFar = deltaMs.abs() > 1400 || deltaMs < -450;
       if (jumpedFar || !widget.playing) {
         _anchorPos = widget.position;
         _anchorTime = DateTime.now();
@@ -1219,6 +1219,11 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
       onTap: widget.lyrics.synced
           ? () {
               _userScrolledAt = DateTime.fromMillisecondsSinceEpoch(0);
+              setState(() {
+                _anchorPos = line.time;
+                _anchorTime = DateTime.now();
+                _smoothPos = line.time;
+              });
               widget.onSeek(line.time);
             }
           : null,

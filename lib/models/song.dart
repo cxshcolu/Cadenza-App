@@ -25,6 +25,18 @@ class SongItem {
 
   bool get isLocal => localPath != null && localPath!.isNotEmpty;
 
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is SongItem &&
+          other.id == id &&
+          other.title == title &&
+          other.artist == artist &&
+          other.localPath == localPath);
+
+  @override
+  int get hashCode => Object.hash(id, title, artist, localPath);
+
   String get formattedDuration {
     final s = durationSecs;
     if (s == null || s <= 0) return '';

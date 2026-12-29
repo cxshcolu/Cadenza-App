@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:flutter/services.dart';
+import '../models/song.dart';
 import '../providers/player_provider.dart';
 
 class WidgetSyncService {
@@ -49,6 +50,20 @@ class WidgetSyncService {
         'playing': cadenzaAudioHandler.player.playing,
         'codec': cadenzaAudioHandler.currentCodec ?? '',
         'coverUrl': song?.thumbnail ?? '',
+        'accentArgb': _accentArgb,
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> pushRemote({required SongItem song, required bool playing}) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _ch.invokeMethod('updateWidget', {
+        'title': song.title,
+        'artist': song.artist,
+        'playing': playing,
+        'codec': '',
+        'coverUrl': song.thumbnail,
         'accentArgb': _accentArgb,
       });
     } catch (_) {}

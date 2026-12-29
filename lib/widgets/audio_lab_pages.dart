@@ -21,8 +21,13 @@ enum AudioLabPage {
 
 class AudioLabSection extends ConsumerStatefulWidget {
   final VoidCallback onBackToSettings;
+  final AudioLabPage initialPage;
 
-  const AudioLabSection({super.key, required this.onBackToSettings});
+  const AudioLabSection({
+    super.key,
+    required this.onBackToSettings,
+    this.initialPage = AudioLabPage.hub,
+  });
 
   @override
   ConsumerState<AudioLabSection> createState() => AudioLabSectionState();
@@ -30,7 +35,7 @@ class AudioLabSection extends ConsumerStatefulWidget {
 
 class AudioLabSectionState extends ConsumerState<AudioLabSection>
     with SingleTickerProviderStateMixin {
-  AudioLabPage _page = AudioLabPage.hub;
+  late AudioLabPage _page;
   double _slideDir = 1.0;
   late final AnimationController _meterAnim;
   Timer? _vizTimer;
@@ -48,6 +53,8 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
     return false;
   }
 
+  void openPage(AudioLabPage target) => _goPage(target);
+
   void _goPage(AudioLabPage target) {
     setState(() {
       _slideDir = target == AudioLabPage.hub ? -1.0 : 1.0;
@@ -58,6 +65,7 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
   @override
   void initState() {
     super.initState();
+    _page = widget.initialPage;
     _meterAnim = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1000),
@@ -343,7 +351,14 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
                 children: [
                   Row(
                     children: [
-                      Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.white)),
+                      Flexible(
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.white),
+                        ),
+                      ),
                       if (active) ...[
                         const SizedBox(width: 6),
                         Container(
@@ -355,7 +370,7 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
                     ],
                   ),
                   const SizedBox(height: 2),
-                  Text(subtitle, style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+                  Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
                 ],
               ),
             ),

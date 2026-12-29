@@ -220,6 +220,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                           song: song,
                           enabled: true,
                           playing: isPlaying,
+                          preferTall: true,
                         ),
                     ],
                   ),
@@ -601,6 +602,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                           song: song,
                           enabled: true,
                           playing: isPlaying,
+                          preferTall: edgeToEdge,
                         ),
                     ],
                   ),
@@ -727,6 +729,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                                   song: song,
                                   enabled: true,
                                   playing: ref.watch(playerProvider.select((p) => p.playing)),
+                                  preferTall: false,
                                 ),
                             ],
                           ),
@@ -1864,14 +1867,40 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                   children: [
                     Icon(Icons.devices_rounded, color: accent, size: 22),
                     const SizedBox(width: 10),
-                    const Expanded(
+                    Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('Connect to a device', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
-                          Text(
-                            'Audio plays only on the selected device',
-                            style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+                          Row(
+                            children: [
+                              const Text(
+                                'Cadenza Connect',
+                                style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                              ),
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: accent.withValues(alpha: 0.18),
+                                  borderRadius: BorderRadius.circular(6),
+                                  border: Border.all(color: accent.withValues(alpha: 0.45)),
+                                ),
+                                child: Text(
+                                  'BETA',
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 0.6,
+                                    color: accent,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 2),
+                          const Text(
+                            'Beta: may cause desync, delays, or unexpected bugs.',
+                            style: TextStyle(fontSize: 11.5, color: CadenzaColors.textSecondary),
                           ),
                         ],
                       ),
