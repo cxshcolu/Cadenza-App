@@ -1,6 +1,7 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/song.dart';
 import '../services/innertube_service.dart';
+import '../services/track_quality_filter.dart';
 import 'library_provider.dart';
 import 'playback_prefs_provider.dart';
 import 'player_provider.dart';
@@ -82,23 +83,18 @@ bool _isSeasonalSpam(String text) {
 bool _isLegitStudioSong(
   BrowseItem item, {
   required bool allowHoliday,
+  required bool allowRegional,
   required bool hideExplicit,
 }) {
   if (item.kind != 'song' || item.song == null) return false;
-  final s = item.song!;
-  if (hideExplicit && s.explicit) return false;
-  // Reject 30-song compilations, 1-hour mixes (> 9 min) and tiny clips (< 45s)
-  final dur = s.durationSecs;
-  if (dur != null && (dur > 540 || dur < 45)) return false;
-
-  final titleLower = s.title.toLowerCase();
-  final subLower = item.subtitle.toLowerCase();
-  if (!allowHoliday && (_isSeasonalSpam(titleLower) || _isSeasonalSpam(subLower))) {
-    return false;
-  }
-  if (_kCompilationSpamTerms.any(titleLower.contains)) return false;
-  if (subLower.startsWith('video •') || subLower.startsWith('episode •')) return false;
-  return true;
+  return TrackQualityFilter.isLegitStudioSong(
+    item.song!,
+    subtitle: item.subtitle,
+    allowLong: false,
+    allowRegionalScripts: allowRegional,
+    allowHoliday: allowHoliday,
+    hideExplicit: hideExplicit,
+  );
 }
 
 bool _isCleanEditTitle(String title) {
@@ -164,18 +160,34 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
 
   final allowHoliday = lib.likedSongs.any((s) => _isSeasonalSpam(s.title)) ||
       lib.recent.any((s) => _isSeasonalSpam(s.title));
+  final allowRegional = [...lib.likedSongs, ...lib.recent].any(
+        (s) =>
+            TrackQualityFilter.hasRegionalNonLatinScript(s.title) ||
+            TrackQualityFilter.hasRegionalNonLatinScript(s.artist),
+      );
 
-  List<BrowseItem> pickStudioSongs(List<BrowseItem> raw, {int limit = 12}) {
+  List<BrowseItem> pickStudioSongs(List<BrowseItem> raw, {int limit = 12, int maxPerArtist = 2}) {
     final ordered = prioritizeExplicitBrowseItems(raw, hideExplicit: pbPrefs.hideExplicit);
     final out = <BrowseItem>[];
+    final artistCounts = <String, int>{};
+    final seenKeys = <String>{};
     for (final it in ordered) {
       if (it.id.isEmpty || usedIds.contains(it.id)) continue;
       if (!_isLegitStudioSong(
         it,
         allowHoliday: allowHoliday,
+        allowRegional: allowRegional,
         hideExplicit: pbPrefs.hideExplicit,
       )) {
         continue;
+      }
+      final key = TrackQualityFilter.dedupeKey(it.song!);
+      if (!seenKeys.add(key)) continue;
+      final lead = it.song!.artist.split(RegExp(r'[,&]')).first.trim().toLowerCase();
+      if (maxPerArtist > 0 && lead.isNotEmpty) {
+        final c = artistCounts[lead] ?? 0;
+        if (c >= maxPerArtist) continue;
+        artistCounts[lead] = c + 1;
       }
       usedIds.add(it.id);
       out.add(it);
@@ -220,8 +232,9 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
       ? prefs.tasteGenres.take(4).toList()
       : const ['Hip-Hop', 'R&B', 'Pop', 'Indie'];
 
-  // Run personalized studio-song fetches + live YouTube Music Home picks in parallel
+  // Run personalized studio-song fetches + Apple Music US Top Songs + live YouTube Music Home in parallel
   final liveHomeFuture = yt.fetchHome().catchError((_) => <HomeSection>[]);
+  final appleChartsFuture = TrackQualityFilter.fetchAppleMusicTopSongs();
 
   final relatedFutures = seedSongs.map((s) async {
     final items = await yt.fetchRelated(s.id).catchError((_) => <BrowseItem>[]);
@@ -250,15 +263,42 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
   }).toList();
 
   final liveHome = await liveHomeFuture;
+  final appleCharts = await appleChartsFuture;
   final relatedResults = await Future.wait(relatedFutures);
   final artistResults = await Future.wait(artistFutures);
   final genreResults = await Future.wait(genreFutures);
 
-  // Quick Picks: fresh legit studio songs blended from live YouTube Music Home + related seeds
+  // Resolve top 10 real-time mainstream Apple Music chart songs to official studio tracks
+  final mainstreamItems = <BrowseItem>[];
+  if (appleCharts.isNotEmpty) {
+    final resolved = await Future.wait(
+      appleCharts.take(10).map((c) async {
+        try {
+          final hits = await yt.search('${c.artist} ${c.title}', filter: 'songs');
+          final ranked = TrackQualityFilter.rankAndFilterSearch(
+            hits,
+            '${c.artist} ${c.title}',
+            hideExplicit: pbPrefs.hideExplicit,
+          );
+          return ranked.where((b) => b.kind == 'song' && b.song != null).firstOrNull;
+        } catch (_) {
+          return null;
+        }
+      }),
+    );
+    for (final item in resolved) {
+      if (item != null) mainstreamItems.add(item);
+    }
+  }
+
+  // Quick Picks: fresh legit studio songs blended from related seeds + mainstream charts + filtered live Home
   final quickPickPool = <BrowseItem>[
     ...relatedResults.expand((e) => e.value.take(6)),
+    ...mainstreamItems.take(6),
     ...liveHome
-        .where((s) => allowHoliday || !_isSeasonalSpam(s.title))
+        .where((s) =>
+            (allowHoliday || !_isSeasonalSpam(s.title)) &&
+            (allowRegional || !TrackQualityFilter.hasRegionalNonLatinScript(s.title)))
         .expand((s) => s.items),
   ];
   final quickPicks = pickStudioSongs(quickPickPool, limit: 16);
@@ -266,12 +306,18 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
     sections.add(HomeSection(title: 'Quick picks', items: quickPicks));
   }
 
+  // Trending Mainstream Now (Apple Music US Top Songs -> zero 30-min YouTube mixes or regional cold-start spam!)
+  final chartPicks = pickStudioSongs(mainstreamItems, limit: 12);
+  if (chartPicks.length >= 4) {
+    sections.add(HomeSection(title: 'Trending Mainstream Now', items: chartPicks));
+  }
+
   for (final entry in relatedResults) {
     final items = pickStudioSongs(entry.value, limit: 16);
     if (items.isNotEmpty) sections.add(HomeSection(title: entry.key, items: items));
   }
   for (final entry in artistResults) {
-    final items = pickStudioSongs(entry.value, limit: 16);
+    final items = pickStudioSongs(entry.value, limit: 16, maxPerArtist: 0);
     if (items.isNotEmpty) sections.add(HomeSection(title: entry.key, items: items));
   }
   for (final entry in genreResults) {
@@ -284,6 +330,7 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
   for (final sec in liveHome) {
     if (addedLive >= 2) break;
     if (!allowHoliday && _isSeasonalSpam(sec.title)) continue;
+    if (!allowRegional && TrackQualityFilter.hasRegionalNonLatinScript(sec.title)) continue;
     final items = pickStudioSongs(sec.items, limit: 14);
     if (items.length >= 4) {
       sections.add(HomeSection(title: sec.title, items: items));
@@ -305,9 +352,27 @@ Future<void> playSongWithRadio(WidgetRef ref, SongItem song) async {
   if (!pbPrefs.autoplayRadio) return;
   try {
     final radio = await ref.read(innerTubeProvider).fetchRadio(song.id);
-    for (final next in radio.take(25)) {
-      if (pbPrefs.hideExplicit && next.explicit) continue;
+    final seenKeys = <String>{TrackQualityFilter.dedupeKey(song)};
+    var lastArtist = song.artist.split(RegExp(r'[,&]')).first.trim().toLowerCase();
+    var added = 0;
+    for (final next in radio) {
+      if (next.id == song.id) continue;
+      if (!TrackQualityFilter.isLegitStudioSong(
+        next,
+        allowLong: false,
+        allowRegionalScripts: true,
+        allowHoliday: true,
+        hideExplicit: pbPrefs.hideExplicit,
+      )) {
+        continue;
+      }
+      final key = TrackQualityFilter.dedupeKey(next);
+      if (!seenKeys.add(key)) continue;
+      final lead = next.artist.split(RegExp(r'[,&]')).first.trim().toLowerCase();
+      if (lead.isNotEmpty && lead == lastArtist && added > 0) continue;
+      lastArtist = lead;
       cadenzaAudioHandler.addToQueue(next);
+      if (++added >= 25) break;
     }
   } catch (_) {}
 }

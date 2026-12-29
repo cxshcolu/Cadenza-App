@@ -11,6 +11,7 @@ import '../providers/playback_prefs_provider.dart';
 import '../providers/player_provider.dart';
 import '../providers/prefs_provider.dart';
 import '../services/innertube_service.dart';
+import '../services/track_quality_filter.dart';
 import '../theme/cadenza_theme.dart';
 import '../widgets/cadenza_mark.dart';
 import '../widgets/cadenza_motion.dart';
@@ -134,7 +135,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     await p.remove('recent_searches');
   }
 
-  /// Smart relevance ranking + studio quality filter + deduplication.
+  /// Smart mainstream-first relevance ranking + studio quality filter + post-score deduplication.
   List<BrowseItem> _rankSearchResults(
     List<BrowseItem> raw,
     String query, {
@@ -144,6 +145,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   }) {
     final base = prioritizeExplicitBrowseItems(raw, hideExplicit: hideExplicit);
     final qLower = query.toLowerCase().trim();
+    final allowLong = TrackQualityFilter.queryAllowsLongOrMix(qLower);
     final qTokens = qLower
         .split(RegExp(r'[\s\-_,./&()]+'))
         .where((t) => t.length >= 2)
@@ -168,7 +170,6 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     final userAskedNoise = noiseWords.where((w) => qLower.contains(w)).toSet();
 
     final scored = <(BrowseItem, double, int)>[];
-    final seenSongs = <String>{};
 
     for (var idx = 0; idx < base.length; idx++) {
       final item = base[idx];
@@ -182,19 +183,25 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         continue;
       }
 
-      // Deduplicate near-identical songs (keep earlier/better ranked copy)
-      if (item.kind == 'song' || item.song != null) {
-        final normT = tLower.replaceAll(RegExp(r'[\(\[].*?[\)\]]'), '').replaceAll(RegExp(r'[^a-z0-9]'), '');
-        final normA = aLower.split(RegExp(r'[,&·•]|feat\.?')).first.replaceAll(RegExp(r'[^a-z0-9]'), '');
-        final dedupKey = '$normT::$normA';
-        if (normT.isNotEmpty && seenSongs.contains(dedupKey)) {
+      // Drop 10+ min compilations/mixes & <30s clips unless user explicitly searched for them
+      if (item.song != null && !allowLong) {
+        final dur = item.song!.durationSecs;
+        if (dur != null && (dur > TrackQualityFilter.maxStudioDurationSecs || dur < 30)) {
           continue;
         }
-        seenSongs.add(dedupKey);
+        if (TrackQualityFilter.isCompilationOrBootleg(item.song!.title)) {
+          continue;
+        }
       }
 
       // Preserve mild original YouTube Music ordering prior
       double score = math.max(0.0, 40.0 - idx * 1.4);
+
+      // Mainstream popularity log-boost (100M+ play tracks beat obscure covers)
+      final pop = TrackQualityFilter.parsePopularity(item.subtitle);
+      if (pop > 0) {
+        score += (math.log(pop) / math.ln10) * 10.5;
+      }
 
       // Exact & prefix matching
       if (tLower == qLower) {
@@ -221,22 +228,28 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         if (matched == qTokens.length) score += 22.0;
       }
 
-      // Kind priority (songs & artists slightly preferred over random videos in 'All')
+      // Kind & official studio signals
       if (_filter == null) {
-        if (item.kind == 'song') score += 16.0;
-        if (item.kind == 'artist' && (tLower == qLower || tLower.contains(qLower))) score += 26.0;
-        if (item.kind == 'video') score -= 12.0;
+        if (item.kind == 'song') score += 22.0;
+        if (item.kind == 'artist' && (tLower == qLower || tLower.contains(qLower))) score += 28.0;
+        if (item.kind == 'video') score -= 24.0;
       }
-
-      // Explicit studio track preference (unless hideExplicit is on)
-      if (!hideExplicit && item.song?.explicit == true) {
-        score += 10.0;
+      if (item.song != null) {
+        if (item.song!.album != null && item.song!.album!.isNotEmpty) score += 16.0;
+        if (item.thumbnail.contains('lh3.googleusercontent.com') ||
+            item.thumbnail.contains('w544-h544')) {
+          score += 12.0;
+        }
+        if (!hideExplicit) {
+          if (item.song!.explicit) score += 14.0;
+          if (TrackQualityFilter.isCleanEditTitle(item.song!.title)) score -= 20.0;
+        }
       }
 
       // Penalize fan-edits / karaoke / slowed uploads unless user specifically asked for them
       for (final nw in noiseWords) {
         if (!userAskedNoise.contains(nw) && tLower.contains(nw)) {
-          score -= 42.0;
+          score -= 48.0;
         }
       }
 
@@ -254,7 +267,19 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       final cmp = b.$2.compareTo(a.$2);
       return cmp != 0 ? cmp : a.$3.compareTo(b.$3);
     });
-    return scored.map((e) => e.$1).toList();
+
+    // Deduplicate AFTER scoring so the highest-scored official studio version always wins!
+    final seenSongs = <String>{};
+    final out = <BrowseItem>[];
+    for (final entry in scored) {
+      final item = entry.$1;
+      if (item.song != null) {
+        final key = TrackQualityFilter.dedupeKey(item.song!);
+        if (key.length > 2 && !seenSongs.add(key)) continue;
+      }
+      out.add(item);
+    }
+    return out;
   }
 
   Future<void> _runSearch([String? overrideQuery, String? overrideFilter, bool dismissKeyboard = false]) async {
