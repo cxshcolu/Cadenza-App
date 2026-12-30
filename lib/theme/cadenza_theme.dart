@@ -59,6 +59,7 @@ class ThemeSettings {
   final bool distanceBlur;
   final bool highBloom;
   final double lyricsTextScale; // 0.75..1.4
+  final String lyricsFont; // 'sans' | 'serif' | 'mono'
   final int lyricsOffsetMs; // -5000..5000
   final bool animatedBackdrop;
   final bool blurEnabled;
@@ -86,6 +87,7 @@ class ThemeSettings {
     this.distanceBlur = false,
     this.highBloom = true,
     this.lyricsTextScale = 1.0,
+    this.lyricsFont = 'sans',
     this.lyricsOffsetMs = 0,
     this.animatedBackdrop = true,
     this.blurEnabled = true,
@@ -136,6 +138,7 @@ class ThemeSettings {
     bool? distanceBlur,
     bool? highBloom,
     double? lyricsTextScale,
+    String? lyricsFont,
     int? lyricsOffsetMs,
     bool? animatedBackdrop,
     bool? blurEnabled,
@@ -163,6 +166,7 @@ class ThemeSettings {
         distanceBlur: distanceBlur ?? this.distanceBlur,
         highBloom: highBloom ?? this.highBloom,
         lyricsTextScale: lyricsTextScale ?? this.lyricsTextScale,
+        lyricsFont: lyricsFont ?? this.lyricsFont,
         lyricsOffsetMs: lyricsOffsetMs ?? this.lyricsOffsetMs,
         animatedBackdrop: animatedBackdrop ?? this.animatedBackdrop,
         blurEnabled: blurEnabled ?? this.blurEnabled,
@@ -201,6 +205,7 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
       distanceBlur: p.getBool('pref_distance_blur') ?? false,
       highBloom: p.getBool('pref_high_bloom') ?? true,
       lyricsTextScale: p.getDouble('pref_lyrics_scale') ?? 1.0,
+      lyricsFont: p.getString('pref_lyrics_font') ?? 'sans',
       lyricsOffsetMs: p.getInt('pref_lyrics_offset_ms') ?? 0,
       animatedBackdrop: p.getBool('pref_anim_backdrop') ?? true,
       blurEnabled: p.getBool('pref_blur_enabled') ?? true,
@@ -252,6 +257,7 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
     await p.setBool('pref_distance_blur', state.distanceBlur);
     await p.setBool('pref_high_bloom', state.highBloom);
     await p.setDouble('pref_lyrics_scale', state.lyricsTextScale);
+    await p.setString('pref_lyrics_font', state.lyricsFont);
     await p.setInt('pref_lyrics_offset_ms', state.lyricsOffsetMs);
     await p.setBool('pref_anim_backdrop', state.animatedBackdrop);
     await p.setBool('pref_blur_enabled', state.blurEnabled);
@@ -343,6 +349,11 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
   void setBlurQuality(String q) { state = state.copyWith(blurQuality: q); _save(); }
   void setDistanceBlur(bool v) { state = state.copyWith(distanceBlur: v); _save(); }
   void setHighBloom(bool v) { state = state.copyWith(highBloom: v); _save(); }
+  void setLyricsFont(String v) {
+    final normalized = (v == 'serif' || v == 'mono') ? v : 'sans';
+    state = state.copyWith(lyricsFont: normalized);
+    _save();
+  }
   void setLyricsTextScale(double v) { state = state.copyWith(lyricsTextScale: v.clamp(0.75, 1.4)); _save(); }
   void setLyricsOffsetMs(int ms) { state = state.copyWith(lyricsOffsetMs: ms.clamp(-5000, 5000)); _save(); }
   void setAnimatedBackdrop(bool v) { state = state.copyWith(animatedBackdrop: v); _save(); }

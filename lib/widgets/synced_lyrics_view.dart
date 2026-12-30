@@ -391,6 +391,7 @@ class SmoothKaraokeLine extends StatelessWidget {
   final TextAlign textAlign;
   final bool bloom;
   final Color accent;
+  final String? fontFamily;
   final int? maxLines;
 
   const SmoothKaraokeLine({
@@ -402,6 +403,7 @@ class SmoothKaraokeLine extends StatelessWidget {
     this.textAlign = TextAlign.left,
     this.bloom = true,
     this.accent = Colors.white,
+    this.fontFamily,
     this.maxLines,
   });
 
@@ -410,10 +412,11 @@ class SmoothKaraokeLine extends StatelessWidget {
     final fullText = line.text;
     final spans = effectiveWordSpans(line, lineEnd);
     final baseStyle = TextStyle(
+      fontFamily: fontFamily,
       fontSize: fontSize,
       fontWeight: FontWeight.w800,
       height: 1.26,
-      letterSpacing: -0.35,
+      letterSpacing: fontFamily == 'monospace' ? -0.6 : -0.35,
       color: Colors.white,
     );
 
@@ -1048,6 +1051,12 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     final crossAlign = lyricCrossAlignFor(align);
     final bgScale = line.isBackground ? 0.80 : 1.0;
 
+    final lyricFontFamily = switch (theme.lyricsFont) {
+      'serif' => 'serif',
+      'mono' => 'monospace',
+      _ => null,
+    };
+
     final lingeringPrev = i == _prevActive &&
         DateTime.now().difference(_lineChangedAt) < const Duration(milliseconds: 620);
     final Widget leadWidget;
@@ -1060,16 +1069,18 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
         textAlign: align,
         bloom: theme.highBloom && !line.isBackground && active,
         accent: widget.accent,
+        fontFamily: lyricFontFamily,
       );
     } else {
       leadWidget = Text(
         displayLine.text,
         textAlign: align,
         style: TextStyle(
+          fontFamily: lyricFontFamily,
           fontSize: 24.5 * scale * bgScale,
           fontWeight: line.isBackground ? FontWeight.w600 : FontWeight.w800,
           height: 1.24,
-          letterSpacing: -0.35,
+          letterSpacing: lyricFontFamily == 'monospace' ? -0.6 : -0.35,
           color: Colors.white.withValues(alpha: line.isBackground ? 0.72 : 1.0),
         ),
       );

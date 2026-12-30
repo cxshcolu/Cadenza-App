@@ -42,6 +42,7 @@ class FullPlayerScreen extends ConsumerStatefulWidget {
 class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     with TickerProviderStateMixin {
   _PlayerView _view = _PlayerView.cover;
+  bool _zenLyrics = false;
   final ValueNotifier<double> _pullOffset = ValueNotifier<double>(0.0);
   late final AnimationController _springBackCtrl;
   late final AnimationController _coverMorphCtrl;
@@ -88,6 +89,9 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
 
   void _switchView(_PlayerView next) {
     if (next == _view) return;
+    if (next != _PlayerView.lyrics && _zenLyrics) {
+      _zenLyrics = false;
+    }
     final mq = MediaQuery.of(context);
     final screenW = mq.size.width;
     final screenH = mq.size.height;
@@ -210,19 +214,24 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                     colors: [Colors.white, Colors.white, Colors.transparent],
                     stops: [0.0, 0.54, 1.0],
                   ).createShader(bounds),
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      _coverImage(song.thumbnail, accent),
-                      if (showAnimCover)
-                        AnimatedCoverOverlay(
-                          key: ValueKey('edge-anim-${song.id}'),
-                          song: song,
-                          enabled: true,
-                          playing: isPlaying,
-                          preferTall: true,
-                        ),
-                    ],
+                  child: AnimatedScale(
+                    scale: isPlaying ? 1.02 : 1.0,
+                    duration: const Duration(milliseconds: 480),
+                    curve: Curves.easeOutCubic,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        _coverImage(song.thumbnail, accent),
+                        if (showAnimCover)
+                          AnimatedCoverOverlay(
+                            key: ValueKey('edge-anim-${song.id}'),
+                            song: song,
+                            enabled: true,
+                            playing: isPlaying,
+                            preferTall: true,
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -251,7 +260,8 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
             bottom: false,
             child: Column(
               children: [
-                // Top pull-down handle bar + 3-dot glass button (zero-rebuild GPU drag!)
+                // Top pull-down handle bar + 3-dot glass button (hidden in Zen Lyrics mode)
+                if (!_zenLyrics)
                 GestureDetector(
                   behavior: HitTestBehavior.opaque,
                   onVerticalDragUpdate: (d) {
@@ -323,7 +333,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                     ),
 
                     // Compact header when Lyrics or Queue is open (tapping cover smoothly morphs back to full cover!)
-                    if (_view != _PlayerView.cover)
+                    if (_view != _PlayerView.cover && !_zenLyrics)
                       Padding(
                         padding: const EdgeInsets.fromLTRB(24, 0, 24, 12),
                         child: Row(
@@ -371,6 +381,99 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                                 ],
                               ),
                             ),
+                            if (_view == _PlayerView.lyrics) ...[
+                              const SizedBox(width: 8),
+                              Consumer(
+                                builder: (_, fRef, _) {
+                                  final font = fRef.watch(themeSettingsProvider.select((t) => t.lyricsFont));
+                                  final label = switch (font) {
+                                    'serif' => 'Serif',
+                                    'mono' => 'Mono',
+                                    _ => 'Sans',
+                                  };
+                                  return SpringTap(
+                                    pressedScale: 0.90,
+                                    onTap: () {
+                                      HapticFeedback.selectionClick();
+                                      final next = switch (font) {
+                                        'sans' => 'serif',
+                                        'serif' => 'mono',
+                                        _ => 'sans',
+                                      };
+                                      fRef.read(themeSettingsProvider.notifier).setLyricsFont(next);
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                                      decoration: BoxDecoration(
+                                        color: Colors.white.withValues(alpha: 0.10),
+                                        borderRadius: BorderRadius.circular(10),
+                                        border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                                      ),
+                                      child: Text(
+                                        label,
+                                        style: const TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                              const SizedBox(width: 6),
+                              SpringTap(
+                                pressedScale: 0.90,
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  setState(() => _zenLyrics = true);
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.all(7),
+                                  decoration: BoxDecoration(
+                                    color: Colors.white.withValues(alpha: 0.10),
+                                    borderRadius: BorderRadius.circular(10),
+                                    border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                                  ),
+                                  child: const Icon(Icons.center_focus_weak_rounded, size: 16, color: Colors.white),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    if (_zenLyrics)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 8, 20, 4),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            SpringTap(
+                              pressedScale: 0.90,
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                setState(() => _zenLyrics = false);
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
+                                ),
+                                child: const Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(Icons.close_fullscreen_rounded, size: 13, color: Colors.white),
+                                    SizedBox(width: 5),
+                                    Text(
+                                      'Exit Zen',
+                                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.white),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                       ),
@@ -389,12 +492,14 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                       ),
                     ),
 
-                    // Seekbar (isolated Consumer) + Rounded-Square Glass Transport Controls
+                    // Seekbar (isolated Consumer) + Rounded-Square Glass Transport Controls (hidden in Zen Lyrics mode)
+                    if (!_zenLyrics)
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 24),
                       child: Column(
                         children: [
                           _IsolatedPlayerSeekbar(
+                            songId: song.id,
                             playing: isPlaying,
                             onSeek: ctrl.seek,
                           ),
@@ -476,6 +581,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                     ),
 
                     // Exact Mobile Bottom Row: swipe up anywhere here for Lyrics, swipe down to return to Main Player
+                    if (!_zenLyrics)
                     GestureDetector(
                       behavior: HitTestBehavior.translucent,
                       onVerticalDragEnd: (d) {
@@ -665,9 +771,22 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     final offsetMs = ref.watch(themeSettingsProvider.select((t) => t.lyricsOffsetMs));
     final highBloom = ref.watch(themeSettingsProvider.select((t) => t.highBloom));
 
+    final isPlaying = ref.watch(playerProvider.select((p) => p.playing));
+    final playerCtrl = ref.read(playerProvider.notifier);
+
     return GestureDetector(
       key: const ValueKey('cover'),
       behavior: HitTestBehavior.translucent,
+      onHorizontalDragEnd: (d) {
+        final v = d.primaryVelocity ?? 0;
+        if (v < -340) {
+          HapticFeedback.mediumImpact();
+          playerCtrl.next();
+        } else if (v > 340) {
+          HapticFeedback.mediumImpact();
+          playerCtrl.previous();
+        }
+      },
       onVerticalDragStart: (_) {
         if (_springBackCtrl.isAnimating) _springBackCtrl.stop();
       },
@@ -702,36 +821,43 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                   return Center(
                     child: Opacity(
                       opacity: _morphingCover ? 0.0 : 1.0,
-                      child: Container(
-                        key: _studioCoverKey,
-                        width: side,
-                        height: side,
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(22),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withValues(alpha: 0.52),
-                              blurRadius: 34,
-                              offset: const Offset(0, 14),
-                            ),
-                          ],
-                        ),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(22),
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              _coverImage(song.thumbnail, accent),
-                              if (ref.watch(themeSettingsProvider.select((t) => t.animatedCovers)) &&
-                                  !ref.watch(playbackPrefsProvider.select((p) => p.dataSaver)))
-                                AnimatedCoverOverlay(
-                                  key: ValueKey('sq-anim-${song.id}'),
-                                  song: song,
-                                  enabled: true,
-                                  playing: ref.watch(playerProvider.select((p) => p.playing)),
-                                  preferTall: false,
-                                ),
+                      child: AnimatedScale(
+                        scale: isPlaying ? 1.0 : 0.90,
+                        duration: const Duration(milliseconds: 360),
+                        curve: Curves.easeOutCubic,
+                        child: AnimatedContainer(
+                          key: _studioCoverKey,
+                          duration: const Duration(milliseconds: 360),
+                          curve: Curves.easeOutCubic,
+                          width: side,
+                          height: side,
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(22),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: isPlaying ? 0.52 : 0.28),
+                                blurRadius: isPlaying ? 34 : 18,
+                                offset: Offset(0, isPlaying ? 14 : 8),
+                              ),
                             ],
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(22),
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                _coverImage(song.thumbnail, accent),
+                                if (ref.watch(themeSettingsProvider.select((t) => t.animatedCovers)) &&
+                                    !ref.watch(playbackPrefsProvider.select((p) => p.dataSaver)))
+                                  AnimatedCoverOverlay(
+                                    key: ValueKey('sq-anim-${song.id}'),
+                                    song: song,
+                                    enabled: true,
+                                    playing: isPlaying,
+                                    preferTall: false,
+                                  ),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -824,20 +950,24 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                                   : Colors.white.withValues(alpha: 0.26);
                               return Padding(
                                 padding: const EdgeInsets.only(left: 8),
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2),
-                                  decoration: BoxDecoration(
-                                    color: bg,
-                                    borderRadius: BorderRadius.circular(6),
-                                    border: Border.all(color: border, width: 1),
-                                  ),
-                                  child: Text(
-                                    codec,
-                                    style: TextStyle(
-                                      fontSize: 9.5,
-                                      fontWeight: FontWeight.w800,
-                                      letterSpacing: 0.6,
-                                      color: fg,
+                                child: SpringTap(
+                                  pressedScale: 0.90,
+                                  onTap: () => _openAudioQualitySheet(context, codec, accent),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                                    decoration: BoxDecoration(
+                                      color: bg,
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(color: border, width: 1),
+                                    ),
+                                    child: Text(
+                                      codec,
+                                      style: TextStyle(
+                                        fontSize: 9.5,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: 0.6,
+                                        color: fg,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -864,6 +994,158 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
           ),
         ],
       ),
+      ),
+    );
+  }
+
+  void _openAudioQualitySheet(BuildContext context, String codec, Color accent) {
+    HapticFeedback.selectionClick();
+    final upper = codec.toUpperCase();
+    final isLossless = upper.contains('FLAC') || upper == 'ALAC' || upper == 'WAV';
+    final specLine = isLossless
+        ? 'Lossless PCM · Up to 24-bit / 96 kHz'
+        : upper.contains('OPUS')
+            ? 'Opus Audio · 160–256 kbps · 48 kHz'
+            : 'AAC-LC Stream · 256 kbps · 44.1 kHz';
+
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Consumer(
+        builder: (_, sRef, _) {
+          final lab = sRef.watch(audioLabProvider);
+          final labCtrl = sRef.read(audioLabProvider.notifier);
+          final options = const <(String, String, String)>[
+            ('auto', 'Auto', 'Fast start, adapts to network'),
+            ('high', 'High', '256 kbps AAC / Opus'),
+            ('lossless', 'Lossless', 'FLAC Hi-Res when available'),
+          ];
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 18),
+            child: GlassSurface(
+              borderRadius: 24,
+              forceBlur: true,
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+              child: SafeArea(
+                top: false,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 38,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.30),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: isLossless ? accent.withValues(alpha: 0.22) : Colors.white.withValues(alpha: 0.12),
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(
+                              color: isLossless ? accent.withValues(alpha: 0.55) : Colors.white.withValues(alpha: 0.24),
+                            ),
+                          ),
+                          child: Text(
+                            upper,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.6,
+                              color: isLossless ? accent : Colors.white,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            specLine,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Colors.white),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'STREAM QUALITY',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.9,
+                        color: Colors.white.withValues(alpha: 0.55),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        for (var i = 0; i < options.length; i++) ...[
+                          if (i > 0) const SizedBox(width: 8),
+                          Expanded(
+                            child: SpringTap(
+                              pressedScale: 0.94,
+                              onTap: () {
+                                HapticFeedback.selectionClick();
+                                labCtrl.setAudioQuality(options[i].$1);
+                              },
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 200),
+                                padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 8),
+                                decoration: BoxDecoration(
+                                  color: lab.audioQuality == options[i].$1
+                                      ? accent.withValues(alpha: 0.22)
+                                      : Colors.white.withValues(alpha: 0.06),
+                                  borderRadius: BorderRadius.circular(13),
+                                  border: Border.all(
+                                    color: lab.audioQuality == options[i].$1
+                                        ? accent.withValues(alpha: 0.65)
+                                        : Colors.white.withValues(alpha: 0.10),
+                                  ),
+                                ),
+                                child: Column(
+                                  children: [
+                                    Text(
+                                      options[i].$2,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w700,
+                                        color: lab.audioQuality == options[i].$1 ? accent : Colors.white,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      options[i].$3,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      textAlign: TextAlign.center,
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        color: Colors.white.withValues(alpha: 0.58),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -2733,10 +3015,12 @@ class _MarqueeTextState extends State<_MarqueeText> {
 }
 
 class _IsolatedPlayerSeekbar extends ConsumerStatefulWidget {
+  final String songId;
   final bool playing;
   final ValueChanged<Duration> onSeek;
 
   const _IsolatedPlayerSeekbar({
+    required this.songId,
     required this.playing,
     required this.onSeek,
   });
@@ -2769,6 +3053,7 @@ class _IsolatedPlayerSeekbarState extends ConsumerState<_IsolatedPlayerSeekbar> 
       child: Column(
         children: [
           WavySeekbar(
+            songId: widget.songId,
             progress: progress,
             playing: widget.playing,
             activeColor: Colors.white,

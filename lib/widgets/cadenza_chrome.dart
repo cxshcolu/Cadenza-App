@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import '../models/song.dart';
@@ -190,14 +191,26 @@ class CadenzaMiniPlayer extends ConsumerWidget {
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: CadenzaMetrics.chromeSide),
-      child: SpringTap(
-        pressedScale: 0.965,
-        onTap: onTap,
-        child: SizedBox(
-          height: CadenzaMetrics.miniHeight,
-          child: GlassSurface(
-            borderRadius: 20,
-            forceBlur: true,
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onHorizontalDragEnd: (details) {
+          final v = details.primaryVelocity ?? 0;
+          if (v < -280) {
+            HapticFeedback.mediumImpact();
+            onNext();
+          } else if (v > 280) {
+            HapticFeedback.mediumImpact();
+            onPrev();
+          }
+        },
+        child: SpringTap(
+          pressedScale: 0.965,
+          onTap: onTap,
+          child: SizedBox(
+            height: CadenzaMetrics.miniHeight,
+            child: GlassSurface(
+              borderRadius: 20,
+              forceBlur: true,
             child: Stack(
               children: [
                 Padding(
@@ -304,6 +317,7 @@ class CadenzaMiniPlayer extends ConsumerWidget {
             ),
           ),
         ),
+      ),
       ),
     );
   }
