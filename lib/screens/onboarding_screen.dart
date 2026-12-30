@@ -513,6 +513,63 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
                 ),
               ),
               const SizedBox(height: 20),
+              _sectionLabel('VISUAL THEME PRESET'),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final preset in const [
+                    ('slate', 'Studio Slate', Color(0xFFF5A623)),
+                    ('oled', 'Pure OLED', Color(0xFF38BDF8)),
+                    ('vinyl', 'Warm Vinyl', Color(0xFFF5A623)),
+                    ('glass', 'Midnight Glass', Color(0xFFA78BFA)),
+                    ('minimal', 'Minimal Mono', Color(0xFFF8FAFC)),
+                  ])
+                    SpringTap(
+                      pressedScale: 0.94,
+                      onTap: () {
+                        tCtrl.applyThemePreset(preset.$1);
+                        setState(() {
+                          _edgeToEdge = preset.$1 == 'slate' || preset.$1 == 'oled' || preset.$1 == 'glass';
+                        });
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF151923),
+                          borderRadius: BorderRadius.circular(11),
+                          border: Border.all(
+                            color: theme.accent == preset.$3 &&
+                                    ((preset.$1 == 'oled' && theme.oledMode) ||
+                                        (preset.$1 == 'vinyl' && theme.playerStyle == 'vinyl') ||
+                                        (preset.$1 == 'minimal' && theme.playerStyle == 'minimal') ||
+                                        (preset.$1 == 'glass' && theme.liquidGlass) ||
+                                        (preset.$1 == 'slate' && !theme.oledMode && !theme.liquidGlass && theme.playerStyle == 'edge'))
+                                ? preset.$3.withValues(alpha: 0.85)
+                                : Colors.white.withValues(alpha: 0.10),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 9,
+                              height: 9,
+                              decoration: BoxDecoration(color: preset.$3, shape: BoxShape.circle),
+                            ),
+                            const SizedBox(width: 7),
+                            Text(
+                              preset.$2,
+                              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 20),
               _sectionLabel('PERFORMANCE PRESET'),
               const SizedBox(height: 8),
               Container(

@@ -34,6 +34,7 @@ class ArtistScreen extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final asyncArtist = ref.watch(_artistProvider(browseId));
     final accent = ref.watch(themeSettingsProvider.select((t) => t.accent));
+    final oledMode = ref.watch(themeSettingsProvider.select((t) => t.oledMode));
     final playingId = ref.watch(playerProvider.select((p) => p.current?.id));
     final isPlaying = ref.watch(playerProvider.select((p) => p.playing));
     final ctrl = ref.read(playerProvider.notifier);
@@ -46,7 +47,7 @@ class ArtistScreen extends ConsumerWidget {
         : initialThumb;
 
     return Scaffold(
-      backgroundColor: CadenzaColors.bg,
+      backgroundColor: oledMode ? Colors.black : CadenzaColors.bg,
       body: Stack(
         fit: StackFit.expand,
         children: [
@@ -110,17 +111,22 @@ class ArtistScreen extends ConsumerWidget {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            // Circular Artist Avatar with glass ring (matching Desktop artist.rs)
+                            // Circular Artist Avatar with accent aura ring
                             Container(
-                              width: 84,
-                              height: 84,
+                              width: 86,
+                              height: 86,
                               decoration: BoxDecoration(
                                 shape: BoxShape.circle,
-                                border: Border.all(color: Colors.white.withValues(alpha: 0.24), width: 2),
+                                border: Border.all(color: accent.withValues(alpha: 0.55), width: 2.2),
                                 boxShadow: [
                                   BoxShadow(
-                                    color: Colors.black.withValues(alpha: 0.45),
-                                    blurRadius: 24,
+                                    color: accent.withValues(alpha: 0.24),
+                                    blurRadius: 28,
+                                    spreadRadius: 1,
+                                  ),
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.48),
+                                    blurRadius: 22,
                                     offset: const Offset(0, 10),
                                   ),
                                 ],
@@ -136,6 +142,23 @@ class ArtistScreen extends ConsumerWidget {
                               ),
                             ),
                             const SizedBox(height: 12),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.verified_rounded, size: 13.5, color: accent),
+                                const SizedBox(width: 5),
+                                Text(
+                                  'ARTIST',
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 1.1,
+                                    color: Colors.white.withValues(alpha: 0.72),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
                             Text(
                               name,
                               maxLines: 2,

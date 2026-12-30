@@ -120,11 +120,13 @@ class _WorkspaceBackdropState extends ConsumerState<WorkspaceBackdrop>
       return Image.file(File(theme.wallpaperPath!), fit: BoxFit.cover);
     }
 
+    final baseBg = theme.oledMode ? Colors.black : CadenzaColors.bg;
+
     return RepaintBoundary(
       child: Stack(
         fit: StackFit.expand,
         children: [
-          const ColoredBox(color: CadenzaColors.bg),
+          ColoredBox(color: baseBg),
           if (hasFile)
             Opacity(
               opacity: theme.wallpaperOpacity,
@@ -138,7 +140,7 @@ class _WorkspaceBackdropState extends ConsumerState<WorkspaceBackdrop>
                     )
                   : buildWallpaperMedia(),
             )
-          else
+          else if (!theme.oledMode)
             // Rich default Studio Slate ambient mesh so Liquid Glass always has colorful depth to refract
             DecoratedBox(
               decoration: BoxDecoration(
@@ -153,7 +155,7 @@ class _WorkspaceBackdropState extends ConsumerState<WorkspaceBackdrop>
                 ),
               ),
             ),
-          if (!hasFile)
+          if (!hasFile && !theme.oledMode)
             DecoratedBox(
               decoration: BoxDecoration(
                 gradient: RadialGradient(

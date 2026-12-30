@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/song.dart';
 import 'account_service.dart';
+import 'innertube_service.dart';
 
 const int kCadenzaDiscordAppId = 1584181067437580381;
 
@@ -117,6 +118,9 @@ class DiscordState {
 class DiscordRpcController extends Notifier<DiscordState> {
   static const _channel = MethodChannel('com.cxshcolu.cadenza/discord_social');
   final AccountService _account = AccountService();
+  final InnerTubeService _yt = InnerTubeService();
+  final Map<String, String> _artistAvatarCache = <String, String>{};
+  final Set<String> _artistAvatarInFlight = <String>{};
   String? _lastPresenceKey;
 
   @override
@@ -339,6 +343,52 @@ class DiscordRpcController extends Notifier<DiscordState> {
     state = state.copyWith(customAppId: clean);
   }
 
+  String _leadArtistName(SongItem song) {
+    final raw = song.artist.trim();
+    if (raw.isEmpty) return '';
+    return raw.split(RegExp(r'\s*(?:,|&|feat\.?|ft\.?|x)\s*', caseSensitive: false)).first.trim();
+  }
+
+  Future<void> _fetchArtistAvatarAndRefresh({
+    required SongItem song,
+    required bool playing,
+    required Duration position,
+    required Duration duration,
+  }) async {
+    final lead = _leadArtistName(song);
+    final cacheKey = (song.artistId != null && song.artistId!.isNotEmpty)
+        ? song.artistId!
+        : lead.toLowerCase();
+    if (cacheKey.isEmpty || _artistAvatarCache.containsKey(cacheKey) || _artistAvatarInFlight.contains(cacheKey)) {
+      return;
+    }
+    _artistAvatarInFlight.add(cacheKey);
+    try {
+      String avatar = '';
+      if (song.artistId != null && song.artistId!.isNotEmpty) {
+        try {
+          final data = await _yt.fetchArtist(song.artistId!);
+          if (data.thumbnail.isNotEmpty) avatar = data.thumbnail;
+        } catch (_) {}
+      }
+      if (avatar.isEmpty && lead.isNotEmpty) {
+        try {
+          final res = await _yt.search(lead, filter: 'artists');
+          final match = res.where((it) => it.thumbnail.isNotEmpty).firstOrNull;
+          if (match != null) avatar = match.thumbnail;
+        } catch (_) {}
+      }
+      _artistAvatarCache[cacheKey] = avatar;
+      if (avatar.isNotEmpty) {
+        // Force a clean re-push now that the circular artist avatar is ready
+        _lastPresenceKey = null;
+        await syncTrack(song: song, playing: playing, position: position, duration: duration);
+      }
+    } finally {
+      _artistAvatarInFlight.remove(cacheKey);
+    }
+  }
+
   Future<void> syncTrack({
     required SongItem? song,
     required bool playing,
@@ -361,7 +411,21 @@ class DiscordRpcController extends Notifier<DiscordState> {
     final secondLine = playing ? rawSecond : 'Paused · $rawSecond';
     final hoverText = state.formatTemplate(state.coverHoverTemplate, song);
 
-    final key = '${song.id}|$playing|${state.activityType}|$topLine|$secondLine|$hoverText';
+    final leadArtist = _leadArtistName(song);
+    final avatarKey = (song.artistId != null && song.artistId!.isNotEmpty)
+        ? song.artistId!
+        : leadArtist.toLowerCase();
+    final smallImage = _artistAvatarCache[avatarKey] ?? '';
+    if (smallImage.isEmpty && avatarKey.isNotEmpty && !_artistAvatarCache.containsKey(avatarKey)) {
+      _fetchArtistAvatarAndRefresh(
+        song: song,
+        playing: playing,
+        position: position,
+        duration: duration,
+      );
+    }
+
+    final key = '${song.id}|$playing|${state.activityType}|$topLine|$secondLine|$hoverText|$smallImage';
     if (_lastPresenceKey == key) return;
     _lastPresenceKey = key;
 
@@ -377,6 +441,8 @@ class DiscordRpcController extends Notifier<DiscordState> {
         'artist': secondLine,
         'album': hoverText,
         'cover': song.thumbnail,
+        'smallImage': smallImage,
+        'smallText': leadArtist,
         'startMs': startMs,
         'endMs': endMs,
         'activityType': state.activityType,

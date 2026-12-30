@@ -73,6 +73,8 @@ class MainActivity : AudioServiceActivity() {
         artist: String,
         album: String,
         cover: String,
+        smallImage: String,
+        smallText: String,
         startMs: Long,
         endMs: Long,
         kind: Int
@@ -222,6 +224,8 @@ class MainActivity : AudioServiceActivity() {
                             call.argument<String>("artist") ?: "",
                             call.argument<String>("album") ?: "",
                             call.argument<String>("cover") ?: "",
+                            call.argument<String>("smallImage") ?: "",
+                            call.argument<String>("smallText") ?: "",
                             call.argument<Number>("startMs")?.toLong() ?: 0L,
                             call.argument<Number>("endMs")?.toLong() ?: 0L,
                             call.argument<Number>("activityType")?.toInt() ?: 2
@@ -229,7 +233,7 @@ class MainActivity : AudioServiceActivity() {
                         result.success(true)
                     }
                     "clearPresence" -> {
-                        nativeDiscordPresence(true, "", "", "", "", 0L, 0L, 2)
+                        nativeDiscordPresence(true, "", "", "", "", "", "", 0L, 0L, 2)
                         result.success(true)
                     }
                     "getStatus" -> result.success(nativeDiscordStatus())

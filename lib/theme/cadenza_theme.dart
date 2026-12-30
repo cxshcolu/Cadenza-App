@@ -49,6 +49,9 @@ class ThemeSettings {
   final int liquidIntensity; // 20..100
   final bool liquidRim;
   final bool liquidCards;
+  final bool oledMode;
+  final bool coverColorTheming;
+  final String playerStyle; // 'edge' | 'square' | 'vinyl' | 'minimal'
   final Color accent;
   final double coverRounding; // 0..24
   final String ambientParticles; // 'off' | 'stardust' | 'embers' | 'aurora'
@@ -77,6 +80,9 @@ class ThemeSettings {
     this.liquidIntensity = 45,
     this.liquidRim = true,
     this.liquidCards = false,
+    this.oledMode = false,
+    this.coverColorTheming = false,
+    this.playerStyle = 'edge',
     this.accent = CadenzaColors.defaultAccent,
     this.coverRounding = 16.0,
     this.ambientParticles = 'off',
@@ -127,6 +133,9 @@ class ThemeSettings {
     int? liquidIntensity,
     bool? liquidRim,
     bool? liquidCards,
+    bool? oledMode,
+    bool? coverColorTheming,
+    String? playerStyle,
     Color? accent,
     double? coverRounding,
     String? ambientParticles,
@@ -156,6 +165,9 @@ class ThemeSettings {
         liquidIntensity: liquidIntensity ?? this.liquidIntensity,
         liquidRim: liquidRim ?? this.liquidRim,
         liquidCards: liquidCards ?? this.liquidCards,
+        oledMode: oledMode ?? this.oledMode,
+        coverColorTheming: coverColorTheming ?? this.coverColorTheming,
+        playerStyle: playerStyle ?? this.playerStyle,
         accent: accent ?? this.accent,
         coverRounding: coverRounding ?? this.coverRounding,
         ambientParticles: ambientParticles ?? this.ambientParticles,
@@ -195,6 +207,9 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
       liquidIntensity: p.getInt('pref_liquid_intensity') ?? 45,
       liquidRim: p.getBool('pref_liquid_rim') ?? true,
       liquidCards: p.getBool('pref_liquid_cards') ?? false,
+      oledMode: p.getBool('pref_oled_mode') ?? false,
+      coverColorTheming: p.getBool('pref_cover_color_theming') ?? false,
+      playerStyle: p.getString('pref_player_style') ?? 'edge',
       accent: Color(p.getInt('pref_accent') ?? CadenzaColors.defaultAccent.toARGB32()),
       coverRounding: p.getDouble('pref_cover_rounding') ?? 16.0,
       ambientParticles: p.getString('pref_particles') ?? 'off',
@@ -243,6 +258,9 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
     await p.setInt('pref_liquid_intensity', state.liquidIntensity);
     await p.setBool('pref_liquid_rim', state.liquidRim);
     await p.setBool('pref_liquid_cards', state.liquidCards);
+    await p.setBool('pref_oled_mode', state.oledMode);
+    await p.setBool('pref_cover_color_theming', state.coverColorTheming);
+    await p.setString('pref_player_style', state.playerStyle);
     await p.setInt('pref_accent', state.accent.toARGB32());
     await p.setDouble('pref_cover_rounding', state.coverRounding);
     await p.setString('pref_particles', state.ambientParticles);
@@ -352,6 +370,89 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
   void setLyricsFont(String v) {
     final normalized = (v == 'serif' || v == 'mono') ? v : 'sans';
     state = state.copyWith(lyricsFont: normalized);
+    _save();
+  }
+
+  void setOledMode(bool v) {
+    state = state.copyWith(oledMode: v);
+    _save();
+  }
+
+  void setCoverColorTheming(bool v) {
+    state = state.copyWith(coverColorTheming: v);
+    _save();
+  }
+
+  void setPlayerStyle(String style) {
+    final valid = const {'edge', 'square', 'vinyl', 'minimal'};
+    final next = valid.contains(style) ? style : 'edge';
+    state = state.copyWith(playerStyle: next);
+    _save();
+  }
+
+  Future<void> syncCoverAccent(String imageUrl) async {
+    if (!state.coverColorTheming || imageUrl.isEmpty) return;
+    try {
+      final scheme = await ColorScheme.fromImageProvider(
+        provider: NetworkImage(imageUrl),
+        brightness: Brightness.dark,
+      );
+      final hsl = HSLColor.fromColor(scheme.primary);
+      final vibrant = hsl
+          .withSaturation(hsl.saturation.clamp(0.45, 0.88))
+          .withLightness(hsl.lightness.clamp(0.56, 0.72))
+          .toColor();
+      if (state.coverColorTheming) {
+        state = state.copyWith(accent: vibrant);
+      }
+    } catch (_) {}
+  }
+
+  void applyThemePreset(String preset) {
+    switch (preset) {
+      case 'oled':
+        state = state.copyWith(
+          oledMode: true,
+          liquidGlass: false,
+          accent: const Color(0xFF38BDF8),
+          playerStyle: 'edge',
+        );
+        break;
+      case 'vinyl':
+        state = state.copyWith(
+          oledMode: false,
+          liquidGlass: false,
+          accent: const Color(0xFFF5A623),
+          playerStyle: 'vinyl',
+        );
+        break;
+      case 'glass':
+        state = state.copyWith(
+          oledMode: false,
+          liquidGlass: true,
+          liquidIntensity: 60,
+          liquidRim: true,
+          accent: const Color(0xFFA78BFA),
+          playerStyle: 'edge',
+        );
+        break;
+      case 'minimal':
+        state = state.copyWith(
+          oledMode: true,
+          liquidGlass: false,
+          accent: const Color(0xFFF8FAFC),
+          playerStyle: 'minimal',
+        );
+        break;
+      default: // 'slate'
+        state = state.copyWith(
+          oledMode: false,
+          liquidGlass: false,
+          accent: CadenzaColors.defaultAccent,
+          playerStyle: 'edge',
+        );
+        break;
+    }
     _save();
   }
   void setLyricsTextScale(double v) { state = state.copyWith(lyricsTextScale: v.clamp(0.75, 1.4)); _save(); }

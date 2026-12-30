@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
@@ -43,9 +44,11 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     with TickerProviderStateMixin {
   _PlayerView _view = _PlayerView.cover;
   bool _zenLyrics = false;
+  String? _lastAccentThumb;
   final ValueNotifier<double> _pullOffset = ValueNotifier<double>(0.0);
   late final AnimationController _springBackCtrl;
   late final AnimationController _coverMorphCtrl;
+  late final AnimationController _vinylSpinCtrl;
   double _springStartDy = 0.0;
 
   final GlobalKey _compactCoverKey = GlobalKey();
@@ -76,6 +79,10 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
           setState(() => _morphingCover = false);
         }
       });
+    _vinylSpinCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 12),
+    );
   }
 
   Rect? _rectForKey(GlobalKey key) {
@@ -147,6 +154,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
 
   @override
   void dispose() {
+    _vinylSpinCtrl.dispose();
     _coverMorphCtrl.dispose();
     _springBackCtrl.dispose();
     _pullOffset.dispose();
@@ -181,7 +189,25 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
 
     final pad = MediaQuery.of(context).padding;
     final screenH = MediaQuery.of(context).size.height;
-    final edgeToEdge = ref.watch(appPrefsProvider.select((p) => p.edgeToEdgePlayer));
+    final playerStyle = ref.watch(themeSettingsProvider.select((t) => t.playerStyle));
+    final oledMode = ref.watch(themeSettingsProvider.select((t) => t.oledMode));
+    final coverColorTheming = ref.watch(themeSettingsProvider.select((t) => t.coverColorTheming));
+    final edgeToEdge = playerStyle == 'edge' && ref.watch(appPrefsProvider.select((p) => p.edgeToEdgePlayer));
+
+    if (coverColorTheming && song.thumbnail.isNotEmpty && _lastAccentThumb != song.thumbnail) {
+      _lastAccentThumb = song.thumbnail;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          ref.read(themeSettingsProvider.notifier).syncCoverAccent(song.thumbnail);
+        }
+      });
+    }
+
+    if (playerStyle == 'vinyl' && isPlaying && _view == _PlayerView.cover) {
+      if (!_vinylSpinCtrl.isAnimating) _vinylSpinCtrl.repeat();
+    } else if (_vinylSpinCtrl.isAnimating) {
+      _vinylSpinCtrl.stop();
+    }
 
     final animBackdrop = ref.watch(themeSettingsProvider.select((t) => t.animatedBackdrop));
     final animCovers = ref.watch(themeSettingsProvider.select((t) => t.animatedCovers));
@@ -191,11 +217,16 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
       child: Stack(
         fit: StackFit.expand,
         children: [
-          WarpedBackdrop(
-            imageUrl: song.thumbnail,
-            playing: isPlaying && animBackdrop && !dataSaver,
-            fallbackAccent: accent,
-          ),
+          if (playerStyle == 'minimal' && oledMode)
+            const ColoredBox(color: Colors.black)
+          else
+            WarpedBackdrop(
+              imageUrl: song.thumbnail,
+              playing: isPlaying && animBackdrop && !dataSaver,
+              fallbackAccent: accent,
+            ),
+          if (playerStyle == 'minimal')
+            ColoredBox(color: Colors.black.withValues(alpha: oledMode ? 0.65 : 0.45)),
           // True Edge-to-Edge full-bleed artwork (exact port of phone_player.rs:255):
           // Razor-sharp from y=0 behind the status bar down to 54%, then smoothly melts out to 0% alpha!
           if (edgeToEdge && _view == _PlayerView.cover) ...[
@@ -765,7 +796,8 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     Color accent,
     LibraryController libCtrl,
   ) {
-    final edgeToEdge = ref.watch(appPrefsProvider.select((p) => p.edgeToEdgePlayer));
+    final playerStyle = ref.watch(themeSettingsProvider.select((t) => t.playerStyle));
+    final edgeToEdge = playerStyle == 'edge' && ref.watch(appPrefsProvider.select((p) => p.edgeToEdgePlayer));
     final lyricsAsync = ref.watch(songLyricsProvider(song));
     final lyricsRes = lyricsAsync.asData?.value;
     final offsetMs = ref.watch(themeSettingsProvider.select((t) => t.lyricsOffsetMs));
@@ -812,7 +844,112 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
         child: Column(
           mainAxisAlignment: MainAxisAlignment.end,
           children: [
-          if (!edgeToEdge) ...[
+          if (playerStyle == 'vinyl') ...[
+            Expanded(
+              child: LayoutBuilder(
+                builder: (ctx, box) {
+                  final maxSide = (box.maxHeight - 16).clamp(170.0, 290.0);
+                  final side = maxSide < box.maxWidth ? maxSide : box.maxWidth;
+                  return Center(
+                    child: AnimatedScale(
+                      scale: isPlaying ? 1.0 : 0.90,
+                      duration: const Duration(milliseconds: 360),
+                      curve: Curves.easeOutCubic,
+                      child: AnimatedBuilder(
+                        animation: _vinylSpinCtrl,
+                        builder: (_, child) => Transform.rotate(
+                          angle: _vinylSpinCtrl.value * math.pi * 2.0,
+                          child: child,
+                        ),
+                        child: Container(
+                          key: _studioCoverKey,
+                          width: side,
+                          height: side,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: const Color(0xFF0A0B0F),
+                            border: Border.all(color: Colors.white.withValues(alpha: 0.14), width: 1.5),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: isPlaying ? 0.62 : 0.35),
+                                blurRadius: isPlaying ? 38 : 20,
+                                offset: Offset(0, isPlaying ? 14 : 8),
+                              ),
+                            ],
+                          ),
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              for (final frac in const [0.88, 0.78, 0.68, 0.58])
+                                Container(
+                                  width: side * frac,
+                                  height: side * frac,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: Colors.white.withValues(alpha: 0.055),
+                                      width: 1.0,
+                                    ),
+                                  ),
+                                ),
+                              ClipOval(
+                                child: SizedBox(
+                                  width: side * 0.48,
+                                  height: side * 0.48,
+                                  child: _coverImage(song.thumbnail, accent),
+                                ),
+                              ),
+                              Container(
+                                width: side * 0.08,
+                                height: side * 0.08,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: const Color(0xFF0B0D12),
+                                  border: Border.all(color: Colors.white.withValues(alpha: 0.32), width: 1.5),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 8),
+          ] else if (playerStyle == 'minimal') ...[
+            Expanded(
+              child: Center(
+                child: AnimatedScale(
+                  scale: isPlaying ? 1.0 : 0.92,
+                  duration: const Duration(milliseconds: 340),
+                  curve: Curves.easeOutCubic,
+                  child: Container(
+                    key: _studioCoverKey,
+                    width: 124,
+                    height: 124,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.48),
+                          blurRadius: 28,
+                          offset: const Offset(0, 12),
+                        ),
+                      ],
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(20),
+                      child: _coverImage(song.thumbnail, accent),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+          ] else if (!edgeToEdge) ...[
             Expanded(
               child: LayoutBuilder(
                 builder: (ctx, box) {

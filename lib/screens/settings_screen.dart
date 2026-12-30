@@ -1809,11 +1809,164 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   List<Widget> _customisationTab(ThemeSettings theme) {
     final tCtrl = ref.read(themeSettingsProvider.notifier);
+    final pCtrl = ref.read(appPrefsProvider.notifier);
+    final curSong = ref.watch(playerProvider.select((p) => p.current));
     final wpName = theme.wallpaperPath != null ? p.basename(theme.wallpaperPath!) : 'Default Studio Slate mesh';
+    final styleLabel = switch (theme.playerStyle) {
+      'vinyl' => 'Spinning Vinyl',
+      'minimal' => 'Minimal',
+      'square' => 'Studio Square',
+      _ => 'Edge to edge',
+    };
 
     return [
       const Text('Customisation', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800)),
       const SizedBox(height: 14),
+      _sectionHeader('Live Preview & Presets'),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'LIVE PREVIEW',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.9,
+                    color: Colors.white.withValues(alpha: 0.55),
+                  ),
+                ),
+                Text(
+                  '${theme.oledMode ? 'Pure OLED' : 'Studio Slate'} · $styleLabel',
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: theme.accent),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 240),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: theme.oledMode ? Colors.black : CadenzaColors.bg,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: theme.accent.withValues(alpha: 0.35)),
+              ),
+              child: Row(
+                children: [
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 240),
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(
+                      color: theme.accent.withValues(alpha: 0.20),
+                      borderRadius: BorderRadius.circular(
+                        theme.playerStyle == 'vinyl' ? 22 : (theme.coverRounding * 0.65).clamp(4.0, 14.0),
+                      ),
+                      border: Border.all(color: theme.accent.withValues(alpha: 0.55)),
+                    ),
+                    child: Icon(
+                      theme.playerStyle == 'vinyl' ? Icons.album_rounded : Icons.music_note_rounded,
+                      color: theme.accent,
+                      size: 20,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          curSong?.title ?? 'Midnight City',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: Colors.white),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          curSong?.artist ?? 'Cadenza Live Preview',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 11.5, color: CadenzaColors.textSecondary),
+                        ),
+                        const SizedBox(height: 6),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(2),
+                          child: LinearProgressIndicator(
+                            value: 0.58,
+                            minHeight: 3.5,
+                            backgroundColor: Colors.white.withValues(alpha: 0.14),
+                            valueColor: AlwaysStoppedAnimation<Color>(theme.accent),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(color: theme.accent, shape: BoxShape.circle),
+                    child: const Icon(Icons.play_arrow_rounded, color: Colors.black, size: 20),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final (key, label) in const [
+                  ('slate', 'Studio Slate'),
+                  ('oled', 'Pure OLED'),
+                  ('vinyl', 'Warm Vinyl'),
+                  ('glass', 'Midnight Glass'),
+                  ('minimal', 'Minimal Mono'),
+                ])
+                  _optionPill(label, false, () {
+                    tCtrl.applyThemePreset(key);
+                    pCtrl.setEdgeToEdge(key == 'slate' || key == 'oled' || key == 'glass');
+                    ref.read(toastProvider.notifier).show('$label theme applied');
+                  }),
+              ],
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 14),
+      GlassSurface(
+        borderRadius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+        child: Column(
+          children: [
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Pure Black OLED mode', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('True #000000 canvas for zero backlight glow & battery savings', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: theme.oledMode,
+              onChanged: tCtrl.setOledMode,
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Cover color theming', style: TextStyle(fontWeight: FontWeight.w600)),
+              subtitle: const Text('Dynamically tint accents to match the playing album cover', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+              value: theme.coverColorTheming,
+              onChanged: (v) {
+                tCtrl.setCoverColorTheming(v);
+                if (v && curSong != null && curSong.thumbnail.isNotEmpty) {
+                  tCtrl.syncCoverAccent(curSong.thumbnail);
+                }
+              },
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 16),
       _sectionHeader('Theme & Wallpaper'),
       GlassSurface(
         borderRadius: 20,
@@ -1991,11 +2144,35 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
       Row(
         children: [
           Expanded(
-            child: _playerStyleCard('Edge to edge', prefs.edgeToEdgePlayer, () => pCtrl.setEdgeToEdge(true)),
+            child: _playerStyleCard('Edge to edge', theme.playerStyle == 'edge', () {
+              tCtrl.setPlayerStyle('edge');
+              pCtrl.setEdgeToEdge(true);
+            }),
           ),
           const SizedBox(width: 10),
           Expanded(
-            child: _playerStyleCard('Studio Square', !prefs.edgeToEdgePlayer, () => pCtrl.setEdgeToEdge(false)),
+            child: _playerStyleCard('Studio Square', theme.playerStyle == 'square', () {
+              tCtrl.setPlayerStyle('square');
+              pCtrl.setEdgeToEdge(false);
+            }),
+          ),
+        ],
+      ),
+      const SizedBox(height: 10),
+      Row(
+        children: [
+          Expanded(
+            child: _playerStyleCard('Spinning Vinyl', theme.playerStyle == 'vinyl', () {
+              tCtrl.setPlayerStyle('vinyl');
+              pCtrl.setEdgeToEdge(false);
+            }),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: _playerStyleCard('Minimal', theme.playerStyle == 'minimal', () {
+              tCtrl.setPlayerStyle('minimal');
+              pCtrl.setEdgeToEdge(false);
+            }),
           ),
         ],
       ),

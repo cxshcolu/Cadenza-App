@@ -73,6 +73,8 @@ struct DiscordApi {
     void (*Assets_Drop)(Opaque*);
     void (*Assets_SetLargeImage)(Opaque*, DiscordString*);
     void (*Assets_SetLargeText)(Opaque*, DiscordString*);
+    void (*Assets_SetSmallImage)(Opaque*, DiscordString*);
+    void (*Assets_SetSmallText)(Opaque*, DiscordString*);
     void (*Timestamps_Init)(Opaque*);
     void (*Timestamps_Drop)(Opaque*);
     void (*Timestamps_SetStart)(Opaque*, uint64_t);
@@ -95,6 +97,8 @@ struct PresenceData {
     std::string artist;
     std::string album;
     std::string coverUrl;
+    std::string smallImageUrl;
+    std::string smallText;
     int64_t startMs = 0;
     int64_t endMs = 0;
     int32_t kind = 2; // 2 = Listening
@@ -158,14 +162,24 @@ static void push_presence_now(const PresenceData& p) {
         auto s = to_dstr(p.artist);
         g_api.Activity_SetState(&act, &s);
     }
-    if (!p.coverUrl.empty()) {
+    if (!p.coverUrl.empty() || !p.smallImageUrl.empty()) {
         Opaque assets{nullptr};
         g_api.Assets_Init(&assets);
-        auto img = to_dstr(p.coverUrl);
-        g_api.Assets_SetLargeImage(&assets, &img);
-        if (!p.album.empty()) {
-            auto txt = to_dstr(p.album);
-            g_api.Assets_SetLargeText(&assets, &txt);
+        if (!p.coverUrl.empty()) {
+            auto img = to_dstr(p.coverUrl);
+            g_api.Assets_SetLargeImage(&assets, &img);
+            if (!p.album.empty()) {
+                auto txt = to_dstr(p.album);
+                g_api.Assets_SetLargeText(&assets, &txt);
+            }
+        }
+        if (!p.smallImageUrl.empty() && g_api.Assets_SetSmallImage) {
+            auto simg = to_dstr(p.smallImageUrl);
+            g_api.Assets_SetSmallImage(&assets, &simg);
+            if (!p.smallText.empty() && g_api.Assets_SetSmallText) {
+                auto stxt = to_dstr(p.smallText);
+                g_api.Assets_SetSmallText(&assets, &stxt);
+            }
         }
         g_api.Activity_SetAssets(&act, &assets);
         g_api.Assets_Drop(&assets);
@@ -299,6 +313,8 @@ static bool load_discord_api() {
     LOAD(Assets_Drop, "Discord_ActivityAssets_Drop");
     LOAD(Assets_SetLargeImage, "Discord_ActivityAssets_SetLargeImage");
     LOAD(Assets_SetLargeText, "Discord_ActivityAssets_SetLargeText");
+    g_api.Assets_SetSmallImage = reinterpret_cast<decltype(g_api.Assets_SetSmallImage)>(dlsym(lib, "Discord_ActivityAssets_SetSmallImage"));
+    g_api.Assets_SetSmallText = reinterpret_cast<decltype(g_api.Assets_SetSmallText)>(dlsym(lib, "Discord_ActivityAssets_SetSmallText"));
     LOAD(Timestamps_Init, "Discord_ActivityTimestamps_Init");
     LOAD(Timestamps_Drop, "Discord_ActivityTimestamps_Drop");
     LOAD(Timestamps_SetStart, "Discord_ActivityTimestamps_SetStart");
@@ -442,7 +458,7 @@ Java_com_cxshcolu_cadenza_1mobile_MainActivity_nativeDiscordDisconnect(JNIEnv*, 
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_cxshcolu_cadenza_1mobile_MainActivity_nativeDiscordPresence(
-    JNIEnv* env, jobject, jboolean clear, jstring title, jstring artist, jstring album, jstring cover, jlong startMs, jlong endMs, jint kind) {
+    JNIEnv* env, jobject, jboolean clear, jstring title, jstring artist, jstring album, jstring cover, jstring smallImage, jstring smallText, jlong startMs, jlong endMs, jint kind) {
     Command c;
     c.type = Command::SetPresence;
     c.presence.clear = (clear == JNI_TRUE);
@@ -450,6 +466,8 @@ Java_com_cxshcolu_cadenza_1mobile_MainActivity_nativeDiscordPresence(
     c.presence.artist = j2s(env, artist);
     c.presence.album = j2s(env, album);
     c.presence.coverUrl = j2s(env, cover);
+    c.presence.smallImageUrl = j2s(env, smallImage);
+    c.presence.smallText = j2s(env, smallText);
     c.presence.startMs = static_cast<int64_t>(startMs);
     c.presence.endMs = static_cast<int64_t>(endMs);
     c.presence.kind = static_cast<int32_t>(kind);
