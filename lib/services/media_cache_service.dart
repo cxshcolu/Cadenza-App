@@ -10,7 +10,7 @@ class MediaCacheService {
   MediaCacheService._();
   static final MediaCacheService instance = MediaCacheService._();
 
-  static const int _maxAudioCacheBytes = 250 * 1024 * 1024; // 250 MB LRU cap
+  static const int _maxAudioCacheBytes = 500 * 1024 * 1024; // 500 MB LRU cap (includes M4A & FLAC)
   static const int _maxLyricsFiles = 500;
 
   final HttpClient _http = HttpClient()
@@ -153,7 +153,7 @@ class MediaCacheService {
       final dir = await _getAudioDir();
       final files = await dir
           .list()
-          .where((e) => e is File && e.path.endsWith('.m4a'))
+          .where((e) => e is File && (e.path.endsWith('.m4a') || e.path.endsWith('.flac')))
           .cast<File>()
           .toList();
       final stats = <(File, int, DateTime)>[];

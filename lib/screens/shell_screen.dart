@@ -99,20 +99,23 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
     WidgetsBinding.instance.addPostFrameCallback((_) {
       ref.read(connectProvider);
       _maybeCheckUpdates();
-      // Pre-initialize animated cover immediately on launch if a track was restored
-      final st = ref.read(playerProvider);
-      final song = st.current;
-      final enabled = ref.read(themeSettingsProvider).animatedCovers &&
-          !ref.read(playbackPrefsProvider).dataSaver;
-      if (song != null && enabled) {
-        final edgeToEdge = ref.read(appPrefsProvider).edgeToEdgePlayer;
-        AnimatedCoverService.instance.prepareForSong(
-          song,
-          playing: st.playing,
-          enabled: true,
-          preferTall: edgeToEdge,
-        );
-      }
+      // Defer animated cover warm-up slightly so first-frame interactive startup stays <400ms
+      Future<void>.delayed(const Duration(milliseconds: 250), () {
+        if (!mounted) return;
+        final st = ref.read(playerProvider);
+        final song = st.current;
+        final enabled = ref.read(themeSettingsProvider).animatedCovers &&
+            !ref.read(playbackPrefsProvider).dataSaver;
+        if (song != null && enabled) {
+          final edgeToEdge = ref.read(appPrefsProvider).edgeToEdgePlayer;
+          AnimatedCoverService.instance.prepareForSong(
+            song,
+            playing: st.playing,
+            enabled: true,
+            preferTall: edgeToEdge,
+          );
+        }
+      });
     });
   }
 

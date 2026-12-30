@@ -81,6 +81,8 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
 
   // Sleep timer
   Timer? _sleepTimer;
+  Timer? _sleepFadeTimer;
+  double? _sleepPreFadeVol;
   DateTime? _sleepUntil;
   bool _sleepAfterTrack = false;
 
@@ -152,13 +154,23 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     _loudness = AndroidLoudnessEnhancer();
     // Only attach AndroidEqualizer in just_audio's pipeline; Peak Limiter, Preamp & 8D Stereo Pan
     // run cleanly through native DynamicsProcessing so hardware volume controls are NEVER hijacked!
+    // Generous 15s-50s lookahead buffer prevents hiccups on Wi-Fi <-> 5G handoffs.
+    const loadCfg = AudioLoadConfiguration(
+      androidLoadControl: AndroidLoadControl(
+        minBufferDuration: Duration(seconds: 15),
+        maxBufferDuration: Duration(seconds: 50),
+        bufferForPlaybackDuration: Duration(milliseconds: 1200),
+        bufferForPlaybackAfterRebufferDuration: Duration(seconds: 2),
+      ),
+    );
     _player = Platform.isAndroid
         ? AudioPlayer(
+            audioLoadConfiguration: loadCfg,
             audioPipeline: AudioPipeline(
               androidAudioEffects: [_equalizer],
             ),
           )
-        : AudioPlayer();
+        : AudioPlayer(audioLoadConfiguration: loadCfg);
     _initSession();
     _bindPlayer(_player);
     _persistTimer = Timer.periodic(const Duration(seconds: 3), (_) {
@@ -380,18 +392,59 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
 
   void setSleepTimer(Duration? duration, {bool afterTrack = false}) {
     _sleepTimer?.cancel();
+    _sleepFadeTimer?.cancel();
+    if (_sleepPreFadeVol != null) {
+      unawaited(_player.setVolume(_sleepPreFadeVol!).catchError((_) {}));
+      _sleepPreFadeVol = null;
+    }
     _sleepUntil = null;
     _sleepAfterTrack = afterTrack;
     if (duration != null && duration.inSeconds > 0) {
       _sleepUntil = DateTime.now().add(duration);
-      _sleepTimer = Timer(duration, () {
-        _sleepUntil = null;
-        _sleepAfterTrack = false;
-        pause();
-        _stateController.add(null);
-      });
+      const fadeSecs = 15;
+      final fadeDelay = duration.inSeconds > fadeSecs + 3
+          ? Duration(seconds: duration.inSeconds - fadeSecs)
+          : Duration.zero;
+
+      if (duration.inSeconds > fadeSecs + 3) {
+        _sleepTimer = Timer(fadeDelay, () => _runSleepFadeOut(fadeSecs));
+      } else {
+        _sleepTimer = Timer(duration, () {
+          _sleepUntil = null;
+          _sleepAfterTrack = false;
+          pause();
+          _stateController.add(null);
+        });
+      }
     }
     _stateController.add(null);
+  }
+
+  void _runSleepFadeOut(int fadeSecs) {
+    _sleepFadeTimer?.cancel();
+    final startVol = _player.volume.clamp(0.05, 1.0);
+    _sleepPreFadeVol = startVol;
+    const stepMs = 250;
+    final totalSteps = (fadeSecs * 1000 / stepMs).round().clamp(4, 120);
+    var step = 0;
+    _sleepFadeTimer = Timer.periodic(const Duration(milliseconds: stepMs), (t) {
+      step++;
+      final p = (step / totalSteps).clamp(0.0, 1.0);
+      // Smooth equal-power cosine fade-out over the final 15 seconds
+      final vol = (startVol * math.cos(p * math.pi * 0.5)).clamp(0.0, 1.0);
+      unawaited(_player.setVolume(vol).catchError((_) {}));
+      if (step >= totalSteps) {
+        t.cancel();
+        _sleepUntil = null;
+        _sleepAfterTrack = false;
+        unawaited(pause().then((_) async {
+          final restore = _sleepPreFadeVol ?? 1.0;
+          _sleepPreFadeVol = null;
+          await _player.setVolume(restore).catchError((_) {});
+        }));
+        _stateController.add(null);
+      }
+    });
   }
 
   void removeAt(int idx) {
@@ -825,26 +878,44 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   void _scheduleNextTrackPreload() {
     _preloadNextTimer?.cancel();
     if (dataSaver || _index < 0 || _index + 1 >= _songs.length) return;
-    final nextSong = _songs[_index + 1];
-    if (nextSong.isLocal) return;
-    // Pre-warm the next song (including full FLAC disk cache when in Lossless mode) so skipping is instant with zero buffer
+    // Pre-warm the next 2 tracks (streams + full FLAC disk cache in Lossless mode) for instant 0ms skips
+    final upcoming = <SongItem>[
+      for (var offset = 1; offset <= 2; offset++)
+        if (_index + offset < _songs.length && !_songs[_index + offset].isLocal)
+          _songs[_index + offset],
+    ];
+    if (upcoming.isEmpty) return;
+
     _preloadNextTimer = Timer(const Duration(seconds: 2), () {
       if (_player.processingState != ProcessingState.ready || !_player.playing) return;
-      if (InnerTubeService.preferredQuality == 'Lossless' && losslessUpgrader != null) {
-        unawaited(() async {
-          try {
-            final existing = await MediaCacheService.instance.existingCachedAudio(nextSong.id);
-            if (existing != null && existing.toLowerCase().endsWith('.flac')) return;
-            final flac = _warmFlacFor(nextSong.id) ?? await losslessUpgrader!(nextSong);
-            if (flac != null && flac.url.isNotEmpty) {
-              _rememberWarmFlac(nextSong.id, flac);
-              MediaCacheService.instance.cacheStreamInBackground(nextSong.id, flac);
-            }
-          } catch (_) {}
-        }());
-      } else if (streamResolver != null) {
-        unawaited(streamResolver!(nextSong, forceRefresh: false).catchError((_) => null));
-      }
+      unawaited(() async {
+        for (var i = 0; i < upcoming.length; i++) {
+          final target = upcoming[i];
+          if (InnerTubeService.preferredQuality == 'Lossless' && losslessUpgrader != null) {
+            try {
+              final existing = await MediaCacheService.instance.existingCachedAudio(target.id);
+              if (existing == null || !existing.toLowerCase().endsWith('.flac')) {
+                final flac = _warmFlacFor(target.id) ?? await losslessUpgrader!(target);
+                if (flac != null && flac.url.isNotEmpty) {
+                  _rememberWarmFlac(target.id, flac);
+                  MediaCacheService.instance.cacheStreamInBackground(target.id, flac);
+                }
+              }
+            } catch (_) {}
+          } else if (streamResolver != null) {
+            try {
+              final resolved = await streamResolver!(target, forceRefresh: false);
+              if (resolved != null && !resolved.isLocalFile && resolved.url.isNotEmpty) {
+                MediaCacheService.instance.cacheStreamInBackground(target.id, resolved);
+              }
+            } catch (_) {}
+          }
+          // Small stagger before pre-warming track +2 so track +1 gets full bandwidth first
+          if (i + 1 < upcoming.length) {
+            await Future<void>.delayed(const Duration(seconds: 3));
+          }
+        }
+      }());
     });
   }
 
@@ -1261,6 +1332,8 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   @override
   Future<void> stop() async {
     _fadeTimer?.cancel();
+    _sleepTimer?.cancel();
+    _sleepFadeTimer?.cancel();
     _eightDTimer?.cancel();
     _persistTimer?.cancel();
     await _persistSessionNow();
