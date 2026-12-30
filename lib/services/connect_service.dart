@@ -76,6 +76,8 @@ class ConnectState {
   final LiveSessionState? remoteSession;
   final int remoteReceivedAtMs;
   final bool tableAvailable;
+  final String? jamCode;
+  final bool isJamHost;
 
   const ConnectState({
     this.myDeviceId = '',
@@ -84,7 +86,11 @@ class ConnectState {
     this.remoteSession,
     this.remoteReceivedAtMs = 0,
     this.tableAvailable = true,
+    this.jamCode,
+    this.isJamHost = false,
   });
+
+  bool get inJam => jamCode != null && jamCode!.isNotEmpty;
 
   bool get isPlayingRemotely {
     final s = remoteSession;
@@ -105,6 +111,9 @@ class ConnectState {
     int? remoteReceivedAtMs,
     bool clearRemote = false,
     bool? tableAvailable,
+    String? jamCode,
+    bool clearJam = false,
+    bool? isJamHost,
   }) =>
       ConnectState(
         myDeviceId: myDeviceId ?? this.myDeviceId,
@@ -116,6 +125,8 @@ class ConnectState {
             : (remoteReceivedAtMs ??
                 (remoteSession != null ? DateTime.now().millisecondsSinceEpoch : this.remoteReceivedAtMs)),
         tableAvailable: tableAvailable ?? this.tableAvailable,
+        jamCode: clearJam ? null : (jamCode ?? this.jamCode),
+        isJamHost: clearJam ? false : (isJamHost ?? this.isJamHost),
       );
 }
 
@@ -188,14 +199,42 @@ class ConnectController extends Notifier<ConnectState> {
     final currentMs = _smoothRemotePositionMs();
     final drift = incomingMs - currentMs;
     if (drift.abs() > 1400) {
-      // Real seek on Desktop — snap immediately
+      // Real seek on remote device — snap immediately
       _anchorPosMs = incomingMs.toDouble();
       _anchorLocalMs = nowLocal;
-    } else if (drift.abs() > 180) {
-      // Gentle 30% convergence so lyrics stay locked without stuttering or snapping backwards
-      _anchorPosMs = currentMs + drift * 0.30;
+    } else if (drift > 180) {
+      // Forward catch-up: gentle 25% PLL convergence so lyrics stay smoothly locked
+      _anchorPosMs = currentMs + drift * 0.25;
+      _anchorLocalMs = nowLocal;
+    } else if (drift < -900) {
+      // Only step backwards on a genuine rewind; ignore small network jitter so lyrics never stutter backwards
+      _anchorPosMs = currentMs + drift * 0.35;
       _anchorLocalMs = nowLocal;
     }
+  }
+
+  /// Starts a shareable Jam Session (Listen Together) and returns the 6-char room code (`JAM-XXXXXX`).
+  String startJamSession() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    final rng = math.Random.secure();
+    final suffix = List.generate(6, (_) => chars[rng.nextInt(chars.length)]).join();
+    final code = 'JAM-$suffix';
+    state = state.copyWith(jamCode: code, isJamHost: true);
+    _scheduleLocalPush();
+    return code;
+  }
+
+  /// Joins an existing Jam Session by room code.
+  void joinJamSession(String rawCode) {
+    final clean = rawCode.trim().toUpperCase();
+    if (clean.isEmpty) return;
+    final code = clean.startsWith('JAM-') ? clean : 'JAM-$clean';
+    state = state.copyWith(jamCode: code, isJamHost: false);
+  }
+
+  /// Leaves or ends the current Jam Session.
+  void leaveJamSession() {
+    state = state.copyWith(clearJam: true);
   }
 
   @override

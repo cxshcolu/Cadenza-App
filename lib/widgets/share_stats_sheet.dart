@@ -216,14 +216,17 @@ class _ShareStatsSheetState extends ConsumerState<_ShareStatsSheet> {
                             ),
                           ),
                           const SizedBox(height: 16),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
+                          Wrap(
+                            alignment: WrapAlignment.center,
+                            spacing: 8,
+                            runSpacing: 8,
                             children: [
                               for (final (id, label) in const [
                                 ('studio', 'Studio Glow'),
+                                ('wrapped', 'Wrapped'),
                                 ('liquid', 'Liquid Card'),
                                 ('obsidian', 'Obsidian'),
-                              ]) ...[
+                              ])
                                 SpringTap(
                                   onTap: () => setState(() => _style = id),
                                   child: Container(
@@ -247,8 +250,6 @@ class _ShareStatsSheetState extends ConsumerState<_ShareStatsSheet> {
                                     ),
                                   ),
                                 ),
-                                if (id != 'obsidian') const SizedBox(width: 8),
-                              ],
                             ],
                           ),
                           const SizedBox(height: 18),
@@ -362,6 +363,17 @@ class _ShareStatsSheetState extends ConsumerState<_ShareStatsSheet> {
             begin: Alignment.topLeft,
             end: Alignment.bottomRight,
             colors: [Color(0xFF0A0C12), Color(0xFF12151F), Color(0xFF090B10)],
+          ),
+        ),
+      'wrapped' => BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color.alphaBlend(accent.withValues(alpha: 0.42), const Color(0xFF161326)),
+              const Color(0xFF141122),
+              const Color(0xFF090B12),
+            ],
           ),
         ),
       'liquid' => BoxDecoration(

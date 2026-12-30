@@ -216,10 +216,11 @@ Future<void> showSongContextSheet(
             ListTile(
               dense: true,
               leading: const CadenzaIcon(CadenzaIcons.share, size: 18),
-              title: const Text('Share'),
+              title: const Text('Share track link'),
+              subtitle: const Text('Copies a clean Cadenza link', style: TextStyle(fontSize: 11.5, color: CadenzaColors.textSecondary)),
               onTap: () {
-                Clipboard.setData(ClipboardData(text: 'https://music.youtube.com/watch?v=${song.id}'));
-                ref.read(toastProvider.notifier).show('Copied link to "${song.title}"');
+                Clipboard.setData(ClipboardData(text: 'https://cxshcolu.me/cadenza?track=${song.id}'));
+                ref.read(toastProvider.notifier).show('Copied Cadenza link for "${song.title}"');
                 Navigator.of(ctx).pop();
               },
             ),

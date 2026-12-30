@@ -98,9 +98,34 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text(
-                'Library',
-                style: TextStyle(fontSize: 30, fontWeight: FontWeight.w900, color: CadenzaColors.text, letterSpacing: -0.6),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  const Text(
+                    'Library',
+                    style: TextStyle(fontSize: 30, fontWeight: FontWeight.w900, color: CadenzaColors.text, letterSpacing: -0.6),
+                  ),
+                  SpringTap(
+                    pressedScale: 0.92,
+                    onTap: () => _openImportPlaylistDialog(context, accent),
+                    child: GlassSurface(
+                      borderRadius: 14,
+                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.link_rounded, size: 15, color: accent),
+                          const SizedBox(width: 6),
+                          const Text(
+                            'Import',
+                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.white),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 2),
               Text(
@@ -171,6 +196,96 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       ),
       child: KeyedSubtree(key: ValueKey(viewKey), child: activeView),
     );
+  }
+
+  Future<void> _openImportPlaylistDialog(BuildContext context, Color accent) async {
+    final urlCtrl = TextEditingController();
+    bool importing = false;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          backgroundColor: const Color(0xFF141824),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          title: const Text('Import Playlist', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Paste a YouTube / YouTube Music playlist URL or a shared Cadenza playlist link.',
+                style: TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: urlCtrl,
+                autofocus: true,
+                style: const TextStyle(color: Colors.white, fontSize: 13.5),
+                decoration: InputDecoration(
+                  hintText: 'https://music.youtube.com/playlist?list=...',
+                  hintStyle: const TextStyle(color: CadenzaColors.textTertiary, fontSize: 12.5),
+                  filled: true,
+                  fillColor: Colors.white.withValues(alpha: 0.07),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: importing ? null : () => Navigator.of(ctx).pop(),
+              child: const Text('Cancel', style: TextStyle(color: CadenzaColors.textSecondary)),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(backgroundColor: accent, foregroundColor: Colors.black),
+              onPressed: importing
+                  ? null
+                  : () async {
+                      final raw = urlCtrl.text.trim();
+                      if (raw.isEmpty) return;
+                      setDlgState(() => importing = true);
+                      try {
+                        final uri = Uri.tryParse(raw);
+                        final libCtrl = ref.read(libraryProvider.notifier);
+                        final yt = ref.read(innerTubeProvider);
+                        if (uri != null && uri.queryParameters.containsKey('list')) {
+                          final listId = uri.queryParameters['list']!;
+                          final browseId = listId.startsWith('VL') ? listId : 'VL$listId';
+                          final col = await yt.fetchCollection(browseId);
+                          if (col.songs.isEmpty) {
+                            ref.read(toastProvider.notifier).show('No playable tracks found in that playlist.');
+                          } else {
+                            final name = col.title.isNotEmpty ? col.title : 'Imported YT Playlist';
+                            await libCtrl.saveQueueAsPlaylist(name, col.songs);
+                            ref.read(toastProvider.notifier).show('Imported "$name" (${col.songs.length} tracks)');
+                          }
+                        } else if (uri != null && uri.queryParameters.containsKey('ids')) {
+                          final name = (uri.queryParameters['pl'] ?? 'Shared Playlist').replaceAll('+', ' ');
+                          final ids = uri.queryParameters['ids']!.split(',').where((s) => s.trim().isNotEmpty).take(50).toList();
+                          final songs = <SongItem>[];
+                          for (final id in ids) {
+                            songs.add(SongItem(id: id.trim(), title: 'Track ${songs.length + 1}', artist: 'Shared Track', thumbnail: 'https://i.ytimg.com/vi/${id.trim()}/hqdefault.jpg'));
+                          }
+                          if (songs.isNotEmpty) {
+                            await libCtrl.saveQueueAsPlaylist(name, songs);
+                            ref.read(toastProvider.notifier).show('Imported shared playlist "$name" (${songs.length} tracks)');
+                          }
+                        } else {
+                          ref.read(toastProvider.notifier).show('Unsupported link. Paste a YouTube playlist or Cadenza link.');
+                        }
+                        if (ctx.mounted) Navigator.of(ctx).pop();
+                      } catch (_) {
+                        ref.read(toastProvider.notifier).show('Could not import playlist. Make sure it is public.');
+                        if (ctx.mounted) setDlgState(() => importing = false);
+                      }
+                    },
+              child: Text(importing ? 'Importing…' : 'Import', style: const TextStyle(fontWeight: FontWeight.w800)),
+            ),
+          ],
+        ),
+      ),
+    );
+    urlCtrl.dispose();
   }
 
   Widget _buildPlaylistsGrid(LibraryState lib, Color accent, double rounding) {
