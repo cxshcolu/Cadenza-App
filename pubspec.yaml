@@ -1,7 +1,7 @@
 name: cadenza_mobile
 description: "Cadenza Mobile — native Flutter music player for Android & iOS with Studio Slate & Liquid Glass UI."
 publish_to: 'none'
-version: 1.2.0+16842757
+version: 2.0.0+16842758
 
 environment:
   sdk: ^3.14.4
@@ -35,5 +35,23 @@ flutter:
   uses-material-design: true
   assets:
     - assets/
+  fonts:
+    - family: PlusJakartaSans
+      fonts:
+        - asset: assets/fonts/PlusJakartaSans.ttf
+    - family: Outfit
+      fonts:
+        - asset: assets/fonts/Outfit.ttf
+    - family: InstrumentSerif
+      fonts:
+        - asset: assets/fonts/InstrumentSerif-Regular.ttf
+        - asset: assets/fonts/InstrumentSerif-Italic.ttf
+          style: italic
+    - family: BricolageGrotesque
+      fonts:
+        - asset: assets/fonts/BricolageGrotesque.ttf
+    - family: DMSans
+      fonts:
+        - asset: assets/fonts/DMSans.ttf
   shaders:
     - shaders/vitro_glass.frag

@@ -206,6 +206,7 @@ class MediaCacheService {
       agent: m['a'] as String?,
       isBackground: (m['bg'] as bool?) ?? false,
       backing: rawBack is Map<String, dynamic> ? _decodeLyricLine(rawBack) : null,
+      subText: m['sub'] as String?,
     );
   }
 
@@ -215,6 +216,7 @@ class MediaCacheService {
         'x': l.text,
         if (l.agent != null) 'a': l.agent,
         if (l.isBackground) 'bg': true,
+        if (l.subText != null && l.subText!.isNotEmpty) 'sub': l.subText,
         if (l.words.isNotEmpty)
           'words': l.words
               .map((w) => {

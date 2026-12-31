@@ -851,7 +851,7 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
                 Text(
                   '${widget.song.title} · ${widget.song.artist}',
                   maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                  overflow: TextOverflow.fade,
                   style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
                 ),
               ],
@@ -1427,7 +1427,7 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
                         Text(
                           label,
                           maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                          overflow: TextOverflow.fade,
                           style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: Colors.white),
                         ),
                       ],
@@ -1593,14 +1593,14 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
                                 Text(
                                   widget.song.title,
                                   maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
+                                  overflow: TextOverflow.fade,
                                   style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: Colors.white),
                                 ),
                                 const SizedBox(height: 1),
                                 Text(
                                   widget.song.artist,
                                   maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
+                                  overflow: TextOverflow.fade,
                                   style: TextStyle(fontSize: 10.5, color: Colors.white.withValues(alpha: 0.72)),
                                 ),
                               ],
@@ -1841,7 +1841,7 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
             Text(
               label,
               maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+              overflow: TextOverflow.fade,
               style: TextStyle(
                 fontSize: 11.5,
                 fontWeight: active ? FontWeight.w800 : FontWeight.w600,
@@ -1997,7 +1997,7 @@ class _ShareLyricsSheetState extends ConsumerState<ShareLyricsSheet>
             Text(
               label,
               maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+              overflow: TextOverflow.fade,
               style: TextStyle(
                 fontSize: 11,
                 fontWeight: active ? FontWeight.w800 : FontWeight.w600,

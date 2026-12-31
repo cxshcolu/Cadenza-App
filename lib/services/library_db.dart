@@ -44,15 +44,44 @@ class ListeningStats {
   final int totalSeconds;
   final List<StatEntry> topTracks;
   final List<StatEntry> topArtists;
+  final int nightPlays;
+  final int peakHour; // 0..23
+  final int uniqueArtists;
+  final int monthPlays;
+  final int monthSeconds;
+  final List<StatEntry> monthTopTracks;
+  final List<StatEntry> monthTopArtists;
+  final int currentStreakDays;
+  final int longestStreakDays;
+  final List<({int year, int month})> availableMonths;
 
   const ListeningStats({
     this.totalPlays = 0,
     this.totalSeconds = 0,
     this.topTracks = const [],
     this.topArtists = const [],
+    this.nightPlays = 0,
+    this.peakHour = 21,
+    this.uniqueArtists = 0,
+    this.monthPlays = 0,
+    this.monthSeconds = 0,
+    this.monthTopTracks = const [],
+    this.monthTopArtists = const [],
+    this.currentStreakDays = 0,
+    this.longestStreakDays = 0,
+    this.availableMonths = const [],
   });
 
   int get totalMinutes => (totalSeconds / 60).round();
+  int get monthMinutes => (monthSeconds / 60).round();
+
+  String get peakWindowLabel {
+    if (peakHour >= 22 || peakHour < 4) return 'Late Night · 10 PM – 4 AM';
+    if (peakHour >= 4 && peakHour < 10) return 'Early Morning · 4 AM – 10 AM';
+    if (peakHour >= 10 && peakHour < 15) return 'Midday Flow · 10 AM – 3 PM';
+    if (peakHour >= 15 && peakHour < 19) return 'Golden Hour · 3 PM – 7 PM';
+    return 'Evening Session · 7 PM – 10 PM';
+  }
 }
 
 /// Persistent SQLite library (v2) for Liked Songs, Editable/Pinned Playlists, Listening Stats & Offline Downloads.
@@ -358,6 +387,12 @@ class LibraryDb {
   Future<int> recordPlay(SongItem song, {int? playedAtMs}) async {
     final db = await _open();
     final ts = playedAtMs ?? DateTime.now().millisecondsSinceEpoch;
+    // Prevent accidental double-counting within 25s (e.g. rapid replay or Connect handoff)
+    final dup = await db.rawQuery(
+      'SELECT id FROM listen_history WHERE song_id = ? AND ABS(played_at - ?) <= 25000 LIMIT 1',
+      [song.id, ts],
+    );
+    if (dup.isNotEmpty) return ts;
     await db.insert('listen_history', {
       'song_id': song.id,
       'title': song.title,
@@ -461,6 +496,141 @@ class LibraryDb {
         .toList();
   }
 
+  static List<String> _splitArtists(String raw) {
+    final cleaned = raw
+        .replaceAll(RegExp(r'\s*-\s*Topic$', caseSensitive: false), '')
+        .replaceAll(RegExp(r'VEVO$', caseSensitive: false), '')
+        .trim();
+    if (cleaned.isEmpty) return const [];
+    final parts = cleaned
+        .split(RegExp(r'\s*(?:,|&| feat\. | ft\. | featuring | with | x )\s*', caseSensitive: false))
+        .map((s) => s.trim())
+        .where((s) => s.length >= 2)
+        .toList();
+    return parts.isEmpty ? [cleaned] : parts;
+  }
+
+  static (List<StatEntry>, int) _aggregateSplitArtists(List<Map<String, Object?>> rows) {
+    final counts = <String, int>{};
+    final display = <String, String>{};
+    final soloThumb = <String, String>{};
+    final soloThumbPlays = <String, int>{};
+    final anyThumb = <String, String>{};
+    final anyThumbPlays = <String, int>{};
+    for (final r in rows) {
+      final rawArtist = (r['artist'] ?? '').toString();
+      final plays = (r['plays'] as num?)?.toInt() ?? 1;
+      final t = (r['thumbnail'] ?? '').toString();
+      final parts = _splitArtists(rawArtist);
+      final isSolo = parts.length == 1;
+      final seenInRow = <String>{};
+      for (final name in parts) {
+        final key = name.toLowerCase();
+        if (!seenInRow.add(key)) continue;
+        counts[key] = (counts[key] ?? 0) + plays;
+        display.putIfAbsent(key, () => name);
+        if (t.isNotEmpty) {
+          if (isSolo && plays >= (soloThumbPlays[key] ?? -1)) {
+            soloThumb[key] = t;
+            soloThumbPlays[key] = plays;
+          }
+          if (plays >= (anyThumbPlays[key] ?? -1)) {
+            anyThumb[key] = t;
+            anyThumbPlays[key] = plays;
+          }
+        }
+      }
+    }
+    final sorted = counts.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+    final top = sorted.take(10).map((e) {
+      final name = display[e.key] ?? e.key;
+      return StatEntry(
+        id: name,
+        title: name,
+        subtitle: '${e.value} plays',
+        thumbnail: soloThumb[e.key] ?? anyThumb[e.key] ?? '',
+        plays: e.value,
+      );
+    }).toList();
+    return (top, counts.length);
+  }
+
+  /// Compute full listening stats for any specific calendar month (for Previous Months Archive & Wrapped).
+  Future<ListeningStats> getStatsForMonth(int year, int month) async {
+    final db = await _open();
+    final startMs = DateTime(year, month, 1).millisecondsSinceEpoch;
+    final endMs = DateTime(year, month + 1, 1).millisecondsSinceEpoch;
+
+    final totals = await db.rawQuery(
+      'SELECT COUNT(*) as plays, COALESCE(SUM(duration_secs), 0) as secs FROM listen_history WHERE played_at >= ? AND played_at < ?',
+      [startMs, endMs],
+    );
+    final plays = (totals.first['plays'] as num?)?.toInt() ?? 0;
+    final secs = (totals.first['secs'] as num?)?.toInt() ?? 0;
+
+    final trackRows = await db.rawQuery('''
+      SELECT song_id, title, artist, thumbnail, COUNT(*) as plays
+      FROM listen_history
+      WHERE played_at >= ? AND played_at < ?
+      GROUP BY song_id
+      ORDER BY plays DESC
+      LIMIT 10
+    ''', [startMs, endMs]);
+    final topTracks = trackRows
+        .map((r) => StatEntry(
+              id: r['song_id'] as String,
+              title: r['title'] as String,
+              subtitle: r['artist'] as String,
+              thumbnail: r['thumbnail'] as String,
+              plays: (r['plays'] as num).toInt(),
+            ))
+        .toList();
+
+    final artistRows = await db.rawQuery('''
+      SELECT artist, thumbnail, COUNT(*) as plays
+      FROM listen_history
+      WHERE played_at >= ? AND played_at < ? AND artist != ''
+      GROUP BY artist
+    ''', [startMs, endMs]);
+    final (topArtists, uniqueArtists) = _aggregateSplitArtists(artistRows);
+
+    final tsRows = await db.rawQuery(
+      'SELECT played_at FROM listen_history WHERE played_at >= ? AND played_at < ?',
+      [startMs, endMs],
+    );
+    final hourBuckets = List<int>.filled(24, 0);
+    var nightPlays = 0;
+    for (final r in tsRows) {
+      final raw = (r['played_at'] as num?)?.toInt() ?? 0;
+      if (raw <= 0) continue;
+      final dt = DateTime.fromMillisecondsSinceEpoch(raw < 100000000000 ? raw * 1000 : raw);
+      hourBuckets[dt.hour]++;
+      if (dt.hour >= 23 || dt.hour < 4) nightPlays++;
+    }
+    var peakHour = 21;
+    var bestBucket = 0;
+    for (var h = 0; h < 24; h++) {
+      if (hourBuckets[h] > bestBucket) {
+        bestBucket = hourBuckets[h];
+        peakHour = h;
+      }
+    }
+
+    return ListeningStats(
+      totalPlays: plays,
+      totalSeconds: secs,
+      topTracks: topTracks,
+      topArtists: topArtists,
+      nightPlays: nightPlays,
+      peakHour: peakHour,
+      uniqueArtists: uniqueArtists,
+      monthPlays: plays,
+      monthSeconds: secs,
+      monthTopTracks: topTracks,
+      monthTopArtists: topArtists,
+    );
+  }
+
   Future<ListeningStats> getStats() async {
     final db = await _open();
     final totals = await db.rawQuery(
@@ -491,24 +661,113 @@ class LibraryDb {
       FROM listen_history
       WHERE artist != ''
       GROUP BY artist
+    ''');
+    final (topArtists, uniqueArtists) = _aggregateSplitArtists(artistRows);
+
+    // Peak hour, late-night plays, active days (for streaks), and available archive months
+    final tsRows = await db.rawQuery(
+      'SELECT played_at FROM listen_history ORDER BY played_at DESC LIMIT 4000',
+    );
+    final hourBuckets = List<int>.filled(24, 0);
+    var nightPlays = 0;
+    final activeDays = <DateTime>{};
+    final monthSet = <String, ({int year, int month})>{};
+    for (final r in tsRows) {
+      final raw = (r['played_at'] as num?)?.toInt() ?? 0;
+      if (raw <= 0) continue;
+      final dt = DateTime.fromMillisecondsSinceEpoch(raw < 100000000000 ? raw * 1000 : raw);
+      hourBuckets[dt.hour]++;
+      if (dt.hour >= 23 || dt.hour < 4) nightPlays++;
+      activeDays.add(DateTime(dt.year, dt.month, dt.day));
+      monthSet['${dt.year}-${dt.month.toString().padLeft(2, '0')}'] = (year: dt.year, month: dt.month);
+    }
+    var peakHour = 21;
+    var bestBucket = 0;
+    for (var h = 0; h < 24; h++) {
+      if (hourBuckets[h] > bestBucket) {
+        bestBucket = hourBuckets[h];
+        peakHour = h;
+      }
+    }
+
+    // Compute current & longest listening streaks
+    final sortedDays = activeDays.toList()..sort();
+    var longestStreak = 0;
+    var run = 0;
+    DateTime? prevDay;
+    for (final d in sortedDays) {
+      if (prevDay != null && d.difference(prevDay).inDays == 1) {
+        run++;
+      } else {
+        run = 1;
+      }
+      if (run > longestStreak) longestStreak = run;
+      prevDay = d;
+    }
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    var currentStreak = 0;
+    var cursor = activeDays.contains(today)
+        ? today
+        : today.subtract(const Duration(days: 1));
+    while (activeDays.contains(cursor)) {
+      currentStreak++;
+      cursor = cursor.subtract(const Duration(days: 1));
+    }
+
+    final availableMonths = monthSet.values.toList()
+      ..sort((a, b) => (b.year * 12 + b.month).compareTo(a.year * 12 + a.month));
+
+    // Current calendar month stats for Monthly Wrapped
+    final monthStartMs = DateTime(now.year, now.month, 1).millisecondsSinceEpoch;
+    final mTotals = await db.rawQuery(
+      'SELECT COUNT(*) as plays, COALESCE(SUM(duration_secs), 0) as secs FROM listen_history WHERE played_at >= ?',
+      [monthStartMs],
+    );
+    final monthPlays = (mTotals.first['plays'] as num?)?.toInt() ?? 0;
+    final monthSecs = (mTotals.first['secs'] as num?)?.toInt() ?? 0;
+
+    final mTrackRows = await db.rawQuery('''
+      SELECT song_id, title, artist, thumbnail, COUNT(*) as plays
+      FROM listen_history
+      WHERE played_at >= ?
+      GROUP BY song_id
       ORDER BY plays DESC
       LIMIT 10
-    ''');
-    final topArtists = artistRows
+    ''', [monthStartMs]);
+    final monthTopTracks = mTrackRows
         .map((r) => StatEntry(
-              id: r['artist'] as String,
-              title: r['artist'] as String,
-              subtitle: '${r['plays']} plays',
+              id: r['song_id'] as String,
+              title: r['title'] as String,
+              subtitle: r['artist'] as String,
               thumbnail: r['thumbnail'] as String,
               plays: (r['plays'] as num).toInt(),
             ))
         .toList();
+
+    final mArtistRows = await db.rawQuery('''
+      SELECT artist, thumbnail, COUNT(*) as plays
+      FROM listen_history
+      WHERE played_at >= ? AND artist != ''
+      GROUP BY artist
+    ''', [monthStartMs]);
+    final (monthTopArtists, _) = _aggregateSplitArtists(mArtistRows);
 
     return ListeningStats(
       totalPlays: totalPlays,
       totalSeconds: totalSecs,
       topTracks: topTracks,
       topArtists: topArtists,
+      nightPlays: nightPlays,
+      peakHour: peakHour,
+      uniqueArtists: uniqueArtists,
+      monthPlays: monthPlays,
+      monthSeconds: monthSecs,
+      monthTopTracks: monthTopTracks,
+      monthTopArtists: monthTopArtists,
+      currentStreakDays: currentStreak,
+      longestStreakDays: longestStreak,
+      availableMonths: availableMonths,
     );
   }
 

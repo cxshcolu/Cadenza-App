@@ -52,6 +52,7 @@ class ThemeSettings {
   final bool oledMode;
   final bool coverColorTheming;
   final String playerStyle; // 'edge' | 'square' | 'vinyl' | 'minimal'
+  final String seekbarStyle; // 'wavelength' | 'wavey' | 'simple'
   final Color accent;
   final double coverRounding; // 0..24
   final String ambientParticles; // 'off' | 'stardust' | 'embers' | 'aurora'
@@ -83,6 +84,7 @@ class ThemeSettings {
     this.oledMode = false,
     this.coverColorTheming = false,
     this.playerStyle = 'edge',
+    this.seekbarStyle = 'wavelength',
     this.accent = CadenzaColors.defaultAccent,
     this.coverRounding = 16.0,
     this.ambientParticles = 'off',
@@ -136,6 +138,7 @@ class ThemeSettings {
     bool? oledMode,
     bool? coverColorTheming,
     String? playerStyle,
+    String? seekbarStyle,
     Color? accent,
     double? coverRounding,
     String? ambientParticles,
@@ -168,6 +171,7 @@ class ThemeSettings {
         oledMode: oledMode ?? this.oledMode,
         coverColorTheming: coverColorTheming ?? this.coverColorTheming,
         playerStyle: playerStyle ?? this.playerStyle,
+        seekbarStyle: seekbarStyle ?? this.seekbarStyle,
         accent: accent ?? this.accent,
         coverRounding: coverRounding ?? this.coverRounding,
         ambientParticles: ambientParticles ?? this.ambientParticles,
@@ -210,6 +214,7 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
       oledMode: p.getBool('pref_oled_mode') ?? false,
       coverColorTheming: p.getBool('pref_cover_color_theming') ?? false,
       playerStyle: p.getString('pref_player_style') ?? 'edge',
+      seekbarStyle: p.getString('pref_seekbar_style') ?? 'wavelength',
       accent: Color(p.getInt('pref_accent') ?? CadenzaColors.defaultAccent.toARGB32()),
       coverRounding: p.getDouble('pref_cover_rounding') ?? 16.0,
       ambientParticles: p.getString('pref_particles') ?? 'off',
@@ -261,6 +266,7 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
     await p.setBool('pref_oled_mode', state.oledMode);
     await p.setBool('pref_cover_color_theming', state.coverColorTheming);
     await p.setString('pref_player_style', state.playerStyle);
+    await p.setString('pref_seekbar_style', state.seekbarStyle);
     await p.setInt('pref_accent', state.accent.toARGB32());
     await p.setDouble('pref_cover_rounding', state.coverRounding);
     await p.setString('pref_particles', state.ambientParticles);
@@ -456,6 +462,7 @@ class ThemeSettingsNotifier extends Notifier<ThemeSettings> {
     _save();
   }
   void setLyricsTextScale(double v) { state = state.copyWith(lyricsTextScale: v.clamp(0.75, 1.4)); _save(); }
+  void setSeekbarStyle(String v) { state = state.copyWith(seekbarStyle: v); _save(); }
   void setLyricsOffsetMs(int ms) { state = state.copyWith(lyricsOffsetMs: ms.clamp(-5000, 5000)); _save(); }
   void setAnimatedBackdrop(bool v) { state = state.copyWith(animatedBackdrop: v); _save(); }
   void setBlurEnabled(bool v) { state = state.copyWith(blurEnabled: v); _save(); }

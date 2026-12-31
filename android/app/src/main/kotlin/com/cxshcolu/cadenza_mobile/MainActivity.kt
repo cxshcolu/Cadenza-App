@@ -352,8 +352,8 @@ class MainActivity : AudioServiceActivity() {
                         result.success(true)
                     }
                     "setStereoPan" -> {
-                        panLeftDb = (call.argument<Number>("leftDb")?.toFloat() ?: 0f).coerceIn(-14f, 0f)
-                        panRightDb = (call.argument<Number>("rightDb")?.toFloat() ?: 0f).coerceIn(-14f, 0f)
+                        panLeftDb = (call.argument<Number>("leftDb")?.toFloat() ?: 0f).coerceIn(-12f, 6f)
+                        panRightDb = (call.argument<Number>("rightDb")?.toFloat() ?: 0f).coerceIn(-12f, 6f)
                         eightDActive = (panLeftDb != 0f || panRightDb != 0f)
                         syncDynamicsProcessing()
                         result.success(true)

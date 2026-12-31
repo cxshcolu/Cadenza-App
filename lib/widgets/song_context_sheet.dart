@@ -31,28 +31,35 @@ Future<void> showSongContextSheet(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
-    builder: (ctx) => Padding(
-      padding: const EdgeInsets.all(14),
-      child: GlassSurface(
-        borderRadius: 24,
-        isModal: true,
-        forceBlur: true,
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
+    builder: (ctx) => RepaintBoundary(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: GlassSurface(
+          borderRadius: 24,
+          isModal: true,
+          padding: const EdgeInsets.all(16),
+          child: Material(
+            type: MaterialType.transparency,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(10),
-                  child: SizedBox(
-                    width: 48,
-                    height: 48,
-                    child: song.thumbnail.isNotEmpty
-                        ? CachedNetworkImage(imageUrl: song.thumbnail, fit: BoxFit.cover)
-                        : Container(color: CadenzaColors.surfaceElevated),
-                  ),
-                ),
+                Row(
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: SizedBox(
+                        width: 48,
+                        height: 48,
+                        child: song.thumbnail.isNotEmpty
+                            ? CachedNetworkImage(
+                                imageUrl: song.thumbnail,
+                                fit: BoxFit.cover,
+                                memCacheWidth: 144,
+                                memCacheHeight: 144,
+                              )
+                            : Container(color: CadenzaColors.surfaceElevated),
+                      ),
+                    ),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
@@ -61,13 +68,13 @@ Future<void> showSongContextSheet(
                       Text(
                         song.title,
                         maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        overflow: TextOverflow.fade,
                         style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
                       ),
                       Text(
                         song.artist,
                         maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        overflow: TextOverflow.fade,
                         style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
                       ),
                     ],
@@ -226,6 +233,8 @@ Future<void> showSongContextSheet(
             ),
           ],
         ),
+          ),
+        ),
       ),
     ),
   );
@@ -247,14 +256,16 @@ Future<void> _showAddToPlaylistSheet(
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setSheetState) {
         final bottomInset = MediaQuery.of(ctx).viewInsets.bottom;
-        return Padding(
-          padding: EdgeInsets.fromLTRB(14, 0, 14, bottomInset + 14),
-          child: GlassSurface(
-            borderRadius: 24,
-            isModal: true,
-            forceBlur: true,
-            padding: const EdgeInsets.all(16),
-            child: Column(
+        return RepaintBoundary(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(14, 0, 14, bottomInset + 14),
+            child: GlassSurface(
+              borderRadius: 24,
+              isModal: true,
+              padding: const EdgeInsets.all(16),
+              child: Material(
+                type: MaterialType.transparency,
+                child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -326,6 +337,7 @@ Future<void> _showAddToPlaylistSheet(
                     constraints: const BoxConstraints(maxHeight: 260),
                     child: ListView.builder(
                       shrinkWrap: true,
+                      cacheExtent: 300,
                       itemCount: playlists.length,
                       itemBuilder: (_, i) {
                         final pl = playlists[i];
@@ -338,7 +350,12 @@ Future<void> _showAddToPlaylistSheet(
                               width: 38,
                               height: 38,
                               child: (pl.songs.isNotEmpty && pl.songs.first.thumbnail.isNotEmpty)
-                                  ? CachedNetworkImage(imageUrl: pl.songs.first.thumbnail, fit: BoxFit.cover)
+                                  ? CachedNetworkImage(
+                                      imageUrl: pl.songs.first.thumbnail,
+                                      fit: BoxFit.cover,
+                                      memCacheWidth: 120,
+                                      memCacheHeight: 120,
+                                    )
                                   : Container(
                                       color: Colors.white.withValues(alpha: 0.08),
                                       alignment: Alignment.center,
@@ -346,7 +363,7 @@ Future<void> _showAddToPlaylistSheet(
                                     ),
                             ),
                           ),
-                          title: Text(pl.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
+                          title: Text(pl.name, maxLines: 1, overflow: TextOverflow.fade, style: const TextStyle(fontWeight: FontWeight.w700)),
                           subtitle: Text('${pl.songs.length} songs', style: const TextStyle(fontSize: 11.5, color: CadenzaColors.textSecondary)),
                           onTap: () async {
                             await ref.read(libraryProvider.notifier).addSongToPlaylist(pl.id, song);
@@ -360,9 +377,12 @@ Future<void> _showAddToPlaylistSheet(
                 ],
               ],
             ),
+              ),
+            ),
           ),
         );
       },
     ),
   );
+  nameCtrl.dispose();
 }

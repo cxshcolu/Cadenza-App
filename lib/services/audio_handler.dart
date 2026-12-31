@@ -40,6 +40,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   bool? _lastRemoteNotifPlaying;
   int _lastRemoteNotifMs = 0;
   int _loadGeneration = 0;
+  int _errorRetryGen = -1;
 
   List<SongItem> _songs = [];
   int _index = -1;
@@ -95,6 +96,9 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   bool autoResumeAfterInterruption = true;
   String? _currentCodec;
   final Map<String, (ResolvedStream, DateTime)> _warmFlacCache = {};
+  final Map<String, (ResolvedStream, DateTime)> _warmStreamCache = {};
+  AudioPlayer? _activeStandby;
+  DateTime _lastTrackSwitchAt = DateTime.fromMillisecondsSinceEpoch(0);
   bool _wasPlayingBeforeInterruption = false;
   Timer? _persistTimer;
   Timer? _preloadNextTimer;
@@ -184,33 +188,52 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     }
     _playerSubs.clear();
     _playerSubs.add(p.playbackEventStream.listen(
-      _broadcastState,
-      onError: (_) {},
+      (event) {
+        if (p != _player) return;
+        _broadcastState(event);
+      },
+      onError: (Object err, StackTrace _) {
+        if (p != _player) return;
+        debugPrint('[cadenza-play] playbackEventStream error: $err');
+        final song = currentSong;
+        if (song != null && !song.isLocal && _errorRetryGen != _loadGeneration) {
+          _errorRetryGen = _loadGeneration;
+          _warmStreamCache.remove(song.id);
+          unawaited(_loadAndPlay(song, forceFreshStart: true));
+        }
+      },
     ));
     if (Platform.isAndroid) {
       _playerSubs.add(p.androidAudioSessionIdStream.listen((sid) {
+        if (p != _player) return;
         if (sid != null && sid > 0) {
           _reapplyAllAndroidFx();
         }
       }));
     }
     _playerSubs.add(p.processingStateStream.listen((st) {
+      if (p != _player) return;
       _processingCtrl.add(st);
       if (st == ProcessingState.completed) {
         _handleTrackCompleted();
       }
     }));
     _playerSubs.add(p.playingStream.listen((playing) {
+      if (p != _player) return;
       _playingCtrl.add(playing);
       if (!playing) {
         _persistSessionNow();
       }
     }));
     _playerSubs.add(p.positionStream.listen((pos) {
+      if (p != _player) return;
       _positionCtrl.add(pos);
       _checkAutoFadeOut(pos);
     }));
-    _playerSubs.add(p.durationStream.listen(_durationCtrl.add));
+    _playerSubs.add(p.durationStream.listen((dur) {
+      if (p != _player) return;
+      _durationCtrl.add(dur);
+    }));
   }
 
   void configureBehavior({
@@ -463,11 +486,30 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     _stateController.add(null);
   }
 
-  Future<void> _loadAndPlay(SongItem song) async {
+  void _disposeActiveStandby() {
+    final stale = _activeStandby;
+    _activeStandby = null;
+    if (stale != null) {
+      unawaited(stale.stop().then((_) => stale.dispose()).catchError((_) {}));
+    }
+  }
+
+  Future<void> _loadAndPlay(SongItem song, {bool forceFreshStart = false}) async {
     final gen = ++_loadGeneration;
+    final now = DateTime.now();
+    final isRapidSkip = !forceFreshStart &&
+        now.difference(_lastTrackSwitchAt) < const Duration(milliseconds: 180);
+    _lastTrackSwitchAt = now;
+
     _fadeTimer?.cancel();
+    _preloadNextTimer?.cancel();
+    _disposeActiveStandby();
     _outroFadeTriggered = false;
     _currentCodec = null;
+    if (forceFreshStart) {
+      _warmStreamCache.remove(song.id);
+    }
+
     // Reset previous track playback immediately so switching tracks never stays stuck at an old timestamp
     final restoringThisSong = _pendingRestoreSongId == song.id && _pendingRestorePos != null;
     if (!restoringThisSong) {
@@ -476,10 +518,69 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
       try {
         await _player.stop();
       } catch (_) {}
+      if (gen != _loadGeneration) return;
     }
     mediaItem.add(_toMediaItem(song));
     _broadcastState(_player.playbackEvent);
     _stateController.add(null);
+
+    // Coalesce rapid consecutive track skips so intermediate tracks never race resolvers or stutter ExoPlayer
+    if (isRapidSkip) {
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      if (gen != _loadGeneration) return;
+    }
+
+    bool isHlsStream(ResolvedStream s) =>
+        s.url.contains('.m3u8') ||
+        s.url.contains('/hls/') ||
+        s.mimeType == 'application/vnd.apple.mpegurl';
+
+    bool isSoundCloudUrl(String url) =>
+        url.contains('sndcdn.com') || url.contains('soundcloud.com');
+
+    Future<void> loadResolvedSource(
+      ResolvedStream resolved, {
+      required bool tryProxy,
+    }) async {
+      final isHls = isHlsStream(resolved);
+      if (resolved.isLocalFile) {
+        try {
+          await _player.setFilePath(resolved.url);
+        } catch (_) {
+          if (resolved.url.contains('cadenza_audio_cache')) {
+            try {
+              await File(resolved.url).delete();
+            } catch (_) {}
+          }
+          rethrow;
+        }
+        return;
+      }
+      if (tryProxy &&
+          !isHls &&
+          !isSoundCloudUrl(resolved.url) &&
+          streamProxy != null &&
+          streamProxy!.port > 0) {
+        try {
+          final proxyUri = streamProxy!.registerSongUrl(song);
+          await _player.setAudioSource(AudioSource.uri(proxyUri));
+          return;
+        } catch (proxyErr) {
+          debugPrint('[cadenza-play] proxy failed for ${song.id}, falling back to direct ExoPlayer: $proxyErr');
+          if (gen != _loadGeneration) return;
+        }
+      }
+      await _player.setAudioSource(
+        AudioSource.uri(
+          Uri.parse(resolved.url),
+          headers: {
+            if (resolved.userAgent.isNotEmpty) 'User-Agent': resolved.userAgent,
+          },
+        ),
+      );
+    }
+
+    ResolvedStream? lastResolved;
 
     for (var attempt = 0; attempt < 3; attempt++) {
       if (gen != _loadGeneration) return;
@@ -488,6 +589,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
           _currentCodec = _codecFromStream(path: song.localPath) ?? 'LOCAL';
           await _player.setFilePath(song.localPath!);
         } else if (attempt == 0 &&
+            !forceFreshStart &&
             InnerTubeService.preferredQuality == 'Lossless' &&
             !dataSaver &&
             _warmFlacFor(song.id) != null) {
@@ -510,6 +612,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
             );
           }
         } else if (attempt == 0 &&
+            !forceFreshStart &&
             InnerTubeService.preferredQuality == 'Lossless' &&
             !instantLosslessFallback &&
             !dataSaver &&
@@ -532,26 +635,13 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
             final resolved = await streamResolver!(song, forceRefresh: false);
             if (gen != _loadGeneration) return;
             if (resolved == null || resolved.url.isEmpty) continue;
+            lastResolved = resolved;
             _currentCodec = _codecFromStream(
                   mime: resolved.mimeType,
                   path: resolved.isLocalFile ? resolved.url : null,
                 ) ??
                 'OPUS';
-            if (resolved.isLocalFile) {
-              await _player.setFilePath(resolved.url);
-            } else if (streamProxy != null && streamProxy!.port > 0) {
-              final proxyUri = streamProxy!.registerSongUrl(song);
-              await _player.setAudioSource(AudioSource.uri(proxyUri));
-            } else {
-              await _player.setAudioSource(
-                AudioSource.uri(
-                  Uri.parse(resolved.url),
-                  headers: {
-                    if (resolved.userAgent.isNotEmpty) 'User-Agent': resolved.userAgent,
-                  },
-                ),
-              );
-            }
+            await loadResolvedSource(resolved, tryProxy: true);
           } else {
             return;
           }
@@ -570,43 +660,49 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
             ),
           );
         } else if (streamResolver != null) {
-          final resolved = await streamResolver!(song, forceRefresh: attempt > 0);
-          if (gen != _loadGeneration) return;
-          if (resolved == null || resolved.url.isEmpty) {
+          ResolvedStream? resolved;
+          if (!forceFreshStart && attempt == 0) {
+            final cachedDisk = await MediaCacheService.instance.existingCachedAudio(song.id);
+            if (gen != _loadGeneration) return;
+            if (cachedDisk != null && cachedDisk.isNotEmpty) {
+              resolved = ResolvedStream(
+                url: cachedDisk,
+                userAgent: '',
+                isLocalFile: true,
+              );
+            } else {
+              resolved = _warmStreamFor(song.id);
+            }
+          } else {
+            _warmStreamCache.remove(song.id);
+          }
+
+          if (resolved == null) {
+            resolved = await streamResolver!(
+              song,
+              forceRefresh: forceFreshStart || attempt > 0,
+            );
+            if (gen != _loadGeneration) return;
+            if (resolved != null && resolved.url.isNotEmpty && !resolved.isLocalFile) {
+              _rememberWarmStream(song.id, resolved);
+            }
+          }
+          final effective = (resolved != null && resolved.url.isNotEmpty) ? resolved : lastResolved;
+          if (effective == null || effective.url.isEmpty) {
             if (attempt < 2) continue;
             return;
           }
+          lastResolved = effective;
           _currentCodec = _codecFromStream(
-                mime: resolved.mimeType,
-                path: resolved.isLocalFile ? resolved.url : null,
+                mime: effective.mimeType,
+                path: effective.isLocalFile ? effective.url : null,
               ) ??
               'OPUS';
-          if (resolved.isLocalFile) {
-            try {
-              await _player.setFilePath(resolved.url);
-            } catch (_) {
-              if (resolved.url.contains('cadenza_audio_cache')) {
-                try {
-                  await File(resolved.url).delete();
-                } catch (_) {}
-              }
-              rethrow;
-            }
-          } else if (attempt == 0 && streamProxy != null && streamProxy!.port > 0) {
-            // Attempt 0: route through localhost 1 MiB chunked Range proxy with exact User-Agent
-            final proxyUri = streamProxy!.registerSongUrl(song);
-            await _player.setAudioSource(AudioSource.uri(proxyUri));
-          } else {
-            // Attempt 1: direct ExoPlayer AudioSource fallback
-            await _player.setAudioSource(
-              AudioSource.uri(
-                Uri.parse(resolved.url),
-                headers: {
-                  if (resolved.userAgent.isNotEmpty) 'User-Agent': resolved.userAgent,
-                },
-              ),
-            );
-          }
+          await loadResolvedSource(
+            effective,
+            tryProxy: !forceFreshStart && attempt == 0,
+          );
+          if (gen != _loadGeneration) return;
         } else {
           return;
         }
@@ -628,14 +724,17 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
         }
         await _player.setSpeed(_speed);
         await _player.setPitch(_pitch);
+        if (gen != _loadGeneration) return;
         _reapplyAllAndroidFx();
 
         if (_transitionMode != 'Gapless' && _fadeSeconds > 0) {
           await _player.setVolume(0.05);
+          if (gen != _loadGeneration) return;
           unawaited(_player.play().catchError((_) {}));
           _runFadeIn();
         } else {
           await _player.setVolume(1.0);
+          if (gen != _loadGeneration) return;
           unawaited(_player.play().catchError((_) {}));
         }
         _stateController.add(null);
@@ -648,13 +747,33 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
         _scheduleNextTrackPreload();
         return;
       } catch (e) {
+        if (gen != _loadGeneration) return;
+        _warmStreamCache.remove(song.id);
         debugPrint('[cadenza-play] _loadAndPlay attempt=$attempt song=${song.id} err=$e');
         if (attempt < 2) {
           await Future<void>.delayed(Duration(milliseconds: 250 * (attempt + 1)));
+          if (gen != _loadGeneration) return;
           continue;
         }
       }
     }
+  }
+
+  ResolvedStream? _warmStreamFor(String songId) {
+    final hit = _warmStreamCache[songId];
+    if (hit == null) return null;
+    if (DateTime.now().difference(hit.$2) > const Duration(minutes: 20)) {
+      _warmStreamCache.remove(songId);
+      return null;
+    }
+    return hit.$1;
+  }
+
+  void _rememberWarmStream(String songId, ResolvedStream stream) {
+    if (_warmStreamCache.length > 100) {
+      _warmStreamCache.remove(_warmStreamCache.keys.first);
+    }
+    _warmStreamCache[songId] = (stream, DateTime.now());
   }
 
   ResolvedStream? _warmFlacFor(String songId) {
@@ -716,6 +835,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
           handleInterruptions: false,
           androidApplyAudioAttributes: false,
         );
+        _activeStandby = standby;
         await standby.setVolume(0.0);
         await standby.setAudioSource(
           AudioSource.uri(
@@ -847,6 +967,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
         // Promote standby to active player seamlessly
         final outgoing = _player;
         _player = standby;
+        if (_activeStandby == standby) _activeStandby = null;
         standby = null;
         _bindPlayer(_player);
         _currentCodec = _codecFromStream(mime: flac.mimeType) ?? 'FLAC';
@@ -866,6 +987,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
       } catch (_) {
         if (_upgradingGen == gen) _upgradingGen = -1;
         if (standby != null) {
+          if (_activeStandby == standby) _activeStandby = null;
           unawaited(standby.dispose().catchError((_) {}));
         }
         try {
@@ -878,6 +1000,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   void _scheduleNextTrackPreload() {
     _preloadNextTimer?.cancel();
     if (dataSaver || _index < 0 || _index + 1 >= _songs.length) return;
+    final preloadGen = _loadGeneration;
     // Pre-warm the next 2 tracks (streams + full FLAC disk cache in Lossless mode) for instant 0ms skips
     final upcoming = <SongItem>[
       for (var offset = 1; offset <= 2; offset++)
@@ -887,13 +1010,16 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     if (upcoming.isEmpty) return;
 
     _preloadNextTimer = Timer(const Duration(seconds: 2), () {
+      if (preloadGen != _loadGeneration) return;
       if (_player.processingState != ProcessingState.ready || !_player.playing) return;
       unawaited(() async {
         for (var i = 0; i < upcoming.length; i++) {
+          if (preloadGen != _loadGeneration) return;
           final target = upcoming[i];
           if (InnerTubeService.preferredQuality == 'Lossless' && losslessUpgrader != null) {
             try {
               final existing = await MediaCacheService.instance.existingCachedAudio(target.id);
+              if (preloadGen != _loadGeneration) return;
               if (existing == null || !existing.toLowerCase().endsWith('.flac')) {
                 final flac = _warmFlacFor(target.id) ?? await losslessUpgrader!(target);
                 if (flac != null && flac.url.isNotEmpty) {
@@ -904,9 +1030,14 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
             } catch (_) {}
           } else if (streamResolver != null) {
             try {
-              final resolved = await streamResolver!(target, forceRefresh: false);
-              if (resolved != null && !resolved.isLocalFile && resolved.url.isNotEmpty) {
-                MediaCacheService.instance.cacheStreamInBackground(target.id, resolved);
+              final existing = await MediaCacheService.instance.existingCachedAudio(target.id);
+              if (preloadGen != _loadGeneration) return;
+              if (existing == null && _warmStreamFor(target.id) == null) {
+                final resolved = await streamResolver!(target, forceRefresh: false);
+                if (resolved != null && !resolved.isLocalFile && resolved.url.isNotEmpty) {
+                  _rememberWarmStream(target.id, resolved);
+                  MediaCacheService.instance.cacheStreamInBackground(target.id, resolved);
+                }
               }
             } catch (_) {}
           }
@@ -1130,14 +1261,16 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
       _eightDPhase = (_eightDPhase + 0.033 * _eightDSpeed * math.pi * 2.0) % (math.pi * 2.0);
       final curSid = _player.androidAudioSessionId ?? 0;
       if (!Platform.isAndroid || curSid <= 0) return;
-      // pan = cos(phase) * depth -> matches orbit dot X position 1:1 (-1 = Left ear, +1 = Right ear)
+      // pan = cos(phase) * depth -> matches orbit orb X position 1:1 (-1 = Left ear, +1 = Right ear)
       final pan = (math.cos(_eightDPhase) * _eightDDepth).clamp(-1.0, 1.0);
-      // Subtle front/back depth cue when orbit passes behind your head (sin(phase) > 0)
+      // Gentle front/back cue when orbit passes behind the listener's head (sin(phase) > 0)
       final backCue = math.sin(_eightDPhase) > 0
-          ? -2.2 * math.sin(_eightDPhase) * _eightDDepth
+          ? -0.75 * math.sin(_eightDPhase) * _eightDDepth
           : 0.0;
-      final leftDb = (pan > 0 ? -18.0 * pan : 0.0) + backCue;
-      final rightDb = (pan < 0 ? -18.0 * (-pan) : 0.0) + backCue;
+      // Constant-power makeup gain (+3.5 dB on active ear, -9.5 dB on opposite ear) so perceived loudness stays 100% loud!
+      final makeupBoost = 3.5 * pan.abs();
+      final leftDb = (pan > 0 ? -9.5 * pan : makeupBoost) + backCue;
+      final rightDb = (pan < 0 ? -9.5 * (-pan) : makeupBoost) + backCue;
       _audioFxChannel.invokeMethod('setStereoPan', {
         'sessionId': curSid,
         'leftDb': leftDb,
@@ -1331,7 +1464,10 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
 
   @override
   Future<void> stop() async {
+    _loadGeneration++;
     _fadeTimer?.cancel();
+    _preloadNextTimer?.cancel();
+    _disposeActiveStandby();
     _sleepTimer?.cancel();
     _sleepFadeTimer?.cancel();
     _eightDTimer?.cancel();

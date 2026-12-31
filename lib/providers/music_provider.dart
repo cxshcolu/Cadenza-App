@@ -1,4 +1,7 @@
+import 'dart:async';
+import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/song.dart';
 import '../services/innertube_service.dart';
 import '../services/track_quality_filter.dart';
@@ -112,10 +115,152 @@ List<BrowseItem> prioritizeExplicitBrowseItems(
   return out;
 }
 
-final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
+const _kHomeFeedCacheKey = 'cadenza_home_feed_cache_v1';
+
+class HomeFeedNotifier extends Notifier<AsyncValue<List<HomeSection>>> {
+  bool _fetching = false;
+  bool _pendingRefresh = false;
+
+  @override
+  AsyncValue<List<HomeSection>> build() {
+    // Watch onboarding/taste/explicit changes for a fresh sync
+    ref.watch(
+      appPrefsProvider.select(
+        (p) => '${p.loaded}|${p.tasteGenres.join(',')}|${p.tasteArtists.join(',')}',
+      ),
+    );
+    ref.watch(playbackPrefsProvider);
+    // Silently refresh Home in the background whenever followedArtists changes
+    ref.listen<String>(
+      appPrefsProvider.select((p) => p.followedArtists.join('|')),
+      (prev, next) {
+        if (prev != null && prev != next) {
+          unawaited(refresh());
+        }
+      },
+    );
+    unawaited(_hydrateAndRefresh());
+    return const AsyncValue.loading();
+  }
+
+  Future<void> _hydrateAndRefresh() async {
+    // 1. Instant disk cache hydration (<10ms) — eliminates splash/reopen loading!
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_kHomeFeedCacheKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = _decodeSections(raw);
+        if (decoded.isNotEmpty) {
+          state = AsyncValue.data(decoded);
+        }
+      }
+    } catch (_) {}
+
+    // 2. Silent live refresh in the background
+    await refresh();
+  }
+
+  Future<void> refresh() async {
+    if (_fetching) {
+      _pendingRefresh = true;
+      return;
+    }
+    _fetching = true;
+    try {
+      final fresh = await _fetchLiveHomeSections();
+      if (fresh.isNotEmpty) {
+        state = AsyncValue.data(fresh);
+        unawaited(_persistSections(fresh));
+      } else if (!state.hasValue) {
+        state = const AsyncValue.data([]);
+      }
+    } catch (e, st) {
+      if (!state.hasValue) {
+        state = AsyncValue.error(e, st);
+      }
+    } finally {
+      _fetching = false;
+      if (_pendingRefresh) {
+        _pendingRefresh = false;
+        unawaited(refresh());
+      }
+    }
+  }
+
+  Future<void> _persistSections(List<HomeSection> sections) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final payload = sections
+          .take(10)
+          .map((sec) => {
+                't': sec.title,
+                'i': sec.items
+                    .take(14)
+                    .map((it) => {
+                          'id': it.id,
+                          't': it.title,
+                          's': it.subtitle,
+                          'th': it.thumbnail,
+                          'k': it.kind,
+                          if (it.song != null)
+                            'song': {
+                              'id': it.song!.id,
+                              't': it.song!.title,
+                              'a': it.song!.artist,
+                              'th': it.song!.thumbnail,
+                              'd': it.song!.durationSecs,
+                              'e': it.song!.explicit,
+                            },
+                        })
+                    .toList(),
+              })
+          .toList();
+      await prefs.setString(_kHomeFeedCacheKey, jsonEncode(payload));
+    } catch (_) {}
+  }
+
+  List<HomeSection> _decodeSections(String raw) {
+    final list = jsonDecode(raw);
+    if (list is! List) return const [];
+    final out = <HomeSection>[];
+    for (final s in list) {
+      if (s is! Map) continue;
+      final title = (s['t'] ?? '').toString();
+      final rawItems = s['i'];
+      if (title.isEmpty || rawItems is! List) continue;
+      final items = <BrowseItem>[];
+      for (final it in rawItems) {
+        if (it is! Map) continue;
+        final sm = it['song'];
+        SongItem? song;
+        if (sm is Map) {
+          song = SongItem(
+            id: (sm['id'] ?? '').toString(),
+            title: (sm['t'] ?? '').toString(),
+            artist: (sm['a'] ?? '').toString(),
+            thumbnail: (sm['th'] ?? '').toString(),
+            durationSecs: sm['d'] is int ? sm['d'] as int : null,
+            explicit: sm['e'] == true,
+          );
+        }
+        items.add(BrowseItem(
+          id: (it['id'] ?? '').toString(),
+          title: (it['t'] ?? '').toString(),
+          subtitle: (it['s'] ?? '').toString(),
+          thumbnail: (it['th'] ?? '').toString(),
+          kind: (it['k'] ?? 'song').toString(),
+          song: song,
+        ));
+      }
+      if (items.isNotEmpty) out.add(HomeSection(title: title, items: items));
+    }
+    return out;
+  }
+
+  Future<List<HomeSection>> _fetchLiveHomeSections() async {
   final yt = ref.read(innerTubeProvider);
-  final prefs = ref.watch(appPrefsProvider);
-  final pbPrefs = ref.watch(playbackPrefsProvider);
+  final prefs = ref.read(appPrefsProvider);
+  final pbPrefs = ref.read(playbackPrefsProvider);
   final lib = ref.read(libraryProvider);
 
   final sections = <HomeSection>[];
@@ -173,7 +318,11 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
     if (seedSongs.length >= 3) break;
   }
 
-  // 2. Favorite artist seeds from Onboarding + top played artists
+  // 2. Favorite artist seeds: Followed artists (#1 highest priority) + Onboarding + top played artists
+  final followedKeys = prefs.followedArtists
+      .map((a) => a.trim().toLowerCase())
+      .where((a) => a.isNotEmpty)
+      .toSet();
   final artistSeeds = <String>[];
   final seenArtists = <String>{};
   void addArtistSeed(String raw) {
@@ -184,13 +333,16 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
     }
   }
 
+  for (final a in prefs.followedArtists) {
+    addArtistSeed(a);
+  }
   for (final a in prefs.tasteArtists) {
     addArtistSeed(a);
   }
   for (final s in [...lib.recent, ...lib.likedSongs]) {
     final lead = s.artist.split(',').first.split('&').first.trim();
     addArtistSeed(lead);
-    if (artistSeeds.length >= 5) break;
+    if (artistSeeds.length >= 6) break;
   }
 
   // 3. Genre seeds -> canonical studio artists (interleaving 3 artists per genre for rich variety!)
@@ -210,9 +362,11 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
     return MapEntry('Because you like ${s.title}', items);
   }).toList();
 
-  final artistFutures = artistSeeds.take(3).map((artist) async {
+  final artistFutures = artistSeeds.take(4).map((artist) async {
     final items = await yt.search(artist, filter: 'songs').catchError((_) => <BrowseItem>[]);
-    return MapEntry('Because you like $artist', items);
+    final isFollowed = followedKeys.contains(artist.toLowerCase());
+    final title = isFollowed ? 'Because you follow $artist' : 'Because you like $artist';
+    return MapEntry(title, items);
   }).toList();
 
   final genreFutures = genreSeeds.map((genre) async {
@@ -263,8 +417,9 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
     }
   }
 
-  // Quick Picks: fresh legit studio songs blended from related seeds + mainstream charts + filtered live Home
+  // Quick Picks: fresh legit studio songs blended from followed/artist seeds + related seeds + mainstream charts + filtered live Home
   final quickPickPool = <BrowseItem>[
+    ...artistResults.take(2).expand((e) => e.value.take(4)),
     ...relatedResults.expand((e) => e.value.take(6)),
     ...mainstreamItems.take(6),
     ...liveHome
@@ -311,7 +466,13 @@ final homeFeedProvider = FutureProvider<List<HomeSection>>((ref) async {
   }
 
   return sections;
-});
+  }
+}
+
+final homeFeedProvider =
+    NotifierProvider<HomeFeedNotifier, AsyncValue<List<HomeSection>>>(
+  HomeFeedNotifier.new,
+);
 
 final collectionProvider = FutureProvider.family<CollectionData, String>((ref, browseId) async {
   return ref.read(innerTubeProvider).fetchCollection(browseId);

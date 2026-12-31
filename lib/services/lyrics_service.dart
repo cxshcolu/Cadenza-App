@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import '../models/song.dart';
@@ -24,6 +25,7 @@ class LyricLine {
   final String? agent;
   final bool isBackground;
   final LyricLine? backing;
+  final String? subText; // Official Apple Music embedded translation or transliteration
 
   const LyricLine({
     required this.time,
@@ -33,6 +35,7 @@ class LyricLine {
     this.agent,
     this.isBackground = false,
     this.backing,
+    this.subText,
   });
 
   bool get hasWordSync => words.isNotEmpty;
@@ -99,7 +102,7 @@ class LyricsService {
   }) async {
     final normPref = (preferredSource ?? 'Auto').trim();
     final orderTag = (customOrder != null && customOrder.isNotEmpty) ? customOrder.join(',') : 'def';
-    final cacheKey = '${song.id}|$normPref|$orderTag';
+    final cacheKey = 'v2|${song.id}|$normPref|$orderTag';
     if (_cache.containsKey(cacheKey)) return _cache[cacheKey];
     // Coalesce concurrent requests for the exact same song+source
     final pending = _inFlight[cacheKey];
@@ -162,13 +165,9 @@ class LyricsService {
       return null;
     }
 
-    // Auto: run Tier 1 word-synced providers in parallel and score accuracy against track duration
-    final tier1 = await Future.wait([
-      _fetchFromProvider('Apple Music', song),
-      _fetchFromProvider('Unison', song),
-      _fetchFromProvider('YouLyPlus', song),
-      _fetchFromProvider('lrc.red', song),
-    ]);
+    // Auto: race Tier 1 word-synced providers in parallel with smart early-completion grace
+    // so Apple Music / Unison high-accuracy word-synced matches snap in within ~350ms
+    // instead of stalling 8-9s on a slow/timed-out mirror.
     LyricsResult? best;
     int bestScore = -999999;
 
@@ -181,9 +180,43 @@ class LyricsService {
       }
     }
 
-    for (final r in tier1) {
-      consider(r);
+    const tier1Providers = ['Apple Music', 'Unison', 'YouLyPlus', 'lrc.red'];
+    final tier1Done = Completer<void>();
+    Timer? graceTimer;
+    DateTime? graceDeadline;
+    var remaining = tier1Providers.length;
+
+    void scheduleGrace(Duration delay) {
+      if (tier1Done.isCompleted) return;
+      final target = DateTime.now().add(delay);
+      if (graceDeadline != null && !target.isBefore(graceDeadline!)) return;
+      graceTimer?.cancel();
+      graceDeadline = target;
+      graceTimer = Timer(delay, () {
+        if (!tier1Done.isCompleted) tier1Done.complete();
+      });
     }
+
+    for (final provider in tier1Providers) {
+      _fetchFromProvider(provider, song).catchError((_) => null).then((r) {
+        if (!tier1Done.isCompleted) {
+          consider(r);
+          remaining--;
+          if (remaining <= 0) {
+            graceTimer?.cancel();
+            tier1Done.complete();
+          } else if (best != null && best!.isWordSynced && bestScore >= 115) {
+            final isPrimaryWord =
+                best!.source == 'Apple Music' || best!.source == 'Unison';
+            scheduleGrace(Duration(milliseconds: isPrimaryWord ? 350 : 1100));
+          }
+        }
+      });
+    }
+
+    await tier1Done.future;
+    graceTimer?.cancel();
+
     // If Tier 1 already delivered a high-accuracy word-synced match, return immediately!
     if (best != null && best!.isWordSynced && bestScore >= 100) {
       _cache[cacheKey] = best;
@@ -296,30 +329,45 @@ class LyricsService {
     return res;
   }
 
-  // 1. BetterLyrics (Apple Music TTML)
+  // 1. BetterLyrics (Apple Music TTML) — 2-pass: full version-preserved title, then base title with duration guard
   Future<LyricsResult?> _fetchBetterLyrics(SongItem song, String title, String artist) async {
-    try {
-      final uri = Uri.https('lyrics-api.boidu.dev', '/getLyrics', {
-        's': title,
-        'a': artist,
-        if (song.durationSecs != null && song.durationSecs! > 0) 'd': song.durationSecs.toString(),
-        if (song.album != null && song.album!.isNotEmpty) 'al': song.album!,
-      });
-      final resp = await _http.get(uri, headers: const {'User-Agent': _ua}).timeout(const Duration(seconds: 9));
-      if (resp.statusCode != 200) return null;
-      final j = jsonDecode(resp.body);
-      if (j is! Map<String, dynamic>) return null;
-      final ttml = (j['ttml'] ?? '').toString().trim();
-      if (ttml.isEmpty) return null;
-      return _parseTtml(ttml, 'Apple Music');
-    } catch (_) {
-      return null;
+    Future<LyricsResult?> attempt(String qTitle, String qArtist) async {
+      try {
+        final uri = Uri.https('lyrics-api.boidu.dev', '/getLyrics', {
+          's': qTitle,
+          'a': qArtist,
+          if (song.durationSecs != null && song.durationSecs! > 0) 'd': song.durationSecs.toString(),
+          if (song.album != null && song.album!.isNotEmpty) 'al': song.album!,
+        });
+        final resp = await _http.get(uri, headers: const {'User-Agent': _ua}).timeout(const Duration(seconds: 9));
+        if (resp.statusCode != 200) return null;
+        final j = jsonDecode(resp.body);
+        if (j is! Map<String, dynamic>) return null;
+        final ttml = (j['ttml'] ?? '').toString().trim();
+        if (ttml.isEmpty) return null;
+        return _parseTtml(ttml, 'Apple Music');
+      } catch (_) {
+        return null;
+      }
     }
+
+    final pass1 = await attempt(title, artist);
+    if (pass1 != null && pass1.lines.isNotEmpty) return pass1;
+
+    final baseTitle = _stripVersionTags(title);
+    if (baseTitle.isNotEmpty && baseTitle != title && song.durationSecs != null && song.durationSecs! > 0) {
+      final pass2 = await attempt(baseTitle, artist);
+      if (pass2 != null && pass2.lines.isNotEmpty && _fitsDurationStrict(pass2, song.durationSecs!)) {
+        return pass2;
+      }
+    }
+    return null;
   }
 
-  // 2. Unison (Crowdsourced Word-synced TTML / LRC)
+  // 2. Unison (Crowdsourced Word-synced TTML / LRC) — video ID, full title, then 2-pass base title
   Future<LyricsResult?> _fetchUnison(SongItem song, String title, String artist) async {
-    final attempts = <Map<String, String>>[
+    final baseTitle = _stripVersionTags(title);
+    final pass1Attempts = <Map<String, String>>[
       if (song.id.length == 11) {'v': song.id},
       {
         'song': title,
@@ -327,152 +375,207 @@ class LyricsService {
         if (song.durationSecs != null && song.durationSecs! > 0) 'duration': song.durationSecs.toString(),
       },
     ];
-    for (final params in attempts) {
+    Future<LyricsResult?> runAttempt(Map<String, String> params) async {
       try {
         final uri = Uri.https('unison.betterlyrics.org', '/lyrics', params);
         final resp = await _http.get(uri, headers: const {'User-Agent': _ua}).timeout(const Duration(seconds: 8));
-        if (resp.statusCode != 200) continue;
+        if (resp.statusCode != 200) return null;
         final j = jsonDecode(resp.body);
-        if (j is! Map<String, dynamic> || j['success'] != true) continue;
+        if (j is! Map<String, dynamic> || j['success'] != true) return null;
         final data = j['data'];
-        if (data is! Map<String, dynamic>) continue;
+        if (data is! Map<String, dynamic>) return null;
         final raw = (data['lyrics'] ?? '').toString().trim();
-        if (raw.isEmpty) continue;
+        if (raw.isEmpty) return null;
         final isTtml = (data['format'] ?? '').toString().toLowerCase() == 'ttml' || raw.startsWith('<tt');
         final parsed = isTtml ? _parseTtml(raw, 'Unison') : _parseLrcOrPlain(raw, 'Unison');
         if (parsed != null && parsed.lines.isNotEmpty) return parsed;
       } catch (_) {}
-    }
-    return null;
-  }
-
-  // 3. YouLyPlus (Word-by-Word Apple Music / Musixmatch)
-  Future<LyricsResult?> _fetchYouLyPlus(SongItem song, String title, String artist) async {
-    const servers = ['lyricsplus.binimum.org', 'lyricsplus.prjktla.my.id'];
-    for (final host in servers) {
-      try {
-        final uri = Uri.https(host, '/v2/lyrics/get', {
-          'title': title,
-          'artist': artist,
-          if (song.durationSecs != null && song.durationSecs! > 0) 'duration': song.durationSecs.toString(),
-          if (song.album != null && song.album!.isNotEmpty) 'album': song.album!,
-          if (song.id.length == 11) 'id': song.id,
-        });
-        final resp = await _http.get(uri, headers: const {'User-Agent': _ua}).timeout(const Duration(seconds: 8));
-        if (resp.statusCode != 200) continue;
-        final j = jsonDecode(resp.body);
-        if (j is! Map<String, dynamic>) continue;
-
-        final rawLyrics = j['lyrics'];
-        if (rawLyrics is List && rawLyrics.isNotEmpty) {
-          final lines = <LyricLine>[];
-          bool anyWords = false;
-          for (final item in rawLyrics) {
-            if (item is! Map<String, dynamic>) continue;
-            final startMs = (item['time'] as num?)?.toInt() ?? 0;
-            final durMs = (item['duration'] as num?)?.toInt() ?? 0;
-            final text = (item['text'] ?? '').toString().trim();
-            final elem = item['element'];
-            final agent = elem is Map ? elem['singer']?.toString().trim() : null;
-            final lineIsBg = elem is Map && elem['isBackground'] == true;
-            final syls = item['syllabus'];
-            final words = <LyricWord>[];
-            final bgWords = <LyricWord>[];
-            if (syls is List && syls.isNotEmpty) {
-              for (final s in syls) {
-                if (s is! Map<String, dynamic>) continue;
-                final wText = (s['text'] ?? '').toString();
-                if (wText.isEmpty) continue;
-                final wStart = (s['time'] as num?)?.toInt() ?? startMs;
-                final wDur = (s['duration'] as num?)?.toInt() ?? 260;
-                final wEnd = wStart + wDur.clamp(80, 8000);
-                final isBgSyl = s['isBackground'] == true;
-                final targetList = isBgSyl ? bgWords : words;
-                if (targetList.isNotEmpty && !targetList.last.text.endsWith(' ')) {
-                  final prev = targetList.removeLast();
-                  targetList.add(LyricWord(
-                    text: '${prev.text}$wText',
-                    start: prev.start,
-                    end: Duration(milliseconds: wEnd > prev.end.inMilliseconds ? wEnd : prev.end.inMilliseconds),
-                  ));
-                } else {
-                  targetList.add(LyricWord(
-                    text: wText,
-                    start: Duration(milliseconds: wStart),
-                    end: Duration(milliseconds: wEnd),
-                  ));
-                }
-              }
-            }
-            if (words.isNotEmpty || bgWords.isNotEmpty) anyWords = true;
-            final bgText = bgWords.map((w) => w.text).join().trim();
-            final LyricLine? backingLine = bgText.isNotEmpty
-                ? LyricLine(
-                    time: bgWords.first.start,
-                    endTime: bgWords.last.end,
-                    text: bgText,
-                    words: bgWords,
-                    agent: agent,
-                    isBackground: true,
-                  )
-                : null;
-            final lineText = words.isNotEmpty
-                ? words.map((w) => w.text).join().trim()
-                : text;
-            if (lineText.isEmpty && backingLine == null) continue;
-            lines.add(LyricLine(
-              time: Duration(milliseconds: startMs),
-              endTime: durMs > 0 ? Duration(milliseconds: startMs + durMs) : null,
-              text: lineText.isNotEmpty ? lineText : bgText,
-              words: words,
-              agent: agent,
-              isBackground: lineIsBg || lineText.isEmpty,
-              backing: lineText.isNotEmpty ? backingLine : null,
-            ));
-          }
-          if (lines.isNotEmpty) {
-            lines.sort((a, b) => a.time.compareTo(b.time));
-            return LyricsResult(
-              kind: anyWords ? LyricsSyncKind.word : LyricsSyncKind.line,
-              lines: lines,
-              source: 'YouLyPlus',
-            );
-          }
-        }
-      } catch (_) {}
-    }
-    return null;
-  }
-
-  // 4. LrcRed (Apple-style TTML via ISRC)
-  Future<LyricsResult?> _fetchLrcRed(SongItem song, String title, String artist) async {
-    try {
-      final uri = Uri.https('lrc.red', '/search.json', {'q': '$title $artist'.trim()});
-      final resp = await _http.get(uri, headers: const {'User-Agent': _ua}).timeout(const Duration(seconds: 8));
-      if (resp.statusCode != 200) return null;
-      final j = jsonDecode(resp.body);
-      if (j is! Map<String, dynamic> || j['hits'] is! List) return null;
-      final hits = j['hits'] as List<dynamic>;
-      String? isrc;
-      final wantNorm = _norm(title);
-      for (final h in hits.whereType<Map<String, dynamic>>()) {
-        final candTitle = _norm((h['title'] ?? '').toString());
-        final candIsrc = (h['isrc'] ?? '').toString();
-        if (candIsrc.isEmpty || !RegExp(r'^[a-zA-Z0-9]+$').hasMatch(candIsrc)) continue;
-        if (candTitle == wantNorm || candTitle.contains(wantNorm) || wantNorm.contains(candTitle)) {
-          isrc = candIsrc;
-          break;
-        }
-      }
-      if (isrc == null) return null;
-      final ttmlResp = await _http
-          .get(Uri.https('lrc.red', '/s/$isrc.ttml'), headers: const {'User-Agent': _ua})
-          .timeout(const Duration(seconds: 8));
-      if (ttmlResp.statusCode != 200) return null;
-      return _parseTtml(ttmlResp.body, 'lrc.red');
-    } catch (_) {
       return null;
     }
+
+    for (final params in pass1Attempts) {
+      final res = await runAttempt(params);
+      if (res != null) return res;
+    }
+    if (baseTitle.isNotEmpty && baseTitle != title && song.durationSecs != null && song.durationSecs! > 0) {
+      final res = await runAttempt({
+        'song': baseTitle,
+        'artist': artist,
+        'duration': song.durationSecs.toString(),
+      });
+      if (res != null && _fitsDurationStrict(res, song.durationSecs!)) return res;
+    }
+    return null;
+  }
+
+  // 3. YouLyPlus (Word-by-Word Apple Music / Musixmatch) — 2-pass with duration guard
+  Future<LyricsResult?> _fetchYouLyPlus(SongItem song, String title, String artist) async {
+    Future<LyricsResult?> attempt(String qTitle, String qArtist) async {
+      const servers = ['lyricsplus.binimum.org', 'lyricsplus.prjktla.my.id'];
+      for (final host in servers) {
+        try {
+          final uri = Uri.https(host, '/v2/lyrics/get', {
+            'title': qTitle,
+            'artist': qArtist,
+            if (song.durationSecs != null && song.durationSecs! > 0) 'duration': song.durationSecs.toString(),
+            if (song.album != null && song.album!.isNotEmpty) 'album': song.album!,
+            if (song.id.length == 11) 'id': song.id,
+          });
+          final resp = await _http.get(uri, headers: const {'User-Agent': _ua}).timeout(const Duration(seconds: 8));
+          if (resp.statusCode != 200) continue;
+          final j = jsonDecode(resp.body);
+          if (j is! Map<String, dynamic>) continue;
+
+          final rawLyrics = j['lyrics'];
+          if (rawLyrics is List && rawLyrics.isNotEmpty) {
+            final lines = <LyricLine>[];
+            bool anyWords = false;
+            for (final item in rawLyrics) {
+              if (item is! Map<String, dynamic>) continue;
+              final startMs = (item['time'] as num?)?.toInt() ?? 0;
+              final durMs = (item['duration'] as num?)?.toInt() ?? 0;
+              final text = (item['text'] ?? '').toString().trim();
+              final elem = item['element'];
+              final agent = elem is Map ? elem['singer']?.toString().trim() : null;
+              final lineIsBg = elem is Map && elem['isBackground'] == true;
+              final syls = item['syllabus'];
+              final words = <LyricWord>[];
+              final bgWords = <LyricWord>[];
+              if (syls is List && syls.isNotEmpty) {
+                for (final s in syls) {
+                  if (s is! Map<String, dynamic>) continue;
+                  final wText = (s['text'] ?? '').toString();
+                  if (wText.isEmpty) continue;
+                  final wStart = (s['time'] as num?)?.toInt() ?? startMs;
+                  final wDur = (s['duration'] as num?)?.toInt() ?? 260;
+                  final wEnd = wStart + wDur.clamp(80, 8000);
+                  final isBgSyl = s['isBackground'] == true;
+                  final targetList = isBgSyl ? bgWords : words;
+                  if (targetList.isNotEmpty && !targetList.last.text.endsWith(' ')) {
+                    final prev = targetList.removeLast();
+                    targetList.add(LyricWord(
+                      text: '${prev.text}$wText',
+                      start: prev.start,
+                      end: Duration(milliseconds: wEnd > prev.end.inMilliseconds ? wEnd : prev.end.inMilliseconds),
+                    ));
+                  } else {
+                    targetList.add(LyricWord(
+                      text: wText,
+                      start: Duration(milliseconds: wStart),
+                      end: Duration(milliseconds: wEnd),
+                    ));
+                  }
+                }
+              }
+              final lineStart = Duration(milliseconds: startMs);
+              final lineEnd = durMs > 0 ? Duration(milliseconds: startMs + durMs) : null;
+              final normWords = _normalizeWords(words, lineStart, lineEnd);
+              final normBgWords = _normalizeWords(bgWords, lineStart, lineEnd);
+              if (normWords.isNotEmpty || normBgWords.isNotEmpty) anyWords = true;
+              final bgText = normBgWords.map((w) => w.text).join().trim();
+              final LyricLine? backingLine = bgText.isNotEmpty
+                  ? LyricLine(
+                      time: normBgWords.first.start,
+                      endTime: normBgWords.last.end,
+                      text: bgText,
+                      words: normBgWords,
+                      agent: agent,
+                      isBackground: true,
+                    )
+                  : null;
+              final lineText = normWords.isNotEmpty
+                  ? normWords.map((w) => w.text).join().trim()
+                  : text;
+              if (lineText.isEmpty && backingLine == null) continue;
+              lines.add(LyricLine(
+                time: lineStart,
+                endTime: lineEnd ?? (normWords.isNotEmpty ? normWords.last.end : null),
+                text: lineText.isNotEmpty ? lineText : bgText,
+                words: normWords,
+                agent: agent,
+                isBackground: lineIsBg || lineText.isEmpty,
+                backing: lineText.isNotEmpty ? backingLine : null,
+              ));
+            }
+            if (lines.isNotEmpty) {
+              lines.sort((a, b) => a.time.compareTo(b.time));
+              return LyricsResult(
+                kind: anyWords ? LyricsSyncKind.word : LyricsSyncKind.line,
+                lines: lines,
+                source: 'YouLyPlus',
+              );
+            }
+          }
+        } catch (_) {}
+      }
+      return null;
+    }
+
+    final pass1 = await attempt(title, artist);
+    if (pass1 != null && pass1.lines.isNotEmpty) return pass1;
+
+    final baseTitle = _stripVersionTags(title);
+    if (baseTitle.isNotEmpty && baseTitle != title && song.durationSecs != null && song.durationSecs! > 0) {
+      final pass2 = await attempt(baseTitle, artist);
+      if (pass2 != null && pass2.lines.isNotEmpty && _fitsDurationStrict(pass2, song.durationSecs!)) {
+        return pass2;
+      }
+    }
+    return null;
+  }
+
+  // 4. LrcRed (Apple-style TTML via ISRC — 2-pass strict artist + title + ±14s duration verification)
+  Future<LyricsResult?> _fetchLrcRed(SongItem song, String title, String artist) async {
+    Future<LyricsResult?> searchAndFetch(String q, {required String wantTitle, required bool pass2}) async {
+      try {
+        final uri = Uri.https('lrc.red', '/search.json', {'q': q});
+        final resp = await _http.get(uri, headers: const {'User-Agent': _ua}).timeout(const Duration(seconds: 8));
+        if (resp.statusCode != 200) return null;
+        final j = jsonDecode(resp.body);
+        if (j is! Map<String, dynamic> || j['hits'] is! List) return null;
+        final hits = j['hits'] as List<dynamic>;
+        String? bestIsrc;
+        int bestScore = -1;
+        for (final h in hits.whereType<Map<String, dynamic>>()) {
+          final candIsrc = (h['isrc'] ?? '').toString();
+          if (candIsrc.isEmpty || !RegExp(r'^[a-zA-Z0-9]+$').hasMatch(candIsrc)) continue;
+          final candTitle = (h['title'] ?? '').toString();
+          final candArtist = (h['artist'] ?? h['artists'] ?? '').toString();
+          final candDur = (h['duration'] as num?)?.round();
+          final score = _scoreSearchCandidate(
+            candTitle: candTitle,
+            candArtist: candArtist,
+            candDurationSecs: candDur,
+            wantTitle: wantTitle,
+            wantArtist: song.artist,
+            wantDurationSecs: song.durationSecs,
+            requireStrictDuration: pass2,
+          );
+          if (score > bestScore) {
+            bestScore = score;
+            bestIsrc = candIsrc;
+          }
+        }
+        if (bestIsrc == null || bestScore < 45) return null;
+        final ttmlResp = await _http
+            .get(Uri.https('lrc.red', '/s/$bestIsrc.ttml'), headers: const {'User-Agent': _ua})
+            .timeout(const Duration(seconds: 8));
+        if (ttmlResp.statusCode != 200) return null;
+        return _parseTtml(ttmlResp.body, 'lrc.red');
+      } catch (_) {
+        return null;
+      }
+    }
+
+    final pass1 = await searchAndFetch('$title $artist'.trim(), wantTitle: title, pass2: false);
+    if (pass1 != null && pass1.lines.isNotEmpty) return pass1;
+
+    final baseTitle = _stripVersionTags(title);
+    if (baseTitle.isNotEmpty && baseTitle != title) {
+      final pass2 = await searchAndFetch('$baseTitle $artist'.trim(), wantTitle: baseTitle, pass2: true);
+      if (pass2 != null && pass2.lines.isNotEmpty) return pass2;
+    }
+    return null;
   }
 
   // 5. SimpMusic
@@ -502,7 +605,7 @@ class LyricsService {
     return null;
   }
 
-  // 6. LRCLIB
+  // 6. LRCLIB (2-pass strict artist + title + ±14s duration + remix verification — fixes OPM & remix mismatches!)
   Future<LyricsResult?> _fetchLrclib(SongItem song, String title, String artist) async {
     try {
       final uri = Uri.https('lrclib.net', '/api/get', {
@@ -513,29 +616,60 @@ class LyricsService {
       });
       final resp = await _http.get(uri, headers: const {'User-Agent': _ua}).timeout(const Duration(seconds: 8));
       if (resp.statusCode == 200) {
-        final parsed = _parseLrclibObj(jsonDecode(resp.body) as Map<String, dynamic>);
-        if (parsed != null) return parsed;
-      }
-    } catch (_) {}
-
-    try {
-      final uri = Uri.https('lrclib.net', '/api/search', {'q': '$title $artist'.trim()});
-      final resp = await _http.get(uri, headers: const {'User-Agent': _ua}).timeout(const Duration(seconds: 8));
-      if (resp.statusCode == 200) {
-        final list = jsonDecode(resp.body);
-        if (list is List && list.isNotEmpty) {
-          Map<String, dynamic>? best;
-          for (final item in list.whereType<Map<String, dynamic>>()) {
-            if ((item['syncedLyrics'] ?? '').toString().trim().isNotEmpty) {
-              best = item;
-              break;
-            }
-            best ??= item;
-          }
-          if (best != null) return _parseLrclibObj(best);
+        final obj = jsonDecode(resp.body) as Map<String, dynamic>;
+        final candDur = (obj['duration'] as num?)?.round();
+        final candArtist = (obj['artistName'] ?? '').toString();
+        final artistOk = candArtist.isEmpty || _artistsOverlap(song.artist, candArtist);
+        if (artistOk &&
+            (song.durationSecs == null || song.durationSecs! <= 0 || candDur == null || (candDur - song.durationSecs!).abs() <= 14)) {
+          final parsed = _parseLrclibObj(obj);
+          if (parsed != null) return parsed;
         }
       }
     } catch (_) {}
+
+    // 2-pass search with strict artist + title + ±14s duration + remix scoring (never blindly pick first!)
+    final baseTitle = _stripVersionTags(title);
+    final passes = <(String, String, bool)>[
+      ('$title $artist'.trim(), title, false),
+      if (baseTitle.isNotEmpty && baseTitle != title) ('$baseTitle $artist'.trim(), baseTitle, true),
+    ];
+    for (final (q, wantTitle, isPass2) in passes) {
+      try {
+        final uri = Uri.https('lrclib.net', '/api/search', {'q': q});
+        final resp = await _http.get(uri, headers: const {'User-Agent': _ua}).timeout(const Duration(seconds: 8));
+        if (resp.statusCode != 200) continue;
+        final list = jsonDecode(resp.body);
+        if (list is! List || list.isEmpty) continue;
+
+        Map<String, dynamic>? best;
+        int bestScore = -1;
+        for (final item in list.whereType<Map<String, dynamic>>()) {
+          final hasSynced = (item['syncedLyrics'] ?? '').toString().trim().isNotEmpty;
+          final hasPlain = (item['plainLyrics'] ?? '').toString().trim().isNotEmpty;
+          if (!hasSynced && !hasPlain) continue;
+          final candTitle = (item['trackName'] ?? item['name'] ?? '').toString();
+          final candArtist = (item['artistName'] ?? '').toString();
+          final candDur = (item['duration'] as num?)?.round();
+          var score = _scoreSearchCandidate(
+            candTitle: candTitle,
+            candArtist: candArtist,
+            candDurationSecs: candDur,
+            wantTitle: wantTitle,
+            wantArtist: song.artist,
+            wantDurationSecs: song.durationSecs,
+            requireStrictDuration: isPass2,
+          );
+          if (score < 45) continue;
+          if (hasSynced) score += 25;
+          if (score > bestScore) {
+            bestScore = score;
+            best = item;
+          }
+        }
+        if (best != null) return _parseLrclibObj(best);
+      } catch (_) {}
+    }
     return null;
   }
 
@@ -562,10 +696,10 @@ class LyricsService {
   }
 
   Future<LyricsResult?> _fetchDeezer(SongItem song, String title, String artist) async {
-    try {
+    Future<int?> findTrackId(String q, {required String wantTitle, required bool pass2}) async {
       final searchResp = await _http
           .get(
-            Uri.https('api.deezer.com', '/search', {'q': '$title $artist'.trim(), 'limit': '8'}),
+            Uri.https('api.deezer.com', '/search', {'q': q, 'limit': '8'}),
             headers: const {'User-Agent': _ua},
           )
           .timeout(const Duration(seconds: 8));
@@ -573,12 +707,34 @@ class LyricsService {
       final sJson = jsonDecode(searchResp.body) as Map<String, dynamic>;
       final items = (sJson['data'] as List<dynamic>?) ?? const [];
       int? trackId;
-      final wantNorm = _norm(title);
+      int bestScore = -1;
       for (final raw in items.whereType<Map<String, dynamic>>()) {
-        final ct = _norm((raw['title'] ?? '').toString());
-        if (ct == wantNorm || ct.contains(wantNorm) || wantNorm.contains(ct)) {
+        final candTitle = (raw['title'] ?? '').toString();
+        final candArtist = ((raw['artist'] is Map) ? raw['artist']['name'] : '').toString();
+        final candDur = (raw['duration'] as num?)?.toInt();
+        final score = _scoreSearchCandidate(
+          candTitle: candTitle,
+          candArtist: candArtist,
+          candDurationSecs: candDur,
+          wantTitle: wantTitle,
+          wantArtist: song.artist,
+          wantDurationSecs: song.durationSecs,
+          requireStrictDuration: pass2,
+        );
+        if (score > bestScore) {
+          bestScore = score;
           trackId = (raw['id'] as num?)?.toInt();
-          break;
+        }
+      }
+      return (trackId != null && bestScore >= 45) ? trackId : null;
+    }
+
+    try {
+      var trackId = await findTrackId('$title $artist'.trim(), wantTitle: title, pass2: false);
+      if (trackId == null) {
+        final baseTitle = _stripVersionTags(title);
+        if (baseTitle.isNotEmpty && baseTitle != title) {
+          trackId = await findTrackId('$baseTitle $artist'.trim(), wantTitle: baseTitle, pass2: true);
         }
       }
       if (trackId == null) return null;
@@ -623,11 +779,13 @@ class LyricsService {
             ));
           }
           if (words.isNotEmpty) {
+            final lineStart = Duration(milliseconds: startMs);
+            final normWords = _normalizeWords(words, lineStart, null);
             out.add(LyricLine(
-              time: Duration(milliseconds: startMs),
-              endTime: words.last.end,
-              text: words.map((w) => w.text).join().trim(),
-              words: words,
+              time: lineStart,
+              endTime: normWords.last.end,
+              text: normWords.map((w) => w.text).join().trim(),
+              words: normWords,
             ));
           }
         }
@@ -804,7 +962,7 @@ class LyricsService {
     return null;
   }
 
-  // 10. NetEase Cloud Music (YRC word-by-word + LRC fallback)
+  // 10. NetEase Cloud Music (YRC word-by-word + LRC fallback — strict artist & duration verification)
   Future<LyricsResult?> _fetchNetEase(SongItem song, String title, String artist) async {
     try {
       final searchResp = await _http
@@ -812,7 +970,7 @@ class LyricsService {
             Uri.https('music.163.com', '/api/search/get', {
               's': '$title $artist'.trim(),
               'type': '1',
-              'limit': '8',
+              'limit': '10',
             }),
             headers: const {'User-Agent': _ua},
           )
@@ -821,11 +979,35 @@ class LyricsService {
       final sj = jsonDecode(searchResp.body) as Map<String, dynamic>;
       final songs = sj['result']?['songs'];
       if (songs is! List || songs.isEmpty) return null;
-      final firstId = (songs.first as Map<String, dynamic>)['id'];
-      if (firstId == null) return null;
+      dynamic bestId;
+      int bestScore = -1;
+      for (final raw in songs.whereType<Map<String, dynamic>>()) {
+        final id = raw['id'];
+        if (id == null) continue;
+        final candTitle = (raw['name'] ?? '').toString();
+        final artistsRaw = raw['artists'];
+        final candArtist = (artistsRaw is List)
+            ? artistsRaw.whereType<Map<String, dynamic>>().map((a) => (a['name'] ?? '').toString()).join(', ')
+            : '';
+        final durMs = (raw['duration'] as num?)?.toInt();
+        final candDur = durMs != null && durMs > 0 ? (durMs / 1000).round() : null;
+        final score = _scoreSearchCandidate(
+          candTitle: candTitle,
+          candArtist: candArtist,
+          candDurationSecs: candDur,
+          wantTitle: title,
+          wantArtist: song.artist,
+          wantDurationSecs: song.durationSecs,
+        );
+        if (score > bestScore) {
+          bestScore = score;
+          bestId = id;
+        }
+      }
+      if (bestId == null || bestScore < 45) return null;
       final lyrResp = await _http
           .get(
-            Uri.https('music.163.com', '/api/song/lyric', {'id': '$firstId', 'lv': '1', 'yv': '1'}),
+            Uri.https('music.163.com', '/api/song/lyric', {'id': '$bestId', 'lv': '1', 'yv': '1'}),
             headers: const {'User-Agent': _ua},
           )
           .timeout(const Duration(seconds: 8));
@@ -866,20 +1048,23 @@ class LyricsService {
           end: Duration(milliseconds: ws + wl.clamp(60, 8000)),
         ));
       }
-      final text = words.map((w) => w.text).join().trim();
+      final lineStart = Duration(milliseconds: startMs);
+      final lineEnd = durMs > 0 ? Duration(milliseconds: startMs + durMs) : null;
+      final normWords = _normalizeWords(words, lineStart, lineEnd);
+      final text = normWords.map((w) => w.text).join().trim();
       if (text.isEmpty) continue;
       lines.add(LyricLine(
-        time: Duration(milliseconds: startMs),
-        endTime: durMs > 0 ? Duration(milliseconds: startMs + durMs) : null,
+        time: lineStart,
+        endTime: lineEnd ?? (normWords.isNotEmpty ? normWords.last.end : null),
         text: text,
-        words: words,
+        words: normWords,
       ));
     }
     if (lines.isEmpty) return null;
     return LyricsResult(kind: LyricsSyncKind.word, lines: lines, source: 'NetEase');
   }
 
-  // 11. QQ Music
+  // 11. QQ Music (strict artist & duration verification)
   Future<LyricsResult?> _fetchQQMusic(SongItem song, String title, String artist) async {
     try {
       final searchResp = await _http
@@ -892,7 +1077,7 @@ class LyricsService {
                 'method': 'DoSearchForQQMusicDesktop',
                 'param': {
                   'query': '$title $artist'.trim(),
-                  'num_per_page': 8,
+                  'num_per_page': 10,
                   'page_num': 1,
                   'search_type': 0,
                 },
@@ -904,11 +1089,34 @@ class LyricsService {
       final sj = jsonDecode(searchResp.body) as Map<String, dynamic>;
       final list = sj['req']?['data']?['body']?['song']?['list'];
       if (list is! List || list.isEmpty) return null;
-      final first = list.first;
-      if (first is! Map<String, dynamic>) return null;
-      final id = first['id'];
-      final mid = first['mid']?.toString();
-      if (id == null || mid == null || mid.isEmpty) return null;
+      dynamic bestId;
+      String? bestMid;
+      int bestScore = -1;
+      for (final raw in list.whereType<Map<String, dynamic>>()) {
+        final id = raw['id'];
+        final mid = raw['mid']?.toString();
+        if (id == null || mid == null || mid.isEmpty) continue;
+        final candTitle = (raw['name'] ?? '').toString();
+        final singers = raw['singer'];
+        final candArtist = (singers is List)
+            ? singers.whereType<Map<String, dynamic>>().map((s) => (s['name'] ?? '').toString()).join(', ')
+            : '';
+        final candDur = (raw['interval'] as num?)?.toInt();
+        final score = _scoreSearchCandidate(
+          candTitle: candTitle,
+          candArtist: candArtist,
+          candDurationSecs: candDur,
+          wantTitle: title,
+          wantArtist: song.artist,
+          wantDurationSecs: song.durationSecs,
+        );
+        if (score > bestScore) {
+          bestScore = score;
+          bestId = id;
+          bestMid = mid;
+        }
+      }
+      if (bestId == null || bestMid == null || bestScore < 45) return null;
 
       final lyrResp = await _http
           .post(
@@ -918,7 +1126,7 @@ class LyricsService {
               'req': {
                 'module': 'music.musichallSong.PlayLyricInfo',
                 'method': 'GetPlayLyricInfo',
-                'param': {'songMID': mid, 'songID': id},
+                'param': {'songMID': bestMid, 'songID': bestId},
               },
             }),
           )
@@ -934,7 +1142,7 @@ class LyricsService {
     }
   }
 
-  // 12. KuGou
+  // 12. KuGou (strict artist & duration verification)
   Future<LyricsResult?> _fetchKuGou(SongItem song, String title, String artist) async {
     try {
       final keyword = '$title - $artist'.trim();
@@ -955,11 +1163,32 @@ class LyricsService {
       final sj = jsonDecode(searchResp.body) as Map<String, dynamic>;
       final cands = sj['candidates'];
       if (cands is! List || cands.isEmpty) return null;
-      final first = cands.first;
-      if (first is! Map<String, dynamic>) return null;
-      final id = first['id']?.toString();
-      final key = first['accesskey']?.toString();
-      if (id == null || key == null || id.isEmpty || key.isEmpty) return null;
+      String? bestId;
+      String? bestKey;
+      int bestScore = -1;
+      for (final raw in cands.whereType<Map<String, dynamic>>()) {
+        final id = raw['id']?.toString();
+        final key = raw['accesskey']?.toString();
+        if (id == null || key == null || id.isEmpty || key.isEmpty) continue;
+        final candTitle = (raw['song'] ?? '').toString();
+        final candArtist = (raw['singer'] ?? '').toString();
+        final durMs = (raw['duration'] as num?)?.toInt();
+        final candDur = durMs != null && durMs > 0 ? (durMs / 1000).round() : null;
+        final score = _scoreSearchCandidate(
+          candTitle: candTitle,
+          candArtist: candArtist,
+          candDurationSecs: candDur,
+          wantTitle: title,
+          wantArtist: song.artist,
+          wantDurationSecs: song.durationSecs,
+        );
+        if (score > bestScore) {
+          bestScore = score;
+          bestId = id;
+          bestKey = key;
+        }
+      }
+      if (bestId == null || bestKey == null || bestScore < 45) return null;
 
       final dlResp = await _http
           .get(
@@ -968,8 +1197,8 @@ class LyricsService {
               'charset': 'utf8',
               'client': 'pc',
               'ver': '1',
-              'id': id,
-              'accesskey': key,
+              'id': bestId,
+              'accesskey': bestKey,
             }),
             headers: const {'User-Agent': _ua},
           )
@@ -999,7 +1228,9 @@ class LyricsService {
     if (r.isWordSynced && r.lines.isNotEmpty) {
       final wordLines = r.lines.where((l) => l.hasWordSync).length;
       final ratio = wordLines / r.lines.length;
-      if (ratio >= 0.65) {
+      if (_isSyllableSplit(r)) {
+        score -= 40;
+      } else if (ratio >= 0.65) {
         score += 24;
       } else if (ratio < 0.25) {
         score -= 30;
@@ -1007,14 +1238,32 @@ class LyricsService {
     }
     final hasAgents = r.lines.any((l) => l.agent != null && l.agent!.isNotEmpty);
     if (hasAgents) score += 10;
+    final hasBacking = r.lines.any((l) => l.backing != null);
+    if (hasBacking) score += 8;
+
+    // Reward official Apple Music embedded translations / transliterations (subText)
+    final subLines = r.lines.where((l) => l.subText != null && l.subText!.isNotEmpty).length;
+    if (subLines >= 3) {
+      score += 28;
+    } else if (subLines > 0) {
+      score += 14;
+    }
+    if (r.source == 'Apple Music') score += 8;
 
     final songDur = song.durationSecs;
     if (r.synced && songDur != null && songDur > 35 && r.lines.isNotEmpty) {
+      final firstSec = r.lines.first.time.inSeconds;
       final lastSec = (r.lines.last.end ?? r.lines.last.time).inSeconds;
-      if (lastSec > songDur + 20) {
-        score -= 110;
+      if (firstSec >= songDur) {
+        score -= 140;
+      } else if (lastSec > songDur + 20) {
+        score -= 120;
+      } else if (lastSec > songDur + 14) {
+        score -= 55;
       } else if (lastSec < (songDur * 0.30).round()) {
-        score -= 85;
+        score -= 95;
+      } else if (lastSec < (songDur * 0.45).round()) {
+        score -= 45;
       } else if ((songDur - lastSec).abs() <= 14) {
         score += 28;
       } else if ((songDur - lastSec).abs() <= 26) {
@@ -1024,19 +1273,136 @@ class LyricsService {
     return score;
   }
 
+  /// Matches Desktop `LyricsService::is_syllable_split`: penalizes broken syllable-split timing.
+  bool _isSyllableSplit(LyricsResult r) {
+    var totalWords = 0;
+    var joinedShort = 0;
+    for (final line in r.lines.take(30)) {
+      for (var i = 0; i < line.words.length; i++) {
+        final w = line.words[i];
+        final trimmed = w.text.trim();
+        if (trimmed.isEmpty) continue;
+        totalWords++;
+        final hasSpaceAfter = w.text.endsWith(' ');
+        if (!hasSpaceAfter &&
+            i + 1 < line.words.length &&
+            trimmed.length <= 3 &&
+            RegExp(r'^[a-zA-Z]+$').hasMatch(trimmed)) {
+          joinedShort++;
+        }
+      }
+    }
+    return totalWords >= 12 && (joinedShort / totalWords) >= 0.42;
+  }
+
+  /// Strict duration guard for Pass 2 base-title fallback on direct-fetch providers.
+  bool _fitsDurationStrict(LyricsResult r, int songDurSecs) {
+    if (!r.synced || songDurSecs <= 30 || r.lines.isEmpty) return true;
+    final firstSec = r.lines.first.time.inSeconds;
+    final lastSec = (r.lines.last.end ?? r.lines.last.time).inSeconds;
+    if (firstSec >= songDurSecs) return false;
+    if (lastSec > songDurSecs + 14) return false;
+    if (lastSec < (songDurSecs * 0.35).round()) return false;
+    return true;
+  }
+
+  /// Normalizes overlapping or out-of-order word-sync timestamps so syllable highlight never jumps backward or freezes.
+  List<LyricWord> _normalizeWords(List<LyricWord> words, Duration lineStart, Duration? lineEnd) {
+    if (words.isEmpty) return words;
+    final out = <LyricWord>[];
+    var prevStartMs = lineStart.inMilliseconds;
+    for (var i = 0; i < words.length; i++) {
+      final w = words[i];
+      var sMs = w.start.inMilliseconds;
+      var eMs = w.end.inMilliseconds;
+      if (sMs < 0) sMs = 0;
+      if (i == 0) {
+        prevStartMs = sMs;
+      } else if (sMs < prevStartMs) {
+        sMs = prevStartMs;
+      }
+      if (out.isNotEmpty) {
+        final prev = out.last;
+        if (sMs > prev.start.inMilliseconds && prev.end.inMilliseconds > sMs) {
+          out[out.length - 1] = LyricWord(
+            text: prev.text,
+            start: prev.start,
+            end: Duration(milliseconds: sMs),
+          );
+        }
+      }
+      if (eMs < sMs + 40) {
+        eMs = sMs + 40;
+      }
+      if (lineEnd != null && lineEnd.inMilliseconds > sMs + 40 && eMs > lineEnd.inMilliseconds + 2000) {
+        eMs = lineEnd.inMilliseconds;
+      }
+      out.add(LyricWord(
+        text: w.text,
+        start: Duration(milliseconds: sMs),
+        end: Duration(milliseconds: eMs),
+      ));
+      prevStartMs = sMs;
+    }
+    return out;
+  }
+
+  Map<String, String> _extractTtmlKeyedTexts(String xml, String sectionTag) {
+    final out = <String, String>{};
+    final secRe = RegExp(
+      '<$sectionTag\\b[^>]*>(.*?)</$sectionTag>',
+      dotAll: true,
+      caseSensitive: false,
+    );
+    final textRe = RegExp(
+      r'''<text\b[^>]*\bfor\s*=\s*["']([^"']+)["'][^>]*>(.*?)</text>''',
+      dotAll: true,
+      caseSensitive: false,
+    );
+    final tagRe = RegExp(r'<[^>]+>');
+    for (final sm in secRe.allMatches(xml)) {
+      final body = sm.group(1) ?? '';
+      for (final tm in textRe.allMatches(body)) {
+        final key = (tm.group(1) ?? '').trim();
+        final val = _decodeXml((tm.group(2) ?? '').replaceAll(tagRe, ' '))
+            .replaceAll(RegExp(r'\s+'), ' ')
+            .trim();
+        if (key.isNotEmpty && val.isNotEmpty) {
+          out.putIfAbsent(key, () => val);
+        }
+      }
+    }
+    return out;
+  }
+
   LyricsResult? _parseTtml(String xml, String source) {
     final pRe = RegExp(r'<p\b([^>]*)>(.*?)</p>', dotAll: true, caseSensitive: false);
     final spanRe = RegExp(r'<span\b([^>]*)>(.*?)</span>', dotAll: true, caseSensitive: false);
     final beginRe = RegExp(r'''begin\s*=\s*["']([^"']+)["']''', caseSensitive: false);
     final endRe = RegExp(r'''end\s*=\s*["']([^"']+)["']''', caseSensitive: false);
     final agentRe = RegExp(r'''ttm:agent\s*=\s*["']([^"']+)["']''', caseSensitive: false);
+    final keyRe = RegExp(r'''(?:itunes:)?key\s*=\s*["']([^"']+)["']''', caseSensitive: false);
     final bgRoleRe = RegExp(r'''ttm:role\s*=\s*["']x-bg["']''', caseSensitive: false);
     final bgSpanBlockRe = RegExp(
       r'''<span\b[^>]*ttm:role\s*=\s*["']x-bg["'][^>]*>(?:<span\b[^>]*>.*?</span>|[^<])*</span>''',
       caseSensitive: false,
       dotAll: true,
     );
+    final inlineTransRe = RegExp(
+      r'''<span\b[^>]*ttm:role\s*=\s*["']x-translation["'][^>]*>(.*?)</span>''',
+      caseSensitive: false,
+      dotAll: true,
+    );
+    final inlineRomanRe = RegExp(
+      r'''<span\b[^>]*ttm:role\s*=\s*["']x-roman["'][^>]*>(.*?)</span>''',
+      caseSensitive: false,
+      dotAll: true,
+    );
     final tagRe = RegExp(r'<[^>]+>');
+
+    // Official Apple Music embedded translations & transliterations (matching Desktop ttml.rs!)
+    final translationsMap = _extractTtmlKeyedTexts(xml, 'translations');
+    final transliterationsMap = _extractTtmlKeyedTexts(xml, 'transliterations');
 
     final lines = <LyricLine>[];
     bool anyWords = false;
@@ -1048,7 +1414,24 @@ class LyricsService {
       if (pBegin == null) continue;
       final pEnd = _parseTtmlTime(endRe.firstMatch(pAttrs)?.group(1));
       final pAgent = agentRe.firstMatch(pAttrs)?.group(1)?.trim();
+      final pKey = keyRe.firstMatch(pAttrs)?.group(1)?.trim();
       final pIsBg = bgRoleRe.hasMatch(pAttrs);
+
+      // Extract & strip inline x-translation / x-roman spans so they never pollute the main line
+      String? inlineTrans;
+      final tm = inlineTransRe.firstMatch(pInner);
+      if (tm != null) {
+        final v = _decodeXml((tm.group(1) ?? '').replaceAll(tagRe, ' ')).replaceAll(RegExp(r'\s+'), ' ').trim();
+        if (v.isNotEmpty) inlineTrans = v;
+        pInner = pInner.replaceRange(tm.start, tm.end, ' ');
+      }
+      String? inlineRoman;
+      final rm = inlineRomanRe.firstMatch(pInner);
+      if (rm != null) {
+        final v = _decodeXml((rm.group(1) ?? '').replaceAll(tagRe, ' ')).replaceAll(RegExp(r'\s+'), ' ').trim();
+        if (v.isNotEmpty) inlineRoman = v;
+        pInner = pInner.replaceRange(rm.start, rm.end, ' ');
+      }
 
       // Extract nested backing vocals (<span ttm:role="x-bg">...</span>) into a full word-synced LyricLine
       LyricLine? backingLine;
@@ -1106,11 +1489,12 @@ class LyricsService {
           final bEnd = bgWords.isNotEmpty
               ? bgWords.last.end
               : (_parseTtmlTime(endRe.firstMatch(bgRaw)?.group(1)) ?? pEnd);
+          final normBgWords = _normalizeWords(bgWords, bStart, bEnd);
           backingLine = LyricLine(
-            time: bStart,
-            endTime: bEnd,
+            time: normBgWords.isNotEmpty ? normBgWords.first.start : bStart,
+            endTime: normBgWords.isNotEmpty ? normBgWords.last.end : bEnd,
             text: extracted,
-            words: bgWords,
+            words: normBgWords,
             agent: pAgent,
             isBackground: true,
           );
@@ -1158,19 +1542,32 @@ class LyricsService {
           ));
         }
       }
-      if (words.isNotEmpty) anyWords = true;
-      final lineText = words.isNotEmpty
-          ? words.map((w) => w.text).join().trim()
+      final normWords = _normalizeWords(words, pBegin, pEnd);
+      if (normWords.isNotEmpty) anyWords = true;
+      final lineText = normWords.isNotEmpty
+          ? normWords.map((w) => w.text).join().trim()
           : _decodeXml(pInner.replaceAll(tagRe, '')).trim();
       if (lineText.isEmpty && backingLine == null) continue;
+      final resolvedText = lineText.isNotEmpty ? lineText : backingLine!.text;
+      // Prefer official Apple Music translation first, then transliteration, matching Desktop!
+      final rawSub = inlineTrans ??
+          (pKey != null ? translationsMap[pKey] : null) ??
+          inlineRoman ??
+          (pKey != null ? transliterationsMap[pKey] : null);
+      final cleanSub = (rawSub != null &&
+              rawSub.isNotEmpty &&
+              rawSub.toLowerCase() != resolvedText.toLowerCase())
+          ? rawSub
+          : null;
       lines.add(LyricLine(
         time: pBegin,
-        endTime: pEnd ?? (words.isNotEmpty ? words.last.end : null),
-        text: lineText.isNotEmpty ? lineText : backingLine!.text,
-        words: words,
+        endTime: pEnd ?? (normWords.isNotEmpty ? normWords.last.end : null),
+        text: resolvedText,
+        words: normWords,
         agent: pAgent,
         isBackground: pIsBg || lineText.isEmpty,
         backing: lineText.isNotEmpty ? backingLine : null,
+        subText: cleanSub,
       ));
     }
     if (lines.isEmpty) return null;
@@ -1307,8 +1704,8 @@ class LyricsService {
           ));
         }
         if (built.isNotEmpty) {
-          words = built;
-          cleanText = built.map((w) => w.text).join().trim();
+          words = _normalizeWords(built, built.first.start, null);
+          cleanText = words.map((w) => w.text).join().trim();
         }
       }
 
@@ -1330,13 +1727,187 @@ class LyricsService {
 
   String _norm(String s) => s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9\u00c0-\uffff]'), '');
 
-  String _clean(String s) => s
-      .replaceAll(RegExp(r'\s*\((?:Official|Lyrics?|Audio|Video|Visualizer|HD|HQ|feat\.|ft\.)[^)]*\)', caseSensitive: false), '')
-      .replaceAll(RegExp(r'\s*\[(?:Official|Lyrics?|Audio|Video|Visualizer|HD|HQ)[^\]]*\]', caseSensitive: false), '')
+  static final _versionTagRe = RegExp(
+    r'\b(remix|acoustic|live|stripped|unplugged|sped\s*up|slowed|reverb|nightcore|version|edit|extended|pt\.?\s*\d|part\s*\d)\b',
+    caseSensitive: false,
+  );
+  static final _ytNoiseKeywordRe = RegExp(
+    r'\b(official|video|mv|m/v|audio|lyrics?|visualizer|hd|hq|4k|remaster(?:ed)?|radio|clean|explicit|feat\.?|ft\.?|featuring)\b',
+    caseSensitive: false,
+  );
+  static final _artistDelimiterRe = RegExp(
+    r'\s*(?:,|&|×|·|•|、|;|\band\b|\bwith\b|\bfeat\.?|\bft\.?|\bfeaturing\b|\bx\b)\s*',
+    caseSensitive: false,
+  );
+
+  /// Clean YouTube noise from titles WITHOUT stripping meaningful version tags
+  /// (Remix, Slowed, Sped Up, Acoustic, Live, Stripped, Unplugged, Edit, Version).
+  String _clean(String s) {
+    var out = s.trim();
+    // Strip parenthetical/bracketed noise only if it contains YouTube noise and NO version tag
+    out = out.replaceAllMapped(RegExp(r'\s*([(\[])([^)\]]*)([)\]])'), (m) {
+      final inner = m.group(2) ?? '';
+      if (_versionTagRe.hasMatch(inner)) return m.group(0)!;
+      if (_ytNoiseKeywordRe.hasMatch(inner)) return '';
+      return m.group(0)!;
+    });
+    out = out
+        .replaceAll(RegExp(r'\s*【[^】]*】'), '')
+        .replaceAll(RegExp(r'\s*\|.*$'), '')
+        .replaceAll(
+          RegExp(r'\s*-\s*(?:official(?:\s+(?:music|lyric))?\s*(?:video|audio|visualizer)?|lyric\s+video|lyrics|audio|visualizer|mv|m/v)\s*$', caseSensitive: false),
+          '',
+        )
+        .replaceAll(RegExp(r'\s+(?:feat\.|ft\.|featuring)\s+.*$', caseSensitive: false), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    return out;
+  }
+
+  String _stripVersionTags(String s) => s
+      .replaceAll(
+        RegExp(
+          r'\s*[(\[](?:[^)\]]*\b(?:remix|acoustic|live|stripped|unplugged|version|edit|extended|sped\s*up|slowed|reverb|nightcore|pt\.?\s*\d|part\s*\d)\b[^)\]]*)[)\]]',
+          caseSensitive: false,
+        ),
+        '',
+      )
+      .replaceAll(
+        RegExp(r'\s*-\s*(?:remix|acoustic|live|stripped|unplugged|sped\s*up|slowed|reverb|nightcore|edit|version).*$', caseSensitive: false),
+        '',
+      )
+      .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
 
-  String _cleanArtist(String a) =>
-      a.split(RegExp(r'\s*(?:,|&|feat\.|ft\.| x )\s*', caseSensitive: false)).first.trim();
+  bool _hasRemixOrVersionTag(String s) => _versionTagRe.hasMatch(s);
+
+  String _stripChannelSuffixes(String a) {
+    var out = a.trim();
+    final patterns = [
+      RegExp(r'\s*-\s*Topic$', caseSensitive: false),
+      RegExp(r'\s*VEVO$', caseSensitive: false),
+      RegExp(r'\s+Official\s+(?:Music|Channel|Audio|Video)$', caseSensitive: false),
+      RegExp(r'\s+Official$', caseSensitive: false),
+      RegExp(r'\s+Music$', caseSensitive: false),
+    ];
+    for (final p in patterns) {
+      final stripped = out.replaceFirst(p, '').trim();
+      if (stripped.length >= 2) out = stripped;
+    }
+    return out;
+  }
+
+  String _cleanArtist(String a) {
+    final stripped = _stripChannelSuffixes(a);
+    final parts = stripped.split(_artistDelimiterRe).map((p) => p.trim()).where((p) => p.isNotEmpty).toList();
+    return parts.isNotEmpty ? parts.first : stripped;
+  }
+
+  List<String> _allArtistsNormalized(String raw) {
+    final cleaned = _stripChannelSuffixes(raw);
+    return cleaned
+        .split(_artistDelimiterRe)
+        .map(_norm)
+        .where((a) => a.isNotEmpty)
+        .toList();
+  }
+
+  List<String> _artistTokens(String raw) {
+    final cleaned = _stripChannelSuffixes(raw).toLowerCase();
+    return cleaned
+        .split(RegExp(r'[^a-z0-9\u00c0-\uffff]+'))
+        .where((t) => t.length >= 2)
+        .toList();
+  }
+
+  bool _artistsOverlap(String wantArtist, String candArtist) {
+    final wantList = _allArtistsNormalized(wantArtist);
+    final candList = _allArtistsNormalized(candArtist);
+    if (wantList.isEmpty || candList.isEmpty) return false;
+    for (final wa in wantList) {
+      for (final ca in candList) {
+        if (wa == ca) return true;
+        final minLen = wa.length < ca.length ? wa.length : ca.length;
+        if (minLen >= 4 && (wa.contains(ca) || ca.contains(wa))) return true;
+      }
+    }
+    // Token-level overlap for primary artist (e.g. "Zack Tabudlo" vs "Tabudlo", "IV of Spades" vs "IV Of Spades")
+    final wantTokens = _artistTokens(wantArtist).toSet();
+    final candTokens = _artistTokens(candArtist).toSet();
+    if (wantTokens.isEmpty || candTokens.isEmpty) return false;
+    return wantTokens.intersection(candTokens).isNotEmpty;
+  }
+
+  /// Strict candidate scoring shared across LRCLIB, lrc.red, Deezer, NetEase, QQ Music, KuGou.
+  /// Returns < 45 when artist, title, or duration clearly mismatches (prevents false hits on short titles).
+  int _scoreSearchCandidate({
+    required String candTitle,
+    required String candArtist,
+    required int? candDurationSecs,
+    required String wantTitle,
+    required String wantArtist,
+    required int? wantDurationSecs,
+    bool requireStrictDuration = false,
+  }) {
+    if (wantDurationSecs != null && wantDurationSecs > 0) {
+      if (candDurationSecs != null && candDurationSecs > 0) {
+        if ((candDurationSecs - wantDurationSecs).abs() > 14) return -100;
+      } else if (requireStrictDuration) {
+        return -100;
+      }
+    } else if (requireStrictDuration) {
+      return -100;
+    }
+
+    final wantNorm = _norm(wantTitle);
+    final wantBase = _norm(_stripVersionTags(wantTitle));
+    final candNorm = _norm(candTitle);
+    final candBase = _norm(_stripVersionTags(candTitle));
+    if (wantNorm.isEmpty || candNorm.isEmpty) return -100;
+
+    int score = 0;
+    if (candNorm == wantNorm) {
+      score += 50;
+    } else if (candBase == wantBase && wantBase.length >= 2) {
+      score += 38;
+    } else if (wantNorm.length >= 4 && (candNorm.contains(wantNorm) || wantNorm.contains(candNorm))) {
+      score += 24;
+    } else {
+      return -100;
+    }
+
+    // Strict primary/collaborator artist verification: zero overlap => reject immediately!
+    if (wantArtist.trim().isNotEmpty) {
+      if (!_artistsOverlap(wantArtist, candArtist)) return -100;
+      score += 35;
+    }
+
+    // Remix / version parity check
+    final wantIsRemix = _hasRemixOrVersionTag(wantTitle);
+    final candIsRemix = _hasRemixOrVersionTag(candTitle);
+    if (wantIsRemix == candIsRemix) {
+      score += 18;
+    } else {
+      score -= 16;
+    }
+
+    // Duration closeness bonus
+    if (wantDurationSecs != null &&
+        wantDurationSecs > 0 &&
+        candDurationSecs != null &&
+        candDurationSecs > 0) {
+      final diff = (candDurationSecs - wantDurationSecs).abs();
+      if (diff <= 3) {
+        score += 16;
+      } else if (diff <= 7) {
+        score += 10;
+      } else if (diff <= 14) {
+        score += 4;
+      }
+    }
+
+    return score;
+  }
 
   final Map<String, List<String>> _translationCache = {};
 

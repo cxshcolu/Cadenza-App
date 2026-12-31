@@ -207,14 +207,14 @@ class _DiscordIntegrationPageState extends ConsumerState<DiscordIntegrationPage>
                         Text(
                           previewTop,
                           maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                          overflow: TextOverflow.fade,
                           style: const TextStyle(fontWeight: FontWeight.w800, color: Color(0xFFF2F3F5), fontSize: 14.5),
                         ),
                         const SizedBox(height: 2),
                         Text(
                           previewSecond,
                           maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                          overflow: TextOverflow.fade,
                           style: const TextStyle(color: Color(0xFFB5BAC1), fontSize: 12.5),
                         ),
                         if (previewThird.isNotEmpty) ...[
@@ -222,7 +222,7 @@ class _DiscordIntegrationPageState extends ConsumerState<DiscordIntegrationPage>
                           Text(
                             previewThird,
                             maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                            overflow: TextOverflow.fade,
                             style: const TextStyle(color: Color(0xFF949BA4), fontSize: 12),
                           ),
                         ],
@@ -789,7 +789,7 @@ class _LastFmIntegrationPageState extends ConsumerState<LastFmIntegrationPage> {
                   child: Text(
                     'Connected as ${integ.lastFmUsername}',
                     maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    overflow: TextOverflow.fade,
                     style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: CadenzaColors.emerald),
                   ),
                 ),

@@ -355,7 +355,7 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
                         child: Text(
                           title,
                           maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                          overflow: TextOverflow.fade,
                           style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.white),
                         ),
                       ),
@@ -370,7 +370,7 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
                     ],
                   ),
                   const SizedBox(height: 2),
-                  Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+                  Text(subtitle, maxLines: 1, overflow: TextOverflow.fade, style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
                 ],
               ),
             ),
@@ -424,7 +424,7 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
             ),
             const SizedBox(height: 12),
             const Text(
-              'Smoothly orbits stereo audio between your Left & Right ears. Best on headphones.',
+              'Smoothly pans stereo audio around your head. Best on headphones.',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
             ),
@@ -659,7 +659,7 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
                   Text(
                     subtitle,
                     maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    overflow: TextOverflow.fade,
                     style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
                   ),
                 ],
@@ -1235,7 +1235,7 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
                         child: Text(
                           v.name,
                           maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                          overflow: TextOverflow.fade,
                           style: TextStyle(
                             fontSize: 13.5,
                             fontWeight: FontWeight.w800,
@@ -1253,7 +1253,7 @@ class AudioLabSectionState extends ConsumerState<AudioLabSection>
                   Text(
                     v.subtitle,
                     maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    overflow: TextOverflow.fade,
                     style: const TextStyle(fontSize: 11, color: CadenzaColors.textSecondary),
                   ),
                 ],
@@ -1593,6 +1593,7 @@ class _MiniTransitionPainter extends CustomPainter {
   bool shouldRepaint(covariant _MiniTransitionPainter old) => false;
 }
 
+/// Precision studio stereo-field spatializer scope (clean geometry, live L/R channel meters, zero gimmicks).
 class _EightDOrbitPainter extends CustomPainter {
   final double phase;
   final double pan;
@@ -1608,60 +1609,114 @@ class _EightDOrbitPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final c = Offset(size.width * 0.5, size.height * 0.5);
-    final rx = size.width * 0.34;
-    final ry = size.height * 0.34;
+    final r = math.min(size.width * 0.30, size.height * 0.38);
 
-    // Orbit ring
-    canvas.drawOval(
-      Rect.fromCenter(center: c, width: rx * 2, height: ry * 2),
-      Paint()
-        ..color = Colors.white.withValues(alpha: 0.16)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.4,
-    );
+    // Concentric precision reference rings
+    for (final (frac, alpha) in const [(1.0, 0.20), (0.68, 0.10), (0.36, 0.07)]) {
+      canvas.drawCircle(
+        c,
+        r * frac,
+        Paint()
+          ..color = Colors.white.withValues(alpha: active ? alpha : alpha * 0.55)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = frac > 0.95 ? 1.15 : 0.85,
+      );
+    }
 
-    // L & R ear labels that brighten when audio pans to that side
-    void drawEar(String label, double x, double glow) {
+    // Subtle studio crosshair axes (L-R & F-B)
+    final axisPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.07)
+      ..strokeWidth = 1.0;
+    canvas.drawLine(Offset(c.dx - r - 8, c.dy), Offset(c.dx + r + 8, c.dy), axisPaint);
+    canvas.drawLine(Offset(c.dx, c.dy - r - 8), Offset(c.dx, c.dy + r + 8), axisPaint);
+
+    // Flanking vertical L & R live balance meters
+    final leftLvl = active ? ((1.0 - pan) * 0.5).clamp(0.10, 1.0) : 0.16;
+    final rightLvl = active ? ((1.0 + pan) * 0.5).clamp(0.10, 1.0) : 0.16;
+
+    void drawChannelMeter(String label, double x, double level, double glow) {
+      const meterH = 68.0;
+      const meterW = 5.0;
+      final trackTop = c.dy - meterH * 0.5 + 8;
+      final trackRect = RRect.fromRectAndRadius(
+        Rect.fromLTWH(x - meterW * 0.5, trackTop, meterW, meterH),
+        const Radius.circular(2.5),
+      );
+      canvas.drawRRect(trackRect, Paint()..color = Colors.white.withValues(alpha: 0.08));
+      final fillH = (meterH * level).clamp(4.0, meterH);
+      final fillRect = RRect.fromRectAndRadius(
+        Rect.fromLTWH(x - meterW * 0.5, trackTop + (meterH - fillH), meterW, fillH),
+        const Radius.circular(2.5),
+      );
+      canvas.drawRRect(
+        fillRect,
+        Paint()..color = active ? Color.lerp(accent, Colors.white, 0.22)! : Colors.white.withValues(alpha: 0.25),
+      );
+
       final tp = TextPainter(
         text: TextSpan(
           text: label,
           style: TextStyle(
-            fontSize: 12,
+            fontSize: 11.5,
             fontWeight: FontWeight.w800,
-            color: Color.lerp(Colors.white.withValues(alpha: 0.35), accent, glow.clamp(0.0, 1.0)),
+            letterSpacing: 0.6,
+            color: Color.lerp(Colors.white.withValues(alpha: 0.42), accent, glow.clamp(0.0, 1.0)),
           ),
         ),
         textDirection: TextDirection.ltr,
       )..layout();
-      tp.paint(canvas, Offset(x - tp.width * 0.5, c.dy - tp.height * 0.5));
+      tp.paint(canvas, Offset(x - tp.width * 0.5, trackTop - tp.height - 6));
     }
 
-    drawEar('L', c.dx - rx - 18, active && pan < 0 ? -pan : 0.0);
-    drawEar('R', c.dx + rx + 18, active && pan > 0 ? pan : 0.0);
+    drawChannelMeter('L', c.dx - r - 26, leftLvl, active && pan < 0 ? -pan : 0.0);
+    drawChannelMeter('R', c.dx + r + 26, rightLvl, active && pan > 0 ? pan : 0.0);
 
-    // Center listener dot
-    canvas.drawCircle(c, 16, Paint()..color = Colors.white.withValues(alpha: 0.12));
-    canvas.drawCircle(c, 5, Paint()..color = Colors.white.withValues(alpha: 0.45));
+    // Minimal center reticle
+    canvas.drawCircle(c, 5.5, Paint()..color = const Color(0xFF151924));
+    canvas.drawCircle(
+      c,
+      5.5,
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.36)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.2,
+    );
+    canvas.drawCircle(c, 1.8, Paint()..color = Colors.white.withValues(alpha: 0.85));
 
-    // Orbiting sound source synced 1:1 to real stereo panning phase
-    final orb = Offset(c.dx + math.cos(phase) * rx, c.dy + math.sin(phase) * ry);
+    // Orbiting spatial vector + clean trailing arc
+    final orb = Offset(c.dx + math.cos(phase) * r, c.dy + math.sin(phase) * r);
     if (active) {
       canvas.drawLine(
         c,
         orb,
         Paint()
-          ..color = accent.withValues(alpha: 0.32)
-          ..strokeWidth = 1.6,
+          ..color = accent.withValues(alpha: 0.28)
+          ..strokeWidth = 1.15,
+      );
+      final sweepPath = Path()
+        ..addArc(Rect.fromCircle(center: c, radius: r), phase - 0.95, 0.95);
+      canvas.drawPath(
+        sweepPath,
+        Paint()
+          ..color = accent.withValues(alpha: 0.45)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.0
+          ..strokeCap = StrokeCap.round,
       );
     }
-    canvas.drawCircle(
-      orb,
-      12,
-      Paint()
-        ..color = (active ? accent : Colors.white).withValues(alpha: 0.38)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 9),
-    );
-    canvas.drawCircle(orb, 6.5, Paint()..color = active ? Colors.white : CadenzaColors.textSecondary);
+
+    // Crisp minimal acoustic node
+    if (active) {
+      canvas.drawCircle(
+        orb,
+        11,
+        Paint()
+          ..color = accent.withValues(alpha: 0.36)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 8),
+      );
+    }
+    canvas.drawCircle(orb, 5.8, Paint()..color = active ? accent : CadenzaColors.textSecondary);
+    canvas.drawCircle(orb, 2.2, Paint()..color = Colors.white);
   }
 
   @override

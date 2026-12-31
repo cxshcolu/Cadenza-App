@@ -14,6 +14,8 @@ class PlaybackPrefsState {
   final bool skipSilence;
   final bool pauseWhenMuted;
   final bool soundcloudFallback;
+  final String recommendationVibe; // 'mainstream' | 'balanced' | 'deep_cuts'
+  final bool smartOfflineCache;
 
   // App behaviour
   final bool hideExplicit;
@@ -51,6 +53,8 @@ class PlaybackPrefsState {
     this.skipSilence = false,
     this.pauseWhenMuted = false,
     this.soundcloudFallback = true,
+    this.recommendationVibe = 'mainstream',
+    this.smartOfflineCache = false,
     this.hideExplicit = false,
     this.dataSaver = false,
     this.language = 'system',
@@ -81,6 +85,8 @@ class PlaybackPrefsState {
     bool? skipSilence,
     bool? pauseWhenMuted,
     bool? soundcloudFallback,
+    String? recommendationVibe,
+    bool? smartOfflineCache,
     bool? hideExplicit,
     bool? dataSaver,
     String? language,
@@ -110,6 +116,8 @@ class PlaybackPrefsState {
         skipSilence: skipSilence ?? this.skipSilence,
         pauseWhenMuted: pauseWhenMuted ?? this.pauseWhenMuted,
         soundcloudFallback: soundcloudFallback ?? this.soundcloudFallback,
+        recommendationVibe: recommendationVibe ?? this.recommendationVibe,
+        smartOfflineCache: smartOfflineCache ?? this.smartOfflineCache,
         hideExplicit: hideExplicit ?? this.hideExplicit,
         dataSaver: dataSaver ?? this.dataSaver,
         language: language ?? this.language,
@@ -158,6 +166,8 @@ class PlaybackPrefsController extends Notifier<PlaybackPrefsState> {
       skipSilence: p.getBool('pb_skip_silence') ?? false,
       pauseWhenMuted: p.getBool('pb_pause_muted') ?? false,
       soundcloudFallback: p.getBool('pb_sc_fallback') ?? true,
+      recommendationVibe: p.getString('pb_rec_vibe') ?? 'mainstream',
+      smartOfflineCache: p.getBool('pb_smart_offline') ?? false,
       hideExplicit: p.getBool('pb_hide_explicit') ?? false,
       dataSaver: p.getBool('pb_data_saver') ?? false,
       language: p.getString('pb_lang') ?? 'system',
@@ -233,6 +243,17 @@ class PlaybackPrefsController extends Notifier<PlaybackPrefsState> {
     state = state.copyWith(soundcloudFallback: v);
     SoundCloudService.fallbackEnabled = v;
     await _setBool('pb_sc_fallback', v);
+  }
+
+  Future<void> setRecommendationVibe(String v) async {
+    state = state.copyWith(recommendationVibe: v);
+    final p = await SharedPreferences.getInstance();
+    await p.setString('pb_rec_vibe', v);
+  }
+
+  Future<void> setSmartOfflineCache(bool v) async {
+    state = state.copyWith(smartOfflineCache: v);
+    await _setBool('pb_smart_offline', v);
   }
 
   Future<void> setHideExplicit(bool v) async {

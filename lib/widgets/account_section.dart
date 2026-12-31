@@ -222,7 +222,7 @@ class _AccountSectionState extends ConsumerState<AccountSection> {
                                 child: Text(
                                   displayName,
                                   maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
+                                  overflow: TextOverflow.fade,
                                   style: const TextStyle(fontSize: 23, fontWeight: FontWeight.w900, letterSpacing: -0.45),
                                 ),
                               ),
@@ -244,7 +244,7 @@ class _AccountSectionState extends ConsumerState<AccountSection> {
                         Text(
                           subtitleLine,
                           maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                          overflow: TextOverflow.fade,
                           style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
                         ),
                         const SizedBox(height: 12),

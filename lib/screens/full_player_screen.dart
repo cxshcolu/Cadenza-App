@@ -60,6 +60,10 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
   double _morphToRadius = 0.0;
   bool _morphToEdge = false;
   bool _morphingCover = false;
+  bool _routeSettled = false;
+  bool _routeListenerAttached = false;
+  bool _popped = false;
+  Timer? _settleFallbackTimer;
 
   @override
   void initState() {
@@ -83,6 +87,38 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
       vsync: this,
       duration: const Duration(seconds: 12),
     );
+    _settleFallbackTimer = Timer(const Duration(milliseconds: 280), _markRouteSettled);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_routeListenerAttached) return;
+    _routeListenerAttached = true;
+    final anim = ModalRoute.of(context)?.animation;
+    if (anim == null || anim.status == AnimationStatus.completed) {
+      _markRouteSettled();
+    } else {
+      void onStatus(AnimationStatus status) {
+        if (status == AnimationStatus.completed) {
+          anim.removeStatusListener(onStatus);
+          _markRouteSettled();
+        }
+      }
+      anim.addStatusListener(onStatus);
+    }
+  }
+
+  void _markRouteSettled() {
+    if (_routeSettled || !mounted) return;
+    _settleFallbackTimer?.cancel();
+    setState(() => _routeSettled = true);
+  }
+
+  void _safePop() {
+    if (_popped || !mounted) return;
+    _popped = true;
+    Navigator.of(context).maybePop();
   }
 
   Rect? _rectForKey(GlobalKey key) {
@@ -103,7 +139,8 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     final screenW = mq.size.width;
     final screenH = mq.size.height;
     final padTop = mq.padding.top;
-    final edgeToEdge = ref.read(appPrefsProvider).edgeToEdgePlayer;
+    final playerStyle = ref.read(themeSettingsProvider).playerStyle;
+    final edgeToEdge = playerStyle == 'edge' && ref.read(appPrefsProvider).edgeToEdgePlayer;
     final edgeRect = Rect.fromLTWH(0, 0, screenW, (screenH * 0.64).clamp(340.0, 620.0));
     final fallbackStudioSide = (screenW - 48).clamp(220.0, 300.0);
     final fallbackStudioRect = Rect.fromCenter(
@@ -116,9 +153,12 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     if (_view == _PlayerView.cover && next != _PlayerView.cover) {
       final studioRect = _rectForKey(_studioCoverKey);
       if (studioRect != null) _lastStudioRect = studioRect;
-      _morphFromRect = edgeToEdge ? edgeRect : (studioRect ?? _lastStudioRect ?? fallbackStudioRect);
+      final srcRect = edgeToEdge ? edgeRect : (studioRect ?? _lastStudioRect ?? fallbackStudioRect);
+      _morphFromRect = srcRect;
       _morphToRect = compactFallback;
-      _morphFromRadius = edgeToEdge ? 0.0 : 22.0;
+      _morphFromRadius = edgeToEdge
+          ? 0.0
+          : (playerStyle == 'vinyl' ? srcRect.width * 0.5 : (playerStyle == 'minimal' ? 20.0 : 22.0));
       _morphToRadius = 10.0;
       _morphToEdge = edgeToEdge;
       setState(() {
@@ -128,10 +168,13 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
       _coverMorphCtrl.forward(from: 0.0);
     } else if (_view != _PlayerView.cover && next == _PlayerView.cover) {
       final compactRect = _rectForKey(_compactCoverKey) ?? compactFallback;
+      final dstRect = edgeToEdge ? edgeRect : (_lastStudioRect ?? fallbackStudioRect);
       _morphFromRect = compactRect;
-      _morphToRect = edgeToEdge ? edgeRect : (_lastStudioRect ?? fallbackStudioRect);
+      _morphToRect = dstRect;
       _morphFromRadius = 10.0;
-      _morphToRadius = edgeToEdge ? 0.0 : 22.0;
+      _morphToRadius = edgeToEdge
+          ? 0.0
+          : (playerStyle == 'vinyl' ? dstRect.width * 0.5 : (playerStyle == 'minimal' ? 20.0 : 22.0));
       _morphToEdge = edgeToEdge;
       setState(() {
         _view = next;
@@ -154,6 +197,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
 
   @override
   void dispose() {
+    _settleFallbackTimer?.cancel();
     _vinylSpinCtrl.dispose();
     _coverMorphCtrl.dispose();
     _springBackCtrl.dispose();
@@ -194,7 +238,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     final coverColorTheming = ref.watch(themeSettingsProvider.select((t) => t.coverColorTheming));
     final edgeToEdge = playerStyle == 'edge' && ref.watch(appPrefsProvider.select((p) => p.edgeToEdgePlayer));
 
-    if (coverColorTheming && song.thumbnail.isNotEmpty && _lastAccentThumb != song.thumbnail) {
+    if (_routeSettled && coverColorTheming && song.thumbnail.isNotEmpty && _lastAccentThumb != song.thumbnail) {
       _lastAccentThumb = song.thumbnail;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
@@ -203,7 +247,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
       });
     }
 
-    if (playerStyle == 'vinyl' && isPlaying && _view == _PlayerView.cover) {
+    if (_routeSettled && playerStyle == 'vinyl' && isPlaying && _view == _PlayerView.cover) {
       if (!_vinylSpinCtrl.isAnimating) _vinylSpinCtrl.repeat();
     } else if (_vinylSpinCtrl.isAnimating) {
       _vinylSpinCtrl.stop();
@@ -212,7 +256,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     final animBackdrop = ref.watch(themeSettingsProvider.select((t) => t.animatedBackdrop));
     final animCovers = ref.watch(themeSettingsProvider.select((t) => t.animatedCovers));
     final dataSaver = ref.watch(playbackPrefsProvider.select((p) => p.dataSaver));
-    final showAnimCover = animCovers && !dataSaver && _view == _PlayerView.cover;
+    final showAnimCover = _routeSettled && animCovers && !dataSaver && _view == _PlayerView.cover;
     final Widget playerContent = RepaintBoundary(
       child: Stack(
         fit: StackFit.expand,
@@ -220,10 +264,12 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
           if (playerStyle == 'minimal' && oledMode)
             const ColoredBox(color: Colors.black)
           else
-            WarpedBackdrop(
-              imageUrl: song.thumbnail,
-              playing: isPlaying && animBackdrop && !dataSaver,
-              fallbackAccent: accent,
+            RepaintBoundary(
+              child: WarpedBackdrop(
+                imageUrl: song.thumbnail,
+                playing: _routeSettled && isPlaying && animBackdrop && !dataSaver,
+                fallbackAccent: accent,
+              ),
             ),
           if (playerStyle == 'minimal')
             ColoredBox(color: Colors.black.withValues(alpha: oledMode ? 0.65 : 0.45)),
@@ -235,33 +281,35 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
               left: 0,
               right: 0,
               height: (screenH * 0.64).clamp(340.0, 620.0),
-              child: Opacity(
-                opacity: _morphingCover ? 0.0 : 1.0,
-                child: ShaderMask(
-                  blendMode: BlendMode.dstIn,
-                  shaderCallback: (bounds) => const LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [Colors.white, Colors.white, Colors.transparent],
-                    stops: [0.0, 0.54, 1.0],
-                  ).createShader(bounds),
-                  child: AnimatedScale(
-                    scale: isPlaying ? 1.02 : 1.0,
-                    duration: const Duration(milliseconds: 480),
-                    curve: Curves.easeOutCubic,
-                    child: Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        _coverImage(song.thumbnail, accent),
-                        if (showAnimCover)
-                          AnimatedCoverOverlay(
-                            key: ValueKey('edge-anim-${song.id}'),
-                            song: song,
-                            enabled: true,
-                            playing: isPlaying,
-                            preferTall: true,
-                          ),
-                      ],
+              child: RepaintBoundary(
+                child: Opacity(
+                  opacity: _morphingCover ? 0.0 : 1.0,
+                  child: ShaderMask(
+                    blendMode: BlendMode.dstIn,
+                    shaderCallback: (bounds) => const LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Colors.white, Colors.white, Colors.transparent],
+                      stops: [0.0, 0.54, 1.0],
+                    ).createShader(bounds),
+                    child: AnimatedScale(
+                      scale: isPlaying ? 1.02 : 1.0,
+                      duration: const Duration(milliseconds: 480),
+                      curve: Curves.easeOutCubic,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          _coverImage(song.thumbnail, accent),
+                          if (showAnimCover)
+                            AnimatedCoverOverlay(
+                              key: ValueKey('edge-anim-${song.id}'),
+                              song: song,
+                              enabled: true,
+                              playing: isPlaying,
+                              preferTall: true,
+                            ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -301,7 +349,8 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                   },
                   onVerticalDragEnd: (d) {
                     if (_pullOffset.value > 110 || (d.primaryVelocity ?? 0) > 600) {
-                      Navigator.of(context).pop();
+                      _animatePullSpringBack();
+                      _safePop();
                     } else {
                       _animatePullSpringBack();
                     }
@@ -380,7 +429,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                                   child: SizedBox(
                                     width: 44,
                                     height: 44,
-                                    child: _coverImage(song.thumbnail, accent),
+                                    child: _coverImage(song.thumbnail, accent, memCacheSize: 144),
                                   ),
                                 ),
                               ),
@@ -393,7 +442,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                                   Text(
                                     song.title,
                                     maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
+                                    overflow: TextOverflow.fade,
                                     style: const TextStyle(
                                       fontSize: 15,
                                       fontWeight: FontWeight.w700,
@@ -403,7 +452,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                                   Text(
                                     song.artist,
                                     maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
+                                    overflow: TextOverflow.fade,
                                     style: const TextStyle(
                                       fontSize: 12.5,
                                       color: CadenzaColors.textSecondary,
@@ -653,7 +702,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                                               ? 'Next: ${nextSong.title} · ${nextSong.artist}'
                                               : 'Up next · Queue',
                                           maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
+                                          overflow: TextOverflow.fade,
                                           style: TextStyle(
                                             fontSize: 13,
                                             fontWeight: FontWeight.w600,
@@ -724,9 +773,68 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                 final t = CadenzaCurves.ios.transform(_coverMorphCtrl.value);
                 final rect = Rect.lerp(_morphFromRect!, _morphToRect!, t)!;
                 final r = _morphFromRadius + (_morphToRadius - _morphFromRadius) * t;
-                // When expanding into Edge-to-Edge, smoothly blend in the bottom edge-fade mask
                 final expandingToCover = _view == _PlayerView.cover;
                 final edgeMelt = _morphToEdge ? (expandingToCover ? t : (1.0 - t)) : 0.0;
+
+                if (playerStyle == 'vinyl') {
+                  // Full vinyl platter smoothly glides and settles onto the center turntable (like placing a real LP)
+                  final vinylVis = expandingToCover ? t : (1.0 - t);
+                  final dropLift = expandingToCover ? (1.0 + 0.07 * math.sin(t * math.pi)) : 1.0;
+                  final labelFrac = 1.0 - 0.56 * vinylVis; // 1.0 at compact header -> 0.44 label on full platter
+                  final side = rect.width;
+                  return Positioned.fromRect(
+                    rect: rect,
+                    child: IgnorePointer(
+                      child: Transform.scale(
+                        scale: dropLift,
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            if (vinylVis > 0.02)
+                              Opacity(
+                                opacity: vinylVis.clamp(0.0, 1.0),
+                                child: Container(
+                                  width: side,
+                                  height: side,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: Colors.black.withValues(alpha: 0.65 * vinylVis),
+                                        blurRadius: 34 * dropLift,
+                                        offset: Offset(0, 16 * dropLift),
+                                      ),
+                                    ],
+                                  ),
+                                  child: CustomPaint(
+                                    size: Size(side, side),
+                                    painter: const _RealisticVinylPainter(staticSheenOnly: false),
+                                  ),
+                                ),
+                              ),
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(r.clamp(0.0, side * 0.5)),
+                              child: SizedBox(
+                                width: side * labelFrac,
+                                height: side * labelFrac,
+                                child: _coverImage(song.thumbnail, accent),
+                              ),
+                            ),
+                            if (vinylVis > 0.02)
+                              Opacity(
+                                opacity: vinylVis.clamp(0.0, 1.0),
+                                child: CustomPaint(
+                                  size: Size(side, side),
+                                  painter: const _RealisticVinylPainter(staticSheenOnly: true),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }
+
                 Widget art = ClipRRect(
                   borderRadius: BorderRadius.circular(r.clamp(0.0, 40.0)),
                   child: Stack(
@@ -798,11 +906,6 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
   ) {
     final playerStyle = ref.watch(themeSettingsProvider.select((t) => t.playerStyle));
     final edgeToEdge = playerStyle == 'edge' && ref.watch(appPrefsProvider.select((p) => p.edgeToEdgePlayer));
-    final lyricsAsync = ref.watch(songLyricsProvider(song));
-    final lyricsRes = lyricsAsync.asData?.value;
-    final offsetMs = ref.watch(themeSettingsProvider.select((t) => t.lyricsOffsetMs));
-    final highBloom = ref.watch(themeSettingsProvider.select((t) => t.highBloom));
-
     final isPlaying = ref.watch(playerProvider.select((p) => p.playing));
     final playerCtrl = ref.read(playerProvider.notifier);
 
@@ -831,7 +934,8 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
       onVerticalDragEnd: (d) {
         final v = d.primaryVelocity ?? 0;
         if (_pullOffset.value > 110 || (_pullOffset.value > 20 && v > 520)) {
-          Navigator.of(context).pop();
+          _animatePullSpringBack();
+          _safePop();
         } else if (_pullOffset.value <= 4 && v < -300) {
           HapticFeedback.selectionClick();
           _switchView(_PlayerView.lyrics);
@@ -848,64 +952,84 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
             Expanded(
               child: LayoutBuilder(
                 builder: (ctx, box) {
-                  final maxSide = (box.maxHeight - 16).clamp(170.0, 290.0);
+                  final maxSide = (box.maxHeight - 14).clamp(180.0, 300.0);
                   final side = maxSide < box.maxWidth ? maxSide : box.maxWidth;
+                  final labelSide = side * 0.44;
                   return Center(
-                    child: AnimatedScale(
-                      scale: isPlaying ? 1.0 : 0.90,
-                      duration: const Duration(milliseconds: 360),
-                      curve: Curves.easeOutCubic,
-                      child: AnimatedBuilder(
-                        animation: _vinylSpinCtrl,
-                        builder: (_, child) => Transform.rotate(
-                          angle: _vinylSpinCtrl.value * math.pi * 2.0,
-                          child: child,
-                        ),
-                        child: Container(
+                    child: Opacity(
+                      opacity: _morphingCover ? 0.0 : 1.0,
+                      child: AnimatedScale(
+                        scale: isPlaying ? 1.0 : 0.92,
+                        duration: const Duration(milliseconds: 380),
+                        curve: Curves.easeOutCubic,
+                        child: SizedBox(
                           key: _studioCoverKey,
                           width: side,
                           height: side,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: const Color(0xFF0A0B0F),
-                            border: Border.all(color: Colors.white.withValues(alpha: 0.14), width: 1.5),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black.withValues(alpha: isPlaying ? 0.62 : 0.35),
-                                blurRadius: isPlaying ? 38 : 20,
-                                offset: Offset(0, isPlaying ? 14 : 8),
-                              ),
-                            ],
-                          ),
                           child: Stack(
                             alignment: Alignment.center,
                             children: [
-                              for (final frac in const [0.88, 0.78, 0.68, 0.58])
-                                Container(
-                                  width: side * frac,
-                                  height: side * frac,
-                                  decoration: BoxDecoration(
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: Colors.white.withValues(alpha: 0.055),
-                                      width: 1.0,
+                              // Deep physical drop shadow under the 180g platter
+                              Container(
+                                width: side,
+                                height: side,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: Colors.black.withValues(alpha: isPlaying ? 0.72 : 0.45),
+                                      blurRadius: isPlaying ? 40 : 22,
+                                      offset: Offset(0, isPlaying ? 16 : 9),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              // Rotating grooved vinyl + center album label
+                              RepaintBoundary(
+                                child: AnimatedBuilder(
+                                  animation: _vinylSpinCtrl,
+                                  builder: (_, child) => Transform.rotate(
+                                    angle: _vinylSpinCtrl.value * math.pi * 2.0,
+                                    child: child,
+                                  ),
+                                  child: SizedBox(
+                                    width: side,
+                                    height: side,
+                                    child: Stack(
+                                      alignment: Alignment.center,
+                                      children: [
+                                        CustomPaint(
+                                          size: Size(side, side),
+                                          painter: const _RealisticVinylPainter(staticSheenOnly: false),
+                                        ),
+                                        ClipOval(
+                                          child: SizedBox(
+                                            width: labelSide,
+                                            height: labelSide,
+                                            child: _coverImage(song.thumbnail, accent, memCacheSize: 360),
+                                          ),
+                                        ),
+                                        Container(
+                                          width: labelSide,
+                                          height: labelSide,
+                                          decoration: BoxDecoration(
+                                            shape: BoxShape.circle,
+                                            border: Border.all(
+                                              color: Colors.black.withValues(alpha: 0.45),
+                                              width: 1.5,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
                                     ),
                                   ),
                                 ),
-                              ClipOval(
-                                child: SizedBox(
-                                  width: side * 0.48,
-                                  height: side * 0.48,
-                                  child: _coverImage(song.thumbnail, accent),
-                                ),
                               ),
-                              Container(
-                                width: side * 0.08,
-                                height: side * 0.08,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: const Color(0xFF0B0D12),
-                                  border: Border.all(color: Colors.white.withValues(alpha: 0.32), width: 1.5),
+                              // Fixed anisotropic studio light reflection over the spinning grooves
+                              IgnorePointer(
+                                child: CustomPaint(
+                                  size: Size(side, side),
+                                  painter: const _RealisticVinylPainter(staticSheenOnly: true),
                                 ),
                               ),
                             ],
@@ -921,28 +1045,31 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
           ] else if (playerStyle == 'minimal') ...[
             Expanded(
               child: Center(
-                child: AnimatedScale(
-                  scale: isPlaying ? 1.0 : 0.92,
-                  duration: const Duration(milliseconds: 340),
-                  curve: Curves.easeOutCubic,
-                  child: Container(
-                    key: _studioCoverKey,
-                    width: 124,
-                    height: 124,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(20),
-                      border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withValues(alpha: 0.48),
-                          blurRadius: 28,
-                          offset: const Offset(0, 12),
-                        ),
-                      ],
-                    ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(20),
-                      child: _coverImage(song.thumbnail, accent),
+                child: Opacity(
+                  opacity: _morphingCover ? 0.0 : 1.0,
+                  child: AnimatedScale(
+                    scale: isPlaying ? 1.0 : 0.92,
+                    duration: const Duration(milliseconds: 340),
+                    curve: Curves.easeOutCubic,
+                    child: Container(
+                      key: _studioCoverKey,
+                      width: 124,
+                      height: 124,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(20),
+                        border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.48),
+                            blurRadius: 28,
+                            offset: const Offset(0, 12),
+                          ),
+                        ],
+                      ),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(20),
+                        child: _coverImage(song.thumbnail, accent),
+                      ),
                     ),
                   ),
                 ),
@@ -984,7 +1111,8 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                               fit: StackFit.expand,
                               children: [
                                 _coverImage(song.thumbnail, accent),
-                                if (ref.watch(themeSettingsProvider.select((t) => t.animatedCovers)) &&
+                                if (_routeSettled &&
+                                    ref.watch(themeSettingsProvider.select((t) => t.animatedCovers)) &&
                                     !ref.watch(playbackPrefsProvider.select((p) => p.dataSaver)))
                                   AnimatedCoverOverlay(
                                     key: ValueKey('sq-anim-${song.id}'),
@@ -1007,31 +1135,38 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
           ] else
             const Spacer(),
 
-          // Live 60fps smooth-filling 2-line karaoke lyric ticker (isolated Consumer -> zero parent rebuilds)
-          if (lyricsRes != null && lyricsRes.synced && lyricsRes.lines.isNotEmpty)
-            SpringTap(
-              pressedScale: 0.98,
-              onTap: () => _switchView(_PlayerView.lyrics),
-              child: Padding(
-                padding: const EdgeInsets.only(bottom: 16),
-                child: Consumer(
-                  builder: (_, cRef, _) {
-                    final pos = cRef.watch(playerProvider.select((p) => p.position));
-                    final playing = cRef.watch(playerProvider.select((p) => p.playing));
-                    final speed = cRef.watch(audioLabProvider.select((a) => a.playbackSpeed));
-                    return _InlineKaraokeTicker(
+          // Live 60fps smooth-filling 2-line karaoke lyric ticker (fully isolated Consumer -> zero parent rebuilds)
+          Consumer(
+            builder: (_, cRef, _) {
+              final lyricsRes = cRef.watch(songLyricsProvider(song)).asData?.value;
+              if (lyricsRes == null || !lyricsRes.synced || lyricsRes.lines.isEmpty) {
+                return const SizedBox.shrink();
+              }
+              final pos = cRef.watch(playerProvider.select((p) => p.position));
+              final playing = cRef.watch(playerProvider.select((p) => p.playing));
+              final speed = cRef.watch(audioLabProvider.select((a) => a.playbackSpeed));
+              final offsetMs = cRef.watch(themeSettingsProvider.select((t) => t.lyricsOffsetMs));
+              final highBloom = cRef.watch(themeSettingsProvider.select((t) => t.highBloom));
+              return RepaintBoundary(
+                child: SpringTap(
+                  pressedScale: 0.98,
+                  onTap: () => _switchView(_PlayerView.lyrics),
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 16),
+                    child: _InlineKaraokeTicker(
                       lyrics: lyricsRes,
                       position: pos,
-                      playing: playing,
+                      playing: _routeSettled && playing,
                       speed: speed,
                       offsetMs: offsetMs,
                       bloom: highBloom,
                       accent: accent,
-                    );
-                  },
+                    ),
+                  ),
                 ),
-              ),
-            ),
+              );
+            },
+          ),
 
           // Tappable Title (opens Album/Single) + tappable Artist (opens Artist Profile) + Glass Heart
           Padding(
@@ -1065,7 +1200,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                               child: Text(
                                 song.artist,
                                 maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
+                                overflow: TextOverflow.fade,
                                 style: TextStyle(
                                   fontSize: 15.5,
                                   color: Colors.white.withValues(alpha: 0.68),
@@ -1206,7 +1341,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                           child: Text(
                             specLine,
                             maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                            overflow: TextOverflow.fade,
                             style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Colors.white),
                           ),
                         ),
@@ -1262,7 +1397,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                                     Text(
                                       options[i].$3,
                                       maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
+                                      overflow: TextOverflow.fade,
                                       textAlign: TextAlign.center,
                                       style: TextStyle(
                                         fontSize: 10,
@@ -1389,15 +1524,95 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     final shuffle = ref.watch(playerProvider.select((p) => p.shuffle));
     final repeat = ref.watch(playerProvider.select((p) => p.repeat));
     final upNext = index + 1 < queue.length ? queue.sublist(index + 1) : const <SongItem>[];
-    return ListView(
+    return ReorderableListView.builder(
       key: const ValueKey('queue'),
+      cacheExtent: 600,
       padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
-      children: [
-        if (current != null) ...[
+      header: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (current != null) ...[
+            Row(
+              children: [
+                const Text(
+                  'NOW PLAYING',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.0,
+                    color: CadenzaColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle),
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  playing ? 'Playing' : 'Paused',
+                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: Colors.white),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            GlassSurface(
+              borderRadius: 14,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: Row(
+                children: [
+                  Container(
+                    width: 3,
+                    height: 30,
+                    decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(2)),
+                  ),
+                  const SizedBox(width: 10),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          _coverImage(current.thumbnail, accent, memCacheSize: 144),
+                          ColoredBox(color: Colors.black.withValues(alpha: 0.36)),
+                          Center(child: PlayingBarsIcon(playing: playing, size: 16, color: accent)),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          current.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.fade,
+                          style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: Colors.white),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          current.artist,
+                          maxLines: 1,
+                          overflow: TextOverflow.fade,
+                          style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 18),
+          ],
           Row(
             children: [
               const Text(
-                'NOW PLAYING',
+                'UP NEXT',
                 style: TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w700,
@@ -1405,170 +1620,92 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                   color: CadenzaColors.textSecondary,
                 ),
               ),
-              const SizedBox(width: 6),
-              Container(
-                width: 6,
-                height: 6,
-                decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle),
-              ),
-              const SizedBox(width: 5),
-              Text(
-                playing ? 'Playing' : 'Paused',
-                style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: Colors.white),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          GlassSurface(
-            borderRadius: 14,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            child: Row(
-              children: [
-                Container(
-                  width: 3,
-                  height: 30,
-                  decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(2)),
-                ),
-                const SizedBox(width: 10),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: SizedBox(
-                    width: 44,
-                    height: 44,
-                    child: Stack(
-                      fit: StackFit.expand,
+              const Spacer(),
+              if (queue.isNotEmpty) ...[
+                SpringTap(
+                  pressedScale: 0.90,
+                  onTap: () => _openSaveQueueDialog(queue, accent),
+                  child: GlassSurface(
+                    borderRadius: 10,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        _coverImage(current.thumbnail, accent),
-                        ColoredBox(color: Colors.black.withValues(alpha: 0.36)),
-                        Center(child: PlayingBarsIcon(playing: playing, size: 16, color: accent)),
+                        Icon(Icons.playlist_add_rounded, size: 16, color: accent),
+                        const SizedBox(width: 5),
+                        Text(
+                          'Save',
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: accent),
+                        ),
                       ],
                     ),
                   ),
                 ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        current.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: Colors.white),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        current.artist,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
-                      ),
-                    ],
-                  ),
-                ),
+                const SizedBox(width: 8),
               ],
-            ),
-          ),
-          const SizedBox(height: 18),
-        ],
-        Row(
-          children: [
-            const Text(
-              'UP NEXT',
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 1.0,
-                color: CadenzaColors.textSecondary,
-              ),
-            ),
-            const Spacer(),
-            if (queue.isNotEmpty) ...[
               SpringTap(
-                pressedScale: 0.90,
-                onTap: () => _openSaveQueueDialog(queue, accent),
+                pressedScale: 0.86,
+                onTap: ctrl.toggleShuffle,
                 child: GlassSurface(
                   borderRadius: 10,
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.playlist_add_rounded, size: 16, color: accent),
-                      const SizedBox(width: 5),
-                      Text(
-                        'Save',
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: accent),
-                      ),
-                    ],
+                  padding: const EdgeInsets.all(8),
+                  child: Icon(
+                    Icons.shuffle_rounded,
+                    size: 16,
+                    color: shuffle ? accent : Colors.white,
                   ),
                 ),
               ),
               const SizedBox(width: 8),
+              SpringTap(
+                pressedScale: 0.86,
+                onTap: ctrl.cycleRepeat,
+                child: GlassSurface(
+                  borderRadius: 10,
+                  padding: const EdgeInsets.all(8),
+                  child: Icon(
+                    repeat == RepeatKind.one ? Icons.repeat_one_rounded : Icons.repeat_rounded,
+                    size: 16,
+                    color: repeat != RepeatKind.off ? accent : Colors.white,
+                  ),
+                ),
+              ),
             ],
-            SpringTap(
-              pressedScale: 0.86,
-              onTap: ctrl.toggleShuffle,
-              child: GlassSurface(
-                borderRadius: 10,
-                padding: const EdgeInsets.all(8),
-                child: Icon(
-                  Icons.shuffle_rounded,
-                  size: 16,
-                  color: shuffle ? accent : Colors.white,
-                ),
-              ),
+          ),
+          const SizedBox(height: 10),
+        ],
+      ),
+      itemCount: upNext.length,
+      onReorder: (oldIdx, newIdx) {
+        ctrl.reorderQueue(index + 1 + oldIdx, index + 1 + newIdx);
+      },
+      itemBuilder: (_, offset) {
+        final item = upNext[offset];
+        return RepaintBoundary(
+          key: ValueKey('q-${item.id}-$offset'),
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+            leading: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox(width: 44, height: 44, child: _coverImage(item.thumbnail, accent, memCacheSize: 144)),
             ),
-            const SizedBox(width: 8),
-            SpringTap(
-              pressedScale: 0.86,
-              onTap: ctrl.cycleRepeat,
-              child: GlassSurface(
-                borderRadius: 10,
-                padding: const EdgeInsets.all(8),
-                child: Icon(
-                  repeat == RepeatKind.one ? Icons.repeat_one_rounded : Icons.repeat_rounded,
-                  size: 16,
-                  color: repeat != RepeatKind.off ? accent : Colors.white,
-                ),
-              ),
+            title: Text(
+              item.title,
+              maxLines: 1,
+              overflow: TextOverflow.fade,
+              style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5, color: CadenzaColors.text),
             ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        ReorderableListView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          itemCount: upNext.length,
-          onReorder: (oldIdx, newIdx) {
-            ctrl.reorderQueue(index + 1 + oldIdx, index + 1 + newIdx);
-          },
-          itemBuilder: (_, offset) {
-            final item = upNext[offset];
-            return ListTile(
-              key: ValueKey('q-${item.id}-$offset'),
-              contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-              leading: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: SizedBox(width: 44, height: 44, child: _coverImage(item.thumbnail, accent)),
-              ),
-              title: Text(
-                item.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14.5, color: CadenzaColors.text),
-              ),
-              subtitle: Text(
-                item.artist,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: CadenzaColors.textSecondary, fontSize: 12.5),
-              ),
-              trailing: const Icon(Icons.drag_handle_rounded, size: 18, color: CadenzaColors.textTertiary),
-              onTap: () => ctrl.jumpTo(index + 1 + offset),
-            );
-          },
-        ),
-      ],
+            subtitle: Text(
+              item.artist,
+              maxLines: 1,
+              overflow: TextOverflow.fade,
+              style: const TextStyle(color: CadenzaColors.textSecondary, fontSize: 12.5),
+            ),
+            trailing: const Icon(Icons.drag_handle_rounded, size: 18, color: CadenzaColors.textTertiary),
+            onTap: () => ctrl.jumpTo(index + 1 + offset),
+          ),
+        );
+      },
     );
   }
 
@@ -1736,7 +1873,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                               Text(
                                 currentProviderLabel,
                                 maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
+                                overflow: TextOverflow.fade,
                                 style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
                               ),
                             ],
@@ -2441,6 +2578,146 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                       style: TextStyle(fontSize: 11.5, color: Colors.white.withValues(alpha: 0.50), height: 1.35),
                     ),
                   ),
+                const SizedBox(height: 12),
+                // Jam Session (Listen Together)
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: connect.inJam
+                        ? accent.withValues(alpha: 0.14)
+                        : Colors.white.withValues(alpha: 0.05),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: connect.inJam
+                          ? accent.withValues(alpha: 0.55)
+                          : Colors.white.withValues(alpha: 0.10),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.group_rounded, size: 17, color: connect.inJam ? accent : Colors.white70),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              connect.inJam
+                                  ? 'Jam Session · ${connect.jamCode}'
+                                  : 'Jam Session (Listen Together)',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                                color: connect.inJam ? accent : Colors.white,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      if (connect.inJam)
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton(
+                                onPressed: () {
+                                  final code = connect.jamCode ?? '';
+                                  Clipboard.setData(ClipboardData(text: 'https://cxshcolu.me/cadenza?jam=$code'));
+                                  ref.read(toastProvider.notifier).show('Copied Jam invite link ($code)');
+                                },
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: Colors.white,
+                                  side: BorderSide(color: Colors.white.withValues(alpha: 0.18)),
+                                  padding: const EdgeInsets.symmetric(vertical: 8),
+                                ),
+                                child: const Text('Copy Invite', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            OutlinedButton(
+                              onPressed: () {
+                                cRef.read(connectProvider.notifier).leaveJamSession();
+                                ref.read(toastProvider.notifier).show('Left Jam Session');
+                              },
+                              style: OutlinedButton.styleFrom(
+                                foregroundColor: CadenzaColors.coral,
+                                side: BorderSide(color: CadenzaColors.coral.withValues(alpha: 0.45)),
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                              ),
+                              child: const Text('Leave', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                            ),
+                          ],
+                        )
+                      else
+                        Row(
+                          children: [
+                            Expanded(
+                              child: FilledButton(
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: accent,
+                                  foregroundColor: Colors.black,
+                                  padding: const EdgeInsets.symmetric(vertical: 8),
+                                ),
+                                onPressed: () {
+                                  final code = cRef.read(connectProvider.notifier).startJamSession();
+                                  Clipboard.setData(ClipboardData(text: 'https://cxshcolu.me/cadenza?jam=$code'));
+                                  ref.read(toastProvider.notifier).show('Jam started · Invite link copied ($code)');
+                                },
+                                child: const Text('Start Jam', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: OutlinedButton(
+                                onPressed: () async {
+                                  final codeCtrl = TextEditingController();
+                                  final joined = await showDialog<String>(
+                                    context: ctx,
+                                    builder: (dCtx) => AlertDialog(
+                                      backgroundColor: const Color(0xFF141824),
+                                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+                                      title: const Text('Join Jam Session', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                                      content: TextField(
+                                        controller: codeCtrl,
+                                        autofocus: true,
+                                        textCapitalization: TextCapitalization.characters,
+                                        style: const TextStyle(color: Colors.white),
+                                        decoration: InputDecoration(
+                                          hintText: 'JAM-XXXXXX',
+                                          filled: true,
+                                          fillColor: Colors.white.withValues(alpha: 0.07),
+                                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                                        ),
+                                      ),
+                                      actions: [
+                                        TextButton(onPressed: () => Navigator.of(dCtx).pop(), child: const Text('Cancel')),
+                                        FilledButton(
+                                          style: FilledButton.styleFrom(backgroundColor: accent, foregroundColor: Colors.black),
+                                          onPressed: () => Navigator.of(dCtx).pop(codeCtrl.text.trim()),
+                                          child: const Text('Join', style: TextStyle(fontWeight: FontWeight.w800)),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                  codeCtrl.dispose();
+                                  if (joined != null && joined.isNotEmpty) {
+                                    cRef.read(connectProvider.notifier).joinJamSession(joined);
+                                    ref.read(toastProvider.notifier).show('Joined Jam $joined');
+                                  }
+                                },
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: Colors.white,
+                                  side: BorderSide(color: Colors.white.withValues(alpha: 0.18)),
+                                  padding: const EdgeInsets.symmetric(vertical: 8),
+                                ),
+                                child: const Text('Join Code', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                              ),
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
+                ),
               ],
             );
           },
@@ -2568,7 +2845,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
               child: Text(
                 v,
                 maxLines: 2,
-                overflow: TextOverflow.ellipsis,
+                overflow: TextOverflow.fade,
                 style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white),
               ),
             ),
@@ -2722,7 +2999,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     return url;
   }
 
-  Widget _coverImage(String url, Color accent) {
+  Widget _coverImage(String url, Color accent, {int? memCacheSize}) {
     if (url.isEmpty) {
       return Container(
         color: CadenzaColors.surfaceElevated,
@@ -2730,16 +3007,22 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
         child: CadenzaMark(size: 56, arcColor: accent),
       );
     }
-    final hq = ref.watch(appPrefsProvider.select((p) => p.highQualityCover));
+    final isThumb = memCacheSize != null && memCacheSize <= 256;
+    final hq = !isThumb && ref.watch(appPrefsProvider.select((p) => p.highQualityCover));
     final resolvedUrl = _resolveCoverUrl(url, hq);
+    final cachePx = memCacheSize ?? 720;
     return CachedNetworkImage(
       imageUrl: resolvedUrl,
       fit: BoxFit.cover,
-      filterQuality: FilterQuality.high,
+      memCacheWidth: cachePx,
+      memCacheHeight: cachePx,
+      filterQuality: isThumb ? FilterQuality.low : FilterQuality.medium,
       errorWidget: (_, _, _) => CachedNetworkImage(
         imageUrl: url,
         fit: BoxFit.cover,
-        filterQuality: FilterQuality.high,
+        memCacheWidth: cachePx,
+        memCacheHeight: cachePx,
+        filterQuality: isThumb ? FilterQuality.low : FilterQuality.medium,
         errorWidget: (_, _, _) => Container(
           color: CadenzaColors.surfaceElevated,
           alignment: Alignment.center,
@@ -2986,7 +3269,7 @@ class _InlineKaraokeTickerState extends State<_InlineKaraokeTicker>
                       child: Text(
                         splitLineBacking(leavingLine, leavingLine.time + const Duration(seconds: 3)).$1.text,
                         maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        overflow: TextOverflow.fade,
                         textAlign: alignFor(leavingLine),
                         style: const TextStyle(
                           fontSize: 15.0,
@@ -3055,7 +3338,7 @@ class _InlineKaraokeTickerState extends State<_InlineKaraokeTicker>
                             child: Text(
                               splitLineBacking(nextLine, nextLine.time + const Duration(seconds: 3)).$1.text,
                               maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                              overflow: TextOverflow.fade,
                               textAlign: alignFor(nextLine),
                               style: const TextStyle(
                                 fontSize: 13.5,
@@ -3186,6 +3469,8 @@ class _IsolatedPlayerSeekbarState extends ConsumerState<_IsolatedPlayerSeekbar> 
         ? Duration(milliseconds: (_scrubFrac! * totalMs).round())
         : position;
 
+    final seekbarStyle = ref.watch(themeSettingsProvider.select((t) => t.seekbarStyle));
+
     return RepaintBoundary(
       child: Column(
         children: [
@@ -3193,6 +3478,7 @@ class _IsolatedPlayerSeekbarState extends ConsumerState<_IsolatedPlayerSeekbar> 
             songId: widget.songId,
             progress: progress,
             playing: widget.playing,
+            style: seekbarStyle,
             activeColor: Colors.white,
             onScrub: (f) => setState(() => _scrubFrac = f),
             onSeek: (f) {
@@ -3216,4 +3502,92 @@ class _IsolatedPlayerSeekbarState extends ConsumerState<_IsolatedPlayerSeekbar> 
       ),
     );
   }
+}
+
+/// Photorealistic 180g vinyl platter with micro-grooves + fixed anisotropic conical studio sheen.
+class _RealisticVinylPainter extends CustomPainter {
+  final bool staticSheenOnly;
+  const _RealisticVinylPainter({required this.staticSheenOnly});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = Offset(size.width * 0.5, size.height * 0.5);
+    final r = size.width * 0.5;
+    final rect = Rect.fromCircle(center: c, radius: r);
+
+    if (staticSheenOnly) {
+      // Anisotropic conical studio light reflection (opposing diagonal wedges, just like real pressed vinyl)
+      final sheenPaint = Paint()
+        ..shader = const SweepGradient(
+          colors: [
+            Color(0x00FFFFFF),
+            Color(0x20FFFFFF),
+            Color(0x06FFFFFF),
+            Color(0x00FFFFFF),
+            Color(0x00FFFFFF),
+            Color(0x1EFFFFFF),
+            Color(0x05FFFFFF),
+            Color(0x00FFFFFF),
+          ],
+          stops: [0.0, 0.12, 0.22, 0.34, 0.50, 0.62, 0.72, 0.86],
+          transform: GradientRotation(-0.65),
+        ).createShader(rect);
+      canvas.save();
+      canvas.clipPath(Path()..addOval(rect));
+      canvas.drawCircle(c, r, sheenPaint);
+      // Mask out the center paper label so the vinyl sheen only catches the grooved wax
+      canvas.restore();
+      return;
+    }
+
+    // Deep charcoal-black 180g vinyl base
+    canvas.drawCircle(
+      c,
+      r,
+      Paint()
+        ..shader = const RadialGradient(
+          colors: [Color(0xFF14161D), Color(0xFF0A0B0F), Color(0xFF0E1016), Color(0xFF07080B)],
+          stops: [0.0, 0.52, 0.84, 1.0],
+        ).createShader(rect),
+    );
+
+    // 28 ultra-fine pressed micro-grooves with realistic track-band contrast
+    for (var i = 0; i < 28; i++) {
+      final frac = 0.965 - i * 0.017;
+      final isTrackGap = i == 7 || i == 15 || i == 22;
+      final alpha = isTrackGap ? 0.075 : (i.isEven ? 0.032 : 0.016);
+      canvas.drawCircle(
+        c,
+        r * frac,
+        Paint()
+          ..color = Colors.white.withValues(alpha: alpha)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = isTrackGap ? 1.1 : 0.6,
+      );
+    }
+
+    // Deadwax inner run-out ring
+    canvas.drawCircle(c, r * 0.495, Paint()..color = const Color(0xFF0B0C10));
+    canvas.drawCircle(
+      c,
+      r * 0.495,
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.08)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.9,
+    );
+
+    // Raised outer rim bevel
+    canvas.drawCircle(
+      c,
+      r - 0.8,
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.16)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.4,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _RealisticVinylPainter old) => old.staticSheenOnly != staticSheenOnly;
 }

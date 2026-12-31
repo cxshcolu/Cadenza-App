@@ -1,17 +1,19 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
+
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+
 import '../providers/account_provider.dart';
 import '../providers/audio_lab_provider.dart';
 import '../providers/library_provider.dart';
 import '../providers/music_provider.dart';
-import '../providers/playback_prefs_provider.dart';
 import '../providers/prefs_provider.dart';
 import '../services/discord_rpc_service.dart';
+import '../services/innertube_service.dart';
 import '../theme/cadenza_theme.dart';
 import '../widgets/cadenza_mark.dart';
 import '../widgets/cadenza_motion.dart';
@@ -25,126 +27,161 @@ class OnboardingScreen extends ConsumerStatefulWidget {
 
 class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
     with TickerProviderStateMixin {
-  int _step = 0; // 0: Splash, 1: Preferences, 2: Genres, 3: Artists, 4: Tuning, 5: Profile, 6: Ready
-  bool _guestMode = false;
-  bool _edgeToEdge = true;
-  bool _evenOutSongs = true;
-  final Set<String> _pickedGenres = {};
-  final Set<String> _pickedArtists = {};
-  final Map<String, String> _artistThumbs = {};
-  final Map<String, String> _genreThumbs = {};
-  final _artistSearch = TextEditingController();
-  final _nameCtrl = TextEditingController();
-  List<String> _searchResults = const [];
+  static const int _totalSteps = 5;
+
+  int _step = 0; // 0: Welcome, 1: Account, 2: Taste, 3: Make It Yours, 4: Audio & Finish
+  bool _goingForward = true;
+  bool _finishing = false;
+
+  // Step 1: Optional guest display name
+  bool _showGuestNameInput = false;
+  final TextEditingController _nameCtrl = TextEditingController();
+
+  // Step 2: Taste selections
+  final Set<String> _pickedGenres = <String>{};
+  final Set<String> _pickedArtists = <String>{};
+  final List<String> _searchedPickedArtists = <String>[];
+  final Map<String, String> _artistThumbs = <String, String>{};
+  final TextEditingController _artistSearchCtrl = TextEditingController();
+  Timer? _artistSearchDebounce;
   bool _searchingArtists = false;
-  Color _bannerColor = const Color(0xFFF5A623);
-  String? _avatarPath;
-  String? _bannerPath;
-  Timer? _autoTimer;
-  Timer? _artistDebounce;
-  late final AnimationController _orbit;
-  late final AnimationController _splashBar;
+  List<BrowseItem> _artistSearchResults = const [];
+  int _artistSearchSeq = 0;
 
-  static const _genres = <(String, Color, Color)>[
-    ('Pop', Color(0xFFC03E7B), Color(0xFF4B1A3B)),
-    ('Hip-Hop', Color(0xFFC97B12), Color(0xFF4B2908)),
-    ('R&B', Color(0xFF6B46C1), Color(0xFF28174E)),
-    ('Rock', Color(0xFFB83232), Color(0xFF471212)),
-    ('Indie', Color(0xFF0F8A62), Color(0xFF073B2B)),
-    ('Electronic', Color(0xFF0B879D), Color(0xFF0B3442)),
-    ('Lo-Fi', Color(0xFF4F52B8), Color(0xFF202154)),
-    ('Jazz', Color(0xFFA85F10), Color(0xFF3B1E06)),
-    ('K-Pop', Color(0xFFC94F8A), Color(0xFF4F1735)),
-    ('J-Pop', Color(0xFF2487B8), Color(0xFF123254)),
-    ('OPM', Color(0xFFC26527), Color(0xFF4A210C)),
-    ('Classical', Color(0xFF5C6B7E), Color(0xFF222934)),
-    ('Acoustic', Color(0xFF5D8C18), Color(0xFF23380B)),
-    ('Metal', Color(0xFF475569), Color(0xFF19202B)),
-    ('Chill', Color(0xFF1B9687), Color(0xFF0D3A36)),
+  // Step 3: Live interactive mini-player preview state
+  String _selectedPreset = 'slate';
+  bool _previewPlaying = true;
+  bool _previewLiked = true;
+
+  // Step 4: Audio quality selection ('Lossless' | 'High' | 'Low')
+  String _selectedQuality = 'High';
+
+  // Ambient & interactive animation controllers
+  late final AnimationController _auroraCtrl;
+  late final AnimationController _pulseCtrl;
+  late final AnimationController _vinylCtrl;
+
+  static const _genres = <(String, Color, Color, IconData)>[
+    ('Hip-Hop', Color(0xFFE68A1E), Color(0xFF4A2506), Icons.graphic_eq_rounded),
+    ('R&B', Color(0xFF8B5CF6), Color(0xFF2D1657), Icons.nightlight_round),
+    ('Pop', Color(0xFFEC4899), Color(0xFF541437), Icons.auto_awesome_rounded),
+    ('Indie', Color(0xFF10B981), Color(0xFF073D2C), Icons.spa_rounded),
+    ('K-Pop', Color(0xFFF472B6), Color(0xFF57173C), Icons.bolt_rounded),
+    ('OPM', Color(0xFFF97316), Color(0xFF542209), Icons.wb_sunny_rounded),
+    ('Electronic', Color(0xFF06B6D4), Color(0xFF0A3847), Icons.waves_rounded),
+    ('Rock', Color(0xFFEF4444), Color(0xFF4F1313), Icons.flash_on_rounded),
+    ('J-Pop', Color(0xFF38BDF8), Color(0xFF10324E), Icons.music_note_rounded),
+    ('Jazz', Color(0xFFD97706), Color(0xFF422205), Icons.piano_rounded),
   ];
 
-  static const _starterArtists = <String>[
-    'The Weeknd', 'Taylor Swift', 'Drake', 'SZA', 'Billie Eilish', 'Kendrick Lamar',
-    'Bruno Mars', 'Sabrina Carpenter', 'Lil Tecca', 'Frank Ocean', 'NewJeans', 'Coldplay',
+  static const _artists = <String>[
+    'Lil Tecca',
+    'Drake',
+    'The Weeknd',
+    'SZA',
+    'Central Cee',
+    'ILLIT',
+    'NewJeans',
+    'Cup of Joe',
+    'Frank Ocean',
+    'Billie Eilish',
+    'Travis Scott',
+    'Arctic Monkeys',
   ];
 
-  static const _bannerSwatches = <Color>[
-    Color(0xFFF5A623),
-    Color(0xFF5865F2),
-    Color(0xFF34D399),
-    Color(0xFF38BDF8),
-    Color(0xFFA78BFA),
-    Color(0xFFF43F5E),
+  static const _themePresets = <(String, String, Color, Color)>[
+    ('slate', 'Slate', Color(0xFFF5A623), Color(0xFF161A24)),
+    ('oled', 'Pure OLED', Color(0xFF38BDF8), Color(0xFF000000)),
+    ('vinyl', 'Warm Vinyl', Color(0xFFF5A623), Color(0xFF1E1611)),
+    ('glass', 'Liquid Glass', Color(0xFFA78BFA), Color(0xFF1A1D2E)),
+    ('minimal', 'Minimal', Color(0xFFF8FAFC), Color(0xFF0B0C10)),
   ];
 
-  static const _genreRepArtists = <String, String>{
-    'Pop': 'Sabrina Carpenter',
-    'Hip-Hop': 'Kendrick Lamar',
-    'R&B': 'SZA',
-    'Rock': 'Coldplay',
-    'Indie': 'Clairo',
-    'Electronic': 'Daft Punk',
-    'Lo-Fi': 'Joji',
-    'Jazz': 'Laufey',
-    'K-Pop': 'NewJeans',
-    'J-Pop': 'YOASOBI',
-    'OPM': 'Cup of Joe',
-    'Classical': 'Ludovico Einaudi',
-    'Acoustic': 'Ed Sheeran',
-    'Metal': 'Deftones',
-    'Chill': 'Frank Ocean',
-  };
+  static const _playerStyles = <(String, String, IconData)>[
+    ('edge', 'Full', Icons.crop_portrait_rounded),
+    ('square', 'Card', Icons.crop_square_rounded),
+    ('vinyl', 'Vinyl', Icons.album_rounded),
+    ('minimal', 'Minimal', Icons.short_text_rounded),
+  ];
+
+  static const _seekbarStyles = <(String, String)>[
+    ('wavelength', 'Wavelength'),
+    ('wavey', 'Wavey'),
+    ('simple', 'Simple'),
+  ];
+
+  static const _stepLabels = <String>[
+    'Welcome',
+    'Account',
+    'Your Taste',
+    'Make It Yours',
+    'Audio Quality',
+  ];
 
   @override
   void initState() {
     super.initState();
-    _orbit = AnimationController(vsync: this, duration: const Duration(seconds: 9))..repeat();
-    _splashBar = AnimationController(vsync: this, duration: const Duration(milliseconds: 2600))..forward();
-    _autoTimer = Timer(const Duration(milliseconds: 2800), () {
-      if (mounted && _step == 0) setState(() => _step = 1);
-    });
+    _auroraCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 16),
+    )..repeat();
+    _pulseCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2800),
+    )..repeat(reverse: true);
+    _vinylCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 9),
+    )..repeat();
+
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final prefs = ref.read(appPrefsProvider);
-      final acc = ref.read(accountProvider);
+      final theme = ref.read(themeSettingsProvider);
+      final lab = ref.read(audioLabProvider);
       setState(() {
-        _edgeToEdge = prefs.edgeToEdgePlayer;
-        _bannerColor = prefs.bannerColor;
-        _avatarPath = acc.customAvatarPath;
-        _bannerPath = acc.customBannerPath;
         if (prefs.profileName.isNotEmpty && prefs.profileName != 'Listener') {
           _nameCtrl.text = prefs.profileName;
         }
+        _pickedGenres.addAll(prefs.tasteGenres);
+        for (final artist in [...prefs.followedArtists, ...prefs.tasteArtists]) {
+          final trimmed = artist.trim();
+          if (trimmed.isEmpty) continue;
+          if (!_containsArtist(trimmed)) {
+            _pickedArtists.add(trimmed);
+            if (!_artists.any((a) => a.toLowerCase() == trimmed.toLowerCase())) {
+              _searchedPickedArtists.add(trimmed);
+            }
+          }
+        }
+        _selectedPreset = _inferPreset(theme);
+        _selectedQuality = switch (lab.audioQuality) {
+          'Lossless' => 'Lossless',
+          'Low' => 'Low',
+          _ => 'High',
+        };
       });
-      _prefetchOnboardingArtwork();
+      unawaited(_prefetchArtistArtwork());
     });
   }
 
-  Future<void> _prefetchOnboardingArtwork() async {
+  String _inferPreset(ThemeSettings theme) {
+    if (theme.liquidGlass) return 'glass';
+    if (theme.oledMode && theme.playerStyle == 'minimal') return 'minimal';
+    if (theme.oledMode) return 'oled';
+    if (theme.playerStyle == 'vinyl') return 'vinyl';
+    return 'slate';
+  }
+
+  Future<void> _prefetchArtistArtwork() async {
     final yt = ref.read(innerTubeProvider);
-    for (final name in _starterArtists) {
+    for (final name in _artists) {
       if (!mounted) return;
       try {
         final hits = await yt.search(name, filter: 'artists');
         final thumb = hits.where((h) => h.thumbnail.isNotEmpty).firstOrNull?.thumbnail;
-        if (thumb != null && mounted) {
+        if (thumb != null && thumb.isNotEmpty && mounted) {
           setState(() => _artistThumbs[name] = thumb);
-        }
-      } catch (_) {}
-    }
-    for (final entry in _genreRepArtists.entries) {
-      if (!mounted) return;
-      if (_artistThumbs.containsKey(entry.value)) {
-        setState(() => _genreThumbs[entry.key] = _artistThumbs[entry.value]!);
-        continue;
-      }
-      try {
-        final hits = await yt.search(entry.value, filter: 'artists');
-        final thumb = hits.where((h) => h.thumbnail.isNotEmpty).firstOrNull?.thumbnail;
-        if (thumb != null && mounted) {
-          setState(() {
-            _artistThumbs[entry.value] = thumb;
-            _genreThumbs[entry.key] = thumb;
-          });
         }
       } catch (_) {}
     }
@@ -152,130 +189,272 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
 
   @override
   void dispose() {
-    _autoTimer?.cancel();
-    _artistDebounce?.cancel();
-    _orbit.dispose();
-    _splashBar.dispose();
-    _artistSearch.dispose();
+    _artistSearchDebounce?.cancel();
+    _artistSearchCtrl.dispose();
+    _auroraCtrl.dispose();
+    _pulseCtrl.dispose();
+    _vinylCtrl.dispose();
     _nameCtrl.dispose();
     super.dispose();
   }
 
   void _goTo(int next) {
-    _autoTimer?.cancel();
+    final clamped = next.clamp(0, _totalSteps - 1);
+    if (clamped == _step) return;
+    HapticFeedback.selectionClick();
     setState(() {
-      _step = next;
-      if (next != 5) _guestMode = false;
+      _goingForward = clamped > _step;
+      _step = clamped;
     });
-    if (next == 4) {
-      _autoTimer = Timer(const Duration(milliseconds: 2600), () {
-        if (mounted && _step == 4) setState(() => _step = 5);
-      });
-    }
   }
 
-  Future<void> _searchYouTubeArtists(String q) async {
-    final trimmed = q.trim();
-    if (trimmed.isEmpty) {
-      setState(() => _searchResults = const []);
+  void _toggleGenre(String genre) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      if (_pickedGenres.contains(genre)) {
+        _pickedGenres.remove(genre);
+      } else {
+        _pickedGenres.add(genre);
+      }
+    });
+    unawaited(ref.read(appPrefsProvider.notifier).setTasteGenres(_pickedGenres.toList()));
+  }
+
+  bool _containsArtist(String name) {
+    final key = name.trim().toLowerCase();
+    if (key.isEmpty) return false;
+    return _pickedArtists.any((a) => a.trim().toLowerCase() == key);
+  }
+
+  void _toggleArtist(
+    String artist, {
+    String? thumbUrl,
+    bool fromSearch = false,
+  }) {
+    final trimmed = artist.trim();
+    if (trimmed.isEmpty) return;
+    final key = trimmed.toLowerCase();
+    HapticFeedback.selectionClick();
+    setState(() {
+      if (thumbUrl != null && thumbUrl.isNotEmpty) {
+        _artistThumbs[trimmed] = thumbUrl;
+      }
+      final existing = _pickedArtists
+          .where((a) => a.trim().toLowerCase() == key)
+          .firstOrNull;
+      if (existing != null) {
+        _pickedArtists.remove(existing);
+        _searchedPickedArtists.removeWhere((a) => a.trim().toLowerCase() == key);
+      } else {
+        _pickedArtists.add(trimmed);
+        if (fromSearch || !_artists.any((a) => a.toLowerCase() == key)) {
+          _searchedPickedArtists.removeWhere((a) => a.trim().toLowerCase() == key);
+          _searchedPickedArtists.insert(0, trimmed);
+        }
+      }
+    });
+  }
+
+  List<String> _orderedSelectedArtists() {
+    final out = <String>[];
+    final seen = <String>{};
+    for (final a in [..._searchedPickedArtists, ..._pickedArtists]) {
+      final trimmed = a.trim();
+      final key = trimmed.toLowerCase();
+      if (key.isNotEmpty && seen.add(key)) {
+        out.add(trimmed);
+      }
+    }
+    return out;
+  }
+
+  void _onArtistSearchChanged(String raw) {
+    _artistSearchDebounce?.cancel();
+    final q = raw.trim();
+    if (q.isEmpty) {
+      ++_artistSearchSeq;
+      setState(() {
+        _searchingArtists = false;
+        _artistSearchResults = const [];
+      });
       return;
     }
     setState(() => _searchingArtists = true);
+    _artistSearchDebounce = Timer(
+      const Duration(milliseconds: 260),
+      () => _runArtistSearch(q),
+    );
+  }
+
+  void _clearArtistSearch() {
+    _artistSearchDebounce?.cancel();
+    ++_artistSearchSeq;
+    _artistSearchCtrl.clear();
+    setState(() {
+      _searchingArtists = false;
+      _artistSearchResults = const [];
+    });
+  }
+
+  Future<void> _runArtistSearch(String query) async {
+    final seq = ++_artistSearchSeq;
     try {
-      final list = await ref.read(innerTubeProvider).search(trimmed, filter: 'artists');
-      if (!mounted) return;
-      setState(() {
-        for (final item in list) {
-          if (item.title.isNotEmpty && item.thumbnail.isNotEmpty) {
-            _artistThumbs[item.title] = item.thumbnail;
-          }
+      final hits = await ref.read(innerTubeProvider).search(query, filter: 'artists');
+      if (!mounted || seq != _artistSearchSeq) return;
+      final deduped = <BrowseItem>[];
+      final seen = <String>{};
+      for (final hit in hits) {
+        final name = hit.title.trim();
+        final key = name.toLowerCase();
+        if (key.isEmpty || !seen.add(key)) continue;
+        deduped.add(hit);
+        if (hit.thumbnail.isNotEmpty) {
+          _artistThumbs[name] = hit.thumbnail;
         }
-        _searchResults = list.map((e) => e.title).where((e) => e.isNotEmpty).take(12).toList();
+        if (deduped.length >= 6) break;
+      }
+      setState(() {
+        _artistSearchResults = deduped;
         _searchingArtists = false;
       });
     } catch (_) {
-      if (mounted) setState(() => _searchingArtists = false);
+      if (!mounted || seq != _artistSearchSeq) return;
+      setState(() {
+        _artistSearchResults = const [];
+        _searchingArtists = false;
+      });
     }
   }
 
-  Future<void> _pickImage({required bool isBanner}) async {
-    final res = await FilePicker.platform.pickFiles(type: FileType.image);
-    final path = res?.files.single.path;
-    if (path == null || path.isEmpty || !mounted) return;
-    if (isBanner) {
-      setState(() => _bannerPath = path);
-      await ref.read(accountProvider.notifier).setCustomBanner(path);
-    } else {
-      setState(() => _avatarPath = path);
-      await ref.read(accountProvider.notifier).setCustomAvatar(path);
-    }
+  void _selectQuality(String quality) {
+    HapticFeedback.selectionClick();
+    setState(() => _selectedQuality = quality);
+    unawaited(ref.read(audioLabProvider.notifier).setAudioQuality(quality));
   }
 
   Future<void> _finish() async {
+    if (_finishing) return;
+    HapticFeedback.mediumImpact();
+    setState(() => _finishing = true);
+
     final discord = ref.read(discordRpcProvider);
     final acc = ref.read(accountProvider);
+    final theme = ref.read(themeSettingsProvider);
+
     final chosenName = _nameCtrl.text.trim().isNotEmpty
         ? _nameCtrl.text.trim()
         : (acc.discordDisplayName ?? discord.displayName ?? acc.googleName ?? 'Listener');
-    await ref.read(appPrefsProvider.notifier).completeOnboarding(
-          name: chosenName,
-          bannerColor: _bannerColor,
-          edgeToEdge: _edgeToEdge,
-          genres: _pickedGenres.toList(),
-          artists: _pickedArtists.toList(),
-        );
+
+    await ref.read(audioLabProvider.notifier).setAudioQuality(_selectedQuality);
+    final prefsCtrl = ref.read(appPrefsProvider.notifier);
+    final selectedArtists = _orderedSelectedArtists();
+    await prefsCtrl.completeOnboarding(
+      name: chosenName,
+      bannerColor: theme.accent,
+      edgeToEdge: theme.playerStyle == 'edge',
+      genres: _pickedGenres.toList(),
+      artists: selectedArtists,
+    );
+    for (final artist in selectedArtists.reversed) {
+      if (!prefsCtrl.isFollowingArtist(artist)) {
+        await prefsCtrl.toggleFollowArtist(artist);
+      }
+    }
+    await prefsCtrl.saveTheme();
     unawaited(ref.read(libraryProvider.notifier).pullFromCloud());
   }
 
-  String _stepBreadcrumb() => switch (_step) {
-        1 => 'Player Preferences',
-        2 => 'Preferred Genres',
-        3 => 'Preferred Artists',
-        5 => _guestMode ? 'Guest Profile' : 'Profile',
-        6 => 'Ready',
-        _ => '',
-      };
+  TextStyle _displayStyle({
+    double size = 30,
+    Color color = CadenzaColors.text,
+    double letterSpacing = -0.8,
+    double height = 1.08,
+  }) =>
+      TextStyle(
+        fontFamily: 'Outfit',
+        fontSize: size,
+        fontWeight: FontWeight.w800,
+        letterSpacing: letterSpacing,
+        height: height,
+        color: color,
+      );
 
-  int _progressDotIndex() => switch (_step) {
-        1 => 0,
-        2 => 1,
-        3 => 2,
-        5 => 3,
-        6 => 4,
-        _ => -1,
-      };
+  TextStyle _bodyStyle({
+    double size = 14,
+    FontWeight weight = FontWeight.w500,
+    Color color = CadenzaColors.textSecondary,
+    double height = 1.45,
+    double letterSpacing = 0.0,
+  }) =>
+      TextStyle(
+        fontFamily: 'PlusJakartaSans',
+        fontSize: size,
+        fontWeight: weight,
+        color: color,
+        height: height,
+        letterSpacing: letterSpacing,
+      );
 
   @override
   Widget build(BuildContext context) {
-    final pad = MediaQuery.of(context).padding;
+    final theme = ref.watch(themeSettingsProvider);
+    final accent = theme.accent;
+    final bottomInset = MediaQuery.of(context).padding.bottom;
+
     return Scaffold(
-      backgroundColor: const Color(0xFF0A0C12),
+      backgroundColor: theme.oledMode ? Colors.black : const Color(0xFF080A10),
       body: Stack(
         fit: StackFit.expand,
         children: [
-          // Subtle Desktop-matched dotted studio backdrop
-          CustomPaint(painter: _DotGridPainter()),
+          // Living, orbiting ambient cover-color aurora backdrop
+          RepaintBoundary(
+            child: AnimatedBuilder(
+              animation: _auroraCtrl,
+              builder: (_, _) => CustomPaint(
+                painter: _AuroraBackdropPainter(
+                  phase: _auroraCtrl.value * math.pi * 2,
+                  step: _step,
+                  accent: accent,
+                  oled: theme.oledMode,
+                ),
+              ),
+            ),
+          ),
+
+          // Foreground content
           SafeArea(
+            bottom: false,
             child: Column(
               children: [
-                if (_step != 0 && _step != 4) _buildTopBar(),
+                _buildTopProgressBar(accent),
                 Expanded(
                   child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 280),
+                    duration: const Duration(milliseconds: 340),
                     switchInCurve: CadenzaCurves.ios,
-                    switchOutCurve: Curves.easeIn,
+                    switchOutCurve: Curves.easeInCubic,
+                    transitionBuilder: (child, anim) {
+                      final offsetTween = Tween<Offset>(
+                        begin: Offset(_goingForward ? 0.06 : -0.06, 0),
+                        end: Offset.zero,
+                      );
+                      return FadeTransition(
+                        opacity: anim,
+                        child: SlideTransition(
+                          position: offsetTween.animate(anim),
+                          child: child,
+                        ),
+                      );
+                    },
                     child: switch (_step) {
-                      0 => _buildSplash(),
-                      1 => _buildPreferences(),
-                      2 => _buildGenres(),
-                      3 => _buildArtists(),
-                      4 => _buildTuning(),
-                      5 => _guestMode ? _buildGuestProfile() : _buildProfileChoice(),
-                      _ => _buildReady(),
+                      0 => _buildWelcomeStep(accent),
+                      1 => _buildAccountStep(accent),
+                      2 => _buildTasteStep(accent),
+                      3 => _buildCustomizeStep(theme),
+                      _ => _buildAudioFinishStep(theme),
                     },
                   ),
                 ),
-                SizedBox(height: pad.bottom > 0 ? 4 : 8),
+                SizedBox(height: bottomInset > 0 ? bottomInset : 12),
               ],
             ),
           ),
@@ -284,54 +463,128 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
     );
   }
 
-  Widget _buildTopBar() {
-    final activeDot = _progressDotIndex();
+  // ===================== TOP PROGRESS PILLS =====================
+
+  Widget _buildTopProgressBar(Color accent) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 6),
-      child: Row(
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
+      child: Column(
         children: [
-          const CadenzaMark(size: 18, arcColor: Colors.white),
-          const SizedBox(width: 8),
-          Text(
-            'cadenza setup',
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w500,
-              color: Colors.white.withValues(alpha: 0.48),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 7),
-            child: Text(
-              '/',
-              style: TextStyle(fontSize: 12.5, color: Colors.white.withValues(alpha: 0.25)),
-            ),
-          ),
-          Expanded(
-            child: Text(
-              _stepBreadcrumb(),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w700,
-                color: Colors.white,
-              ),
-            ),
-          ),
           Row(
-            mainAxisSize: MainAxisSize.min,
-            children: List.generate(5, (i) {
-              final active = i == activeDot;
-              return AnimatedContainer(
-                duration: const Duration(milliseconds: 260),
-                curve: CadenzaCurves.ios,
-                margin: const EdgeInsets.only(left: 5),
-                width: active ? 20 : 5,
-                height: 5,
+            children: [
+              if (_step > 0)
+                SpringTap(
+                  pressedScale: 0.90,
+                  onTap: () => _goTo(_step - 1),
+                  child: Container(
+                    width: 34,
+                    height: 34,
+                    margin: const EdgeInsets.only(right: 10),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.07),
+                      borderRadius: BorderRadius.circular(11),
+                      border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+                    ),
+                    child: const Icon(Icons.arrow_back_rounded, size: 17, color: Colors.white),
+                  ),
+                )
+              else
+                Container(
+                  width: 34,
+                  height: 34,
+                  margin: const EdgeInsets.only(right: 10),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(11),
+                    border: Border.all(color: accent.withValues(alpha: 0.28)),
+                  ),
+                  child: Center(child: CadenzaMark(size: 18, arcColor: accent)),
+                ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'CADENZA SETUP',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.fade,
+                      style: _bodyStyle(
+                        size: 10,
+                        weight: FontWeight.w800,
+                        letterSpacing: 1.4,
+                        color: Colors.white.withValues(alpha: 0.48),
+                        height: 1.1,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _stepLabels[_step],
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.fade,
+                      style: _bodyStyle(
+                        size: 13.5,
+                        weight: FontWeight.w700,
+                        color: Colors.white,
+                        height: 1.15,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                 decoration: BoxDecoration(
-                  color: active ? Colors.white : Colors.white.withValues(alpha: 0.22),
-                  borderRadius: BorderRadius.circular(3),
+                  color: Colors.white.withValues(alpha: 0.07),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+                ),
+                child: Text(
+                  '${_step + 1} / $_totalSteps',
+                  style: _bodyStyle(
+                    size: 11.5,
+                    weight: FontWeight.w700,
+                    color: Colors.white.withValues(alpha: 0.78),
+                    height: 1.0,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: List.generate(_totalSteps, (i) {
+              final active = i == _step;
+              final completed = i < _step;
+              return Expanded(
+                flex: active ? 2 : 1,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: completed ? () => _goTo(i) : null,
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 300),
+                    curve: CadenzaCurves.ios,
+                    height: 4.5,
+                    margin: EdgeInsets.only(right: i == _totalSteps - 1 ? 0 : 6),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(4),
+                      color: active
+                          ? accent
+                          : completed
+                              ? Colors.white.withValues(alpha: 0.58)
+                              : Colors.white.withValues(alpha: 0.14),
+                      boxShadow: active
+                          ? [
+                              BoxShadow(
+                                color: accent.withValues(alpha: 0.55),
+                                blurRadius: 10,
+                                spreadRadius: 0.5,
+                              ),
+                            ]
+                          : null,
+                    ),
+                  ),
                 ),
               );
             }),
@@ -341,1303 +594,1644 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
     );
   }
 
-  // ===================== STEP 0: SPLASH =====================
+  // ===================== STEP 0: WELCOME =====================
 
-  Widget _buildSplash() {
+  Widget _buildWelcomeStep(Color accent) {
     return Padding(
-      key: const ValueKey('ob-splash'),
-      padding: const EdgeInsets.symmetric(horizontal: 28),
+      key: const ValueKey('step-welcome'),
+      padding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
       child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          SizedBox(
-            width: 240,
-            height: 240,
-            child: AnimatedBuilder(
-              animation: _orbit,
-              builder: (_, child) => CustomPaint(
-                painter: _OrbitalSplashPainter(phase: _orbit.value * math.pi * 2),
-                child: Center(child: child),
-              ),
-              child: Container(
-                width: 82,
-                height: 82,
-                decoration: BoxDecoration(
-                  color: const Color(0xFF141824),
-                  borderRadius: BorderRadius.circular(22),
-                  border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.white.withValues(alpha: 0.14),
-                      blurRadius: 34,
-                      spreadRadius: 2,
+          const Spacer(flex: 2),
+          // Animated Cadenza Mark with subtle glow pulse & orbiting halo
+          AnimatedBuilder(
+            animation: Listenable.merge([_pulseCtrl, _auroraCtrl]),
+            builder: (_, _) {
+              final pulse = Curves.easeInOutSine.transform(_pulseCtrl.value);
+              final orbitAngle = _auroraCtrl.value * math.pi * 2;
+              return SizedBox(
+                width: 210,
+                height: 210,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    CustomPaint(
+                      size: const Size(210, 210),
+                      painter: _WelcomeOrbitalRingPainter(
+                        angle: orbitAngle,
+                        pulse: pulse,
+                        accent: accent,
+                      ),
                     ),
-                  ],
-                ),
-                child: const Center(
-                  child: CadenzaMark(size: 40, arcColor: Colors.white),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 28),
-          const Text(
-            'Hey, how are you doing?',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 27,
-              fontWeight: FontWeight.w800,
-              letterSpacing: -0.6,
-              color: Colors.white,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            'Tuning acoustics & visual workspace...',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              fontSize: 13.5,
-              color: Colors.white.withValues(alpha: 0.52),
-            ),
-          ),
-          const SizedBox(height: 22),
-          SizedBox(
-            width: 180,
-            child: AnimatedBuilder(
-              animation: _splashBar,
-              builder: (_, _) => ClipRRect(
-                borderRadius: BorderRadius.circular(3),
-                child: LinearProgressIndicator(
-                  value: CadenzaCurves.ios.transform(_splashBar.value),
-                  minHeight: 4,
-                  backgroundColor: Colors.white.withValues(alpha: 0.12),
-                  valueColor: const AlwaysStoppedAnimation<Color>(Colors.white),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  // ===================== STEP 1: PLAYER PREFERENCES =====================
-
-  Widget _buildPreferences() {
-    final theme = ref.watch(themeSettingsProvider);
-    final tCtrl = ref.read(themeSettingsProvider.notifier);
-    final lab = ref.watch(audioLabProvider);
-    final labCtrl = ref.read(audioLabProvider.notifier);
-    final pb = ref.watch(playbackPrefsProvider);
-    final pbCtrl = ref.read(playbackPrefsProvider.notifier);
-
-    const transitions = <(String, int)>[
-      ('Gapless', 0),
-      ('Crossfade', 6),
-      ('Quick Mix', 3),
-      ('Smooth Fade', 8),
-      ('Vinyl Cut', 1),
-    ];
-
-    return Column(
-      key: const ValueKey('ob-prefs'),
-      children: [
-        Expanded(
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
-            children: [
-              const Text(
-                'Set up your player',
-                style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800, letterSpacing: -0.5),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Pick how Cadenza looks and transitions between tracks. Everything can be changed later in Settings.',
-                style: TextStyle(fontSize: 13, color: Colors.white.withValues(alpha: 0.55), height: 1.4),
-              ),
-              const SizedBox(height: 20),
-              _sectionLabel('FULL-SCREEN PLAYER'),
-              const SizedBox(height: 8),
-              _playerStyleCard(
-                title: 'Edge-to-Edge',
-                subtitle: 'Full-bleed artwork melting into lyrics',
-                selected: _edgeToEdge,
-                isEdge: true,
-                onTap: () => setState(() => _edgeToEdge = true),
-              ),
-              const SizedBox(height: 10),
-              _playerStyleCard(
-                title: 'Square Card',
-                subtitle: 'Centered album cover with clean lyrics',
-                selected: !_edgeToEdge,
-                isEdge: false,
-                onTap: () => setState(() => _edgeToEdge = false),
-              ),
-              const SizedBox(height: 20),
-              _sectionLabel('TRACK TRANSITIONS'),
-              const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.all(5),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF151923),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
-                ),
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      for (final tr in transitions)
-                        SpringTap(
-                          pressedScale: 0.94,
-                          onTap: () => labCtrl.setTransition(mode: tr.$1, fadeSeconds: tr.$2),
-                          child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 180),
-                            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
-                            decoration: BoxDecoration(
-                              color: lab.transitionMode == tr.$1 ? Colors.white : Colors.transparent,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Text(
-                              tr.$1,
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w700,
-                                color: lab.transitionMode == tr.$1 ? Colors.black : Colors.white.withValues(alpha: 0.72),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 20),
-              _sectionLabel('VISUAL THEME PRESET'),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final preset in const [
-                    ('slate', 'Studio Slate', Color(0xFFF5A623)),
-                    ('oled', 'Pure OLED', Color(0xFF38BDF8)),
-                    ('vinyl', 'Warm Vinyl', Color(0xFFF5A623)),
-                    ('glass', 'Midnight Glass', Color(0xFFA78BFA)),
-                    ('minimal', 'Minimal Mono', Color(0xFFF8FAFC)),
-                  ])
-                    SpringTap(
-                      pressedScale: 0.94,
-                      onTap: () {
-                        tCtrl.applyThemePreset(preset.$1);
-                        setState(() {
-                          _edgeToEdge = preset.$1 == 'slate' || preset.$1 == 'oled' || preset.$1 == 'glass';
-                        });
-                      },
+                    Transform.scale(
+                      scale: 0.97 + 0.04 * pulse,
                       child: Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                        width: 104,
+                        height: 104,
                         decoration: BoxDecoration(
-                          color: const Color(0xFF151923),
-                          borderRadius: BorderRadius.circular(11),
-                          border: Border.all(
-                            color: theme.accent == preset.$3 &&
-                                    ((preset.$1 == 'oled' && theme.oledMode) ||
-                                        (preset.$1 == 'vinyl' && theme.playerStyle == 'vinyl') ||
-                                        (preset.$1 == 'minimal' && theme.playerStyle == 'minimal') ||
-                                        (preset.$1 == 'glass' && theme.liquidGlass) ||
-                                        (preset.$1 == 'slate' && !theme.oledMode && !theme.liquidGlass && theme.playerStyle == 'edge'))
-                                ? preset.$3.withValues(alpha: 0.85)
-                                : Colors.white.withValues(alpha: 0.10),
+                          borderRadius: BorderRadius.circular(30),
+                          gradient: LinearGradient(
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                            colors: [
+                              Colors.white.withValues(alpha: 0.16),
+                              const Color(0xFF121622).withValues(alpha: 0.92),
+                            ],
                           ),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Container(
-                              width: 9,
-                              height: 9,
-                              decoration: BoxDecoration(color: preset.$3, shape: BoxShape.circle),
+                          border: Border.all(
+                            color: Color.lerp(Colors.white, accent, 0.35)!
+                                .withValues(alpha: 0.34 + 0.18 * pulse),
+                            width: 1.3,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: accent.withValues(alpha: 0.24 + 0.20 * pulse),
+                              blurRadius: 36 + 16 * pulse,
+                              spreadRadius: 2 + 3 * pulse,
                             ),
-                            const SizedBox(width: 7),
-                            Text(
-                              preset.$2,
-                              style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.white),
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.5),
+                              blurRadius: 24,
+                              offset: const Offset(0, 12),
                             ),
                           ],
                         ),
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 20),
-              _sectionLabel('PERFORMANCE PRESET'),
-              const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.all(5),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF151923),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
-                ),
-                child: Row(
-                  children: [
-                    for (final p in const [
-                      ('performance', 'Lite', 'Low-end'),
-                      ('balanced', 'Balanced', 'Recommended'),
-                      ('quality', 'High Quality', 'Full FX'),
-                    ])
-                      Expanded(
-                        child: SpringTap(
-                          pressedScale: 0.95,
-                          onTap: () => tCtrl.applyPerformancePreset(p.$1),
-                          child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 180),
-                            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
-                            decoration: BoxDecoration(
-                              color: theme.performanceMode == p.$1 ? Colors.white : Colors.transparent,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Column(
-                              children: [
-                                Text(
-                                  p.$2,
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w800,
-                                    color: theme.performanceMode == p.$1 ? Colors.black : Colors.white,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  p.$3,
-                                  style: TextStyle(
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: theme.performanceMode == p.$1
-                                        ? Colors.black.withValues(alpha: 0.65)
-                                        : Colors.white.withValues(alpha: 0.48),
-                                  ),
-                                ),
-                              ],
-                            ),
+                        child: Center(
+                          child: CadenzaMark(
+                            size: 52,
+                            arcColor: accent,
+                            barsColor: Colors.white,
                           ),
                         ),
                       ),
+                    ),
                   ],
                 ),
+              );
+            },
+          ),
+          const SizedBox(height: 28),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              'Welcome to Cadenza',
+              textAlign: TextAlign.center,
+              style: _displayStyle(size: 34, letterSpacing: -1.0),
+            ),
+          ),
+          const SizedBox(height: 12),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 310),
+            child: Text(
+              'Lossless acoustics, tactile motion, and a studio-grade listening space built around your taste.',
+              textAlign: TextAlign.center,
+              style: _bodyStyle(
+                size: 14.5,
+                color: Colors.white.withValues(alpha: 0.66),
+                height: 1.5,
               ),
-              const SizedBox(height: 20),
-              _sectionLabel('EXPERIENCE'),
-              const SizedBox(height: 8),
-              _expToggleCard(
-                icon: Icons.volume_up_rounded,
-                title: 'Even out songs',
-                subtitle: 'Match track loudness',
-                value: _evenOutSongs,
-                onChanged: (v) {
-                  setState(() => _evenOutSongs = v);
-                  labCtrl.setLimiter(enabled: v);
-                },
-              ),
-              const SizedBox(height: 8),
-              _expToggleCard(
-                icon: Icons.motion_photos_on_rounded,
-                title: 'Animated covers',
-                subtitle: 'Motion artwork in player',
-                value: theme.animatedCovers,
-                onChanged: tCtrl.setAnimatedCovers,
-              ),
-              const SizedBox(height: 8),
-              _expToggleCard(
-                icon: Icons.auto_awesome_rounded,
-                title: 'Liquid Glass',
-                subtitle: 'Transparent glass surfaces',
-                value: theme.liquidGlass,
-                onChanged: tCtrl.toggleLiquidGlass,
-              ),
-              const SizedBox(height: 8),
-              _expToggleCard(
-                icon: Icons.bar_chart_rounded,
-                title: 'Anonymized Telemetry',
-                subtitle: 'Helps Cadenza deliver better music recommendations',
-                value: pb.telemetryEnabled,
-                onChanged: pbCtrl.setTelemetryEnabled,
-              ),
+            ),
+          ),
+          const SizedBox(height: 26),
+          Wrap(
+            alignment: WrapAlignment.center,
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              _welcomePill(Icons.high_quality_rounded, 'Lossless FLAC', accent),
+              _welcomePill(Icons.lyrics_rounded, 'Live Lyrics', CadenzaColors.cyan),
+              _welcomePill(Icons.tune_rounded, 'Audio Lab', const Color(0xFFA78BFA)),
             ],
           ),
-        ),
-        _bottomBar(
-          onSkip: () => _goTo(2),
-          onContinue: () => _goTo(2),
-        ),
-      ],
-    );
-  }
-
-  Widget _playerStyleCard({
-    required String title,
-    required String subtitle,
-    required bool selected,
-    required bool isEdge,
-    required VoidCallback onTap,
-  }) {
-    return SpringTap(
-      pressedScale: 0.98,
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: const Color(0xFF151923),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-            color: selected ? Colors.white.withValues(alpha: 0.65) : Colors.white.withValues(alpha: 0.08),
-            width: selected ? 1.4 : 1.0,
-          ),
-        ),
-        child: Row(
-          children: [
-            // Desktop-matched mini preview icon
-            Container(
-              width: 68,
-              height: 44,
-              padding: const EdgeInsets.all(5),
-              decoration: BoxDecoration(
-                color: const Color(0xFF0D1017),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
-              ),
-              child: Row(
-                children: [
-                  Container(
-                    width: isEdge ? 26 : 20,
-                    height: isEdge ? 34 : 20,
-                    decoration: BoxDecoration(
-                      color: selected ? Colors.white.withValues(alpha: 0.72) : Colors.white.withValues(alpha: 0.28),
-                      borderRadius: BorderRadius.circular(isEdge ? 5 : 4),
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Container(height: 3.5, width: 22, decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.65), borderRadius: BorderRadius.circular(2))),
-                        const SizedBox(height: 4),
-                        Container(height: 3, width: 15, decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.28), borderRadius: BorderRadius.circular(2))),
-                        const SizedBox(height: 4),
-                        Container(height: 3, width: 18, decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.22), borderRadius: BorderRadius.circular(2))),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: Colors.white)),
-                  const SizedBox(height: 2),
-                  Text(subtitle, style: TextStyle(fontSize: 12, color: Colors.white.withValues(alpha: 0.52))),
-                ],
-              ),
-            ),
-            if (selected)
-              Container(
-                width: 24,
-                height: 24,
-                decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(7),
-                ),
-                child: const Icon(Icons.check_rounded, size: 16, color: Colors.black),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _expToggleCard({
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    required bool value,
-    required ValueChanged<bool> onChanged,
-  }) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-      decoration: BoxDecoration(
-        color: const Color(0xFF151923),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 34,
-            height: 34,
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.08),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(icon, size: 17, color: Colors.white),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: Colors.white)),
-                const SizedBox(height: 1),
-                Text(subtitle, style: TextStyle(fontSize: 11.5, color: Colors.white.withValues(alpha: 0.50))),
-              ],
-            ),
-          ),
-          Switch(
-            value: value,
-            activeThumbColor: Colors.black,
-            activeTrackColor: Colors.white,
-            inactiveThumbColor: Colors.white,
-            inactiveTrackColor: Colors.white.withValues(alpha: 0.16),
-            onChanged: onChanged,
+          const Spacer(flex: 3),
+          _primaryActionButton(
+            label: 'Get Started',
+            icon: Icons.arrow_forward_rounded,
+            accent: accent,
+            onTap: () => _goTo(1),
           ),
         ],
       ),
     );
   }
 
-  // ===================== STEP 2: PREFERRED GENRES =====================
-
-  Widget _buildGenres() {
-    return Column(
-      key: const ValueKey('ob-genres'),
-      children: [
-        Expanded(
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
-            children: [
-              const Text(
-                'Pick your favorite genres',
-                style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800, letterSpacing: -0.5),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Select as many genres as you enjoy. Cadenza will tailor your Home feed around them.',
-                style: TextStyle(fontSize: 13, color: Colors.white.withValues(alpha: 0.55), height: 1.4),
-              ),
-              const SizedBox(height: 18),
-              GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 2,
-                  crossAxisSpacing: 10,
-                  mainAxisSpacing: 10,
-                  childAspectRatio: 1.95,
-                ),
-                itemCount: _genres.length,
-                itemBuilder: (_, i) {
-                  final (label, topCol, botCol) = _genres[i];
-                  final picked = _pickedGenres.contains(label);
-                  final thumb = _genreThumbs[label];
-                  return SpringTap(
-                    pressedScale: 0.96,
-                    onTap: () => setState(() {
-                      if (picked) {
-                        _pickedGenres.remove(label);
-                      } else {
-                        _pickedGenres.add(label);
-                      }
-                    }),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 180),
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          begin: Alignment.topLeft,
-                          end: Alignment.bottomRight,
-                          colors: [topCol, botCol],
-                        ),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: picked ? Colors.white : Colors.white.withValues(alpha: 0.12),
-                          width: picked ? 2.0 : 1.0,
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Container(
-                                  width: 24,
-                                  height: 24,
-                                  decoration: BoxDecoration(
-                                    color: Colors.black.withValues(alpha: 0.25),
-                                    borderRadius: BorderRadius.circular(7),
-                                  ),
-                                  child: Icon(
-                                    picked ? Icons.check_rounded : Icons.music_note_rounded,
-                                    size: 13,
-                                    color: Colors.white,
-                                  ),
-                                ),
-                                Text(
-                                  label,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w800,
-                                    color: Colors.white,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(10),
-                            child: SizedBox(
-                              width: 56,
-                              height: 56,
-                              child: thumb != null && thumb.isNotEmpty
-                                  ? CachedNetworkImage(
-                                      imageUrl: thumb,
-                                      memCacheWidth: 160,
-                                      fit: BoxFit.cover,
-                                    )
-                                  : Container(
-                                      color: Colors.black.withValues(alpha: 0.22),
-                                      child: const Icon(Icons.music_note_rounded, color: Colors.white38, size: 22),
-                                    ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ],
+  Widget _welcomePill(IconData icon, String label, Color tint) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: tint.withValues(alpha: 0.28)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 14, color: tint),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: _bodyStyle(
+              size: 12,
+              weight: FontWeight.w700,
+              color: Colors.white.withValues(alpha: 0.88),
+              height: 1.0,
+            ),
           ),
-        ),
-        _bottomBar(
-          onBack: () => _goTo(1),
-          onSkip: () => _goTo(3),
-          onContinue: () => _goTo(3),
-        ),
-      ],
-    );
-  }
-
-  // ===================== STEP 3: PREFERRED ARTISTS =====================
-
-  Widget _buildArtists() {
-    final displayList = _searchResults.isNotEmpty ? _searchResults : _starterArtists;
-    return Column(
-      key: const ValueKey('ob-artists'),
-      children: [
-        Expanded(
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
-            children: [
-              const Text(
-                'Choose artists you love',
-                style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800, letterSpacing: -0.5),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Pick any artists you listen to. Search for anyone and add as many as you want.',
-                style: TextStyle(fontSize: 13, color: Colors.white.withValues(alpha: 0.55), height: 1.4),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: _artistSearch,
-                style: const TextStyle(color: Colors.white, fontSize: 14),
-                onChanged: (q) {
-                  _artistDebounce?.cancel();
-                  _artistDebounce = Timer(const Duration(milliseconds: 350), () => _searchYouTubeArtists(q));
-                },
-                decoration: InputDecoration(
-                  hintText: 'Search any artist...',
-                  hintStyle: TextStyle(color: Colors.white.withValues(alpha: 0.42)),
-                  prefixIcon: Icon(Icons.search_rounded, size: 19, color: Colors.white.withValues(alpha: 0.55)),
-                  suffixIcon: _searchingArtists
-                      ? const Padding(
-                          padding: EdgeInsets.all(12),
-                          child: SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white)),
-                        )
-                      : (_artistSearch.text.isNotEmpty
-                          ? IconButton(
-                              icon: const Icon(Icons.close_rounded, size: 18, color: Colors.white54),
-                              onPressed: () {
-                                _artistSearch.clear();
-                                setState(() => _searchResults = const []);
-                              },
-                            )
-                          : null),
-                  filled: true,
-                  fillColor: const Color(0xFF151923),
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.35)),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 16),
-              GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 3,
-                  crossAxisSpacing: 10,
-                  mainAxisSpacing: 10,
-                  childAspectRatio: 0.80,
-                ),
-                itemCount: displayList.length,
-                itemBuilder: (_, i) {
-                  final name = displayList[i];
-                  final picked = _pickedArtists.contains(name);
-                  final thumb = _artistThumbs[name];
-                  return SpringTap(
-                    pressedScale: 0.95,
-                    onTap: () => setState(() {
-                      if (picked) {
-                        _pickedArtists.remove(name);
-                      } else {
-                        _pickedArtists.add(name);
-                      }
-                    }),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 180),
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF151923),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: picked ? Colors.white : Colors.white.withValues(alpha: 0.08),
-                          width: picked ? 1.8 : 1.0,
-                        ),
-                      ),
-                      child: Column(
-                        children: [
-                          Expanded(
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                ClipRRect(
-                                  borderRadius: BorderRadius.circular(10),
-                                  child: thumb != null && thumb.isNotEmpty
-                                      ? CachedNetworkImage(
-                                          imageUrl: thumb,
-                                          memCacheWidth: 200,
-                                          fit: BoxFit.cover,
-                                        )
-                                      : Container(
-                                          color: const Color(0xFF1E2330),
-                                          child: Center(
-                                            child: Text(
-                                              name.isNotEmpty ? name[0].toUpperCase() : 'A',
-                                              style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: Colors.white54),
-                                            ),
-                                          ),
-                                        ),
-                                ),
-                                if (picked)
-                                  Positioned(
-                                    top: 5,
-                                    right: 5,
-                                    child: Container(
-                                      width: 20,
-                                      height: 20,
-                                      decoration: const BoxDecoration(color: Colors.white, shape: BoxShape.circle),
-                                      child: const Icon(Icons.check_rounded, size: 13, color: Colors.black),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(height: 7),
-                          Text(
-                            name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: Colors.white),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ],
-          ),
-        ),
-        _bottomBar(
-          onBack: () => _goTo(2),
-          onSkip: () => _goTo(4),
-          onContinue: () => _goTo(4),
-        ),
-      ],
-    );
-  }
-
-  // ===================== STEP 4: ORBITAL TUNING =====================
-
-  Widget _buildTuning() {
-    final labels = <String>[
-      ..._pickedGenres.take(2),
-      ..._pickedArtists.take(2),
-      if (_pickedGenres.isEmpty && _pickedArtists.isEmpty) ...['Lossless', 'Studio Slate', 'Daily Mix', 'Liquid Glass'],
-    ].take(4).toList();
-
-    return Center(
-      key: const ValueKey('ob-tuning'),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 28),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            SizedBox(
-              width: 230,
-              height: 230,
-              child: AnimatedBuilder(
-                animation: _orbit,
-                builder: (_, child) {
-                  final angle = _orbit.value * math.pi * 2;
-                  return Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      CustomPaint(
-                        size: const Size(230, 230),
-                        painter: _OrbitalSplashPainter(phase: angle),
-                      ),
-                      child!,
-                      for (var i = 0; i < labels.length; i++)
-                        Transform.translate(
-                          offset: Offset(
-                            math.cos(angle + i * (math.pi * 2 / labels.length)) * 82,
-                            math.sin(angle + i * (math.pi * 2 / labels.length)) * 82,
-                          ),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF181D29),
-                              borderRadius: BorderRadius.circular(14),
-                              border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
-                            ),
-                            child: Text(
-                              labels[i],
-                              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: Colors.white),
-                            ),
-                          ),
-                        ),
-                    ],
-                  );
-                },
-                child: Container(
-                  width: 68,
-                  height: 68,
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF141824),
-                    borderRadius: BorderRadius.circular(18),
-                    border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
-                  ),
-                  child: const Center(child: CadenzaMark(size: 32, arcColor: Colors.white)),
-                ),
-              ),
-            ),
-            const SizedBox(height: 26),
-            const Text(
-              'Tuning your Cadenza mix...',
-              style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: Colors.white),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              'Personalizing your Home feed and Daily Mixes.',
-              style: TextStyle(fontSize: 13, color: Colors.white.withValues(alpha: 0.52)),
-            ),
-          ],
-        ),
+        ],
       ),
     );
   }
 
-  // ===================== STEP 5A: PROFILE CHOICE (Matches Desktop Screenshot 10) =====================
+  // ===================== STEP 1: ACCOUNT & SYNC =====================
 
-  Widget _buildProfileChoice() {
+  Widget _buildAccountStep(Color accent) {
     final acc = ref.watch(accountProvider);
     final accCtrl = ref.read(accountProvider.notifier);
+    final discord = ref.watch(discordRpcProvider);
 
     return Column(
-      key: const ValueKey('ob-profile-choice'),
+      key: const ValueKey('step-account'),
       children: [
         Expanded(
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(20, 22, 20, 20),
+            padding: const EdgeInsets.fromLTRB(22, 12, 22, 20),
             children: [
-              const Text(
-                'Set up your profile',
-                style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800, letterSpacing: -0.5),
-              ),
-              const SizedBox(height: 6),
+              Text('Sync your world', style: _displayStyle(size: 30)),
+              const SizedBox(height: 8),
               Text(
-                'Connect an account to sync your avatar and banner, or continue locally as a guest.',
-                style: TextStyle(fontSize: 13, color: Colors.white.withValues(alpha: 0.55), height: 1.4),
+                'Connect Discord or Google to sync playlists, listening stats, and your profile across devices — or skip right in as a guest.',
+                style: _bodyStyle(size: 13.5, color: Colors.white.withValues(alpha: 0.62)),
               ),
               const SizedBox(height: 24),
-              _profileOptionTile(
-                icon: Icons.discord_rounded,
-                iconBg: const Color(0xFF5865F2).withValues(alpha: 0.22),
-                iconColor: const Color(0xFF7289DA),
+
+              // Discord Quick-Connect Card
+              _connectAccountCard(
                 title: acc.discordBound
-                    ? 'Discord Connected (${acc.discordDisplayName ?? 'Linked'})'
-                    : 'Connect with Discord',
-                subtitle: 'Sync your Discord display name, avatar, banner, and Rich Presence',
+                    ? (acc.discordDisplayName ?? 'Discord Connected')
+                    : 'Connect Discord',
+                subtitle: acc.discordBound
+                    ? 'Synced · ${acc.activeCadenzaId} · Rich Presence ready'
+                    : 'Sync playlists, avatar, banner & live Rich Presence',
+                brandColor: const Color(0xFF5865F2),
+                icon: Icons.discord_rounded,
+                connected: acc.discordBound,
+                loading: discord.authorizing,
+                avatarUrl: acc.discordAvatarUrl ?? discord.avatarUrl,
                 onTap: () async {
+                  HapticFeedback.selectionClick();
                   if (acc.discordBound) {
-                    _goTo(6);
+                    _goTo(2);
                     return;
                   }
                   await ref.read(discordRpcProvider.notifier).authorize();
                 },
               ),
               const SizedBox(height: 12),
-              _profileOptionTile(
-                icon: Icons.g_mobiledata_rounded,
-                iconBg: const Color(0xFFEA4335).withValues(alpha: 0.20),
-                iconColor: const Color(0xFFEA4335),
+
+              // Google Quick-Connect Card
+              _connectAccountCard(
                 title: acc.googleBound
-                    ? 'Google Connected (${acc.googleName ?? 'Linked'})'
-                    : 'Connect with Google',
-                subtitle: 'Sign in with your Google account',
+                    ? (acc.googleName ?? 'Google Connected')
+                    : 'Connect Google',
+                subtitle: acc.googleBound
+                    ? (acc.googleEmail ?? 'Synced · ${acc.activeCadenzaId}')
+                    : (acc.googleWaiting
+                        ? 'Finish sign-in in your browser… (tap to cancel)'
+                        : 'Cloud backup for playlists, likes & stats'),
+                brandColor: const Color(0xFFEA4335),
+                icon: Icons.g_mobiledata_rounded,
+                connected: acc.googleBound,
+                loading: acc.googleWaiting,
+                avatarUrl: acc.googleAvatarUrl,
                 onTap: () async {
+                  HapticFeedback.selectionClick();
                   if (acc.googleBound) {
-                    _goTo(6);
+                    _goTo(2);
+                    return;
+                  }
+                  if (acc.googleWaiting) {
+                    accCtrl.cancelGoogleBind();
                     return;
                   }
                   await accCtrl.startGoogleBind();
                 },
               ),
+
+              if (acc.lastNotice != null && acc.lastNotice!.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: accent.withValues(alpha: 0.30)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.info_outline_rounded, size: 16, color: accent),
+                      const SizedBox(width: 9),
+                      Expanded(
+                        child: Text(
+                          acc.lastNotice!,
+                          style: _bodyStyle(
+                            size: 12.5,
+                            weight: FontWeight.w600,
+                            color: Colors.white.withValues(alpha: 0.90),
+                            height: 1.3,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 18),
-                child: Divider(height: 1, color: Colors.white.withValues(alpha: 0.08)),
+                padding: const EdgeInsets.symmetric(vertical: 20),
+                child: Row(
+                  children: [
+                    Expanded(child: Divider(color: Colors.white.withValues(alpha: 0.10))),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Text(
+                        'OR',
+                        style: _bodyStyle(
+                          size: 11,
+                          weight: FontWeight.w700,
+                          letterSpacing: 1.2,
+                          color: Colors.white.withValues(alpha: 0.38),
+                        ),
+                      ),
+                    ),
+                    Expanded(child: Divider(color: Colors.white.withValues(alpha: 0.10))),
+                  ],
+                ),
               ),
-              _profileOptionTile(
-                icon: Icons.person_outline_rounded,
-                iconBg: Colors.white.withValues(alpha: 0.10),
-                iconColor: Colors.white,
-                title: 'Continue as Guest',
-                subtitle: 'Choose your own local username, optional avatar, and banner',
-                onTap: () => setState(() => _guestMode = true),
+
+              // Continue as Guest card + optional inline display name
+              SpringTap(
+                pressedScale: 0.98,
+                onTap: () => _goTo(2),
+                child: Container(
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.05),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(color: Colors.white.withValues(alpha: 0.11)),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 44,
+                        height: 44,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.09),
+                          borderRadius: BorderRadius.circular(13),
+                        ),
+                        child: const Icon(Icons.person_outline_rounded, size: 22, color: Colors.white),
+                      ),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Continue as Guest',
+                              style: _bodyStyle(
+                                size: 15,
+                                weight: FontWeight.w700,
+                                color: Colors.white,
+                                height: 1.2,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              'Keep everything local on this device · link anytime',
+                              style: _bodyStyle(
+                                size: 12,
+                                color: Colors.white.withValues(alpha: 0.54),
+                                height: 1.25,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(Icons.arrow_forward_rounded, size: 18, color: Colors.white.withValues(alpha: 0.55)),
+                    ],
+                  ),
+                ),
               ),
+              const SizedBox(height: 12),
+
+              // Optional nickname toggle
+              if (!_showGuestNameInput && !acc.isSignedIn)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: SpringTap(
+                    pressedScale: 0.96,
+                    onTap: () => setState(() => _showGuestNameInput = true),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 2),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.edit_rounded, size: 14, color: accent),
+                          const SizedBox(width: 6),
+                          Text(
+                            'Set a local display name (optional)',
+                            style: _bodyStyle(
+                              size: 12.5,
+                              weight: FontWeight.w600,
+                              color: accent,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                )
+              else if (_showGuestNameInput && !acc.isSignedIn)
+                TextField(
+                  controller: _nameCtrl,
+                  onChanged: (_) => setState(() {}),
+                  style: _bodyStyle(size: 14.5, weight: FontWeight.w600, color: Colors.white),
+                  decoration: InputDecoration(
+                    hintText: 'What should Cadenza call you?',
+                    hintStyle: _bodyStyle(size: 14, color: Colors.white.withValues(alpha: 0.40)),
+                    prefixIcon: Icon(Icons.badge_outlined, size: 18, color: accent),
+                    filled: true,
+                    fillColor: Colors.white.withValues(alpha: 0.06),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.12)),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.12)),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide(color: accent.withValues(alpha: 0.75)),
+                    ),
+                  ),
+                ),
             ],
           ),
         ),
-        _bottomBar(
-          onBack: () => _goTo(3),
-          onContinue: (acc.discordBound || acc.googleBound) ? () => _goTo(6) : null,
+        Padding(
+          padding: const EdgeInsets.fromLTRB(22, 8, 22, 8),
+          child: _primaryActionButton(
+            label: acc.isSignedIn ? 'Continue Synced' : 'Skip for Now',
+            icon: Icons.arrow_forward_rounded,
+            accent: accent,
+            subtle: !acc.isSignedIn,
+            onTap: () => _goTo(2),
+          ),
         ),
       ],
     );
   }
 
-  Widget _profileOptionTile({
-    required IconData icon,
-    required Color iconBg,
-    required Color iconColor,
+  Widget _connectAccountCard({
     required String title,
     required String subtitle,
+    required Color brandColor,
+    required IconData icon,
+    required bool connected,
+    required bool loading,
+    required String? avatarUrl,
     required VoidCallback onTap,
   }) {
     return SpringTap(
       pressedScale: 0.98,
       onTap: onTap,
-      child: Container(
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 220),
         padding: const EdgeInsets.all(16),
         decoration: BoxDecoration(
-          color: const Color(0xFF151923),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: connected
+                ? [
+                    CadenzaColors.emerald.withValues(alpha: 0.20),
+                    const Color(0xFF121722).withValues(alpha: 0.90),
+                  ]
+                : [
+                    brandColor.withValues(alpha: 0.18),
+                    const Color(0xFF131722).withValues(alpha: 0.88),
+                  ],
+          ),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: connected
+                ? CadenzaColors.emerald.withValues(alpha: 0.55)
+                : brandColor.withValues(alpha: 0.34),
+            width: connected ? 1.4 : 1.1,
+          ),
         ),
         child: Row(
           children: [
             Container(
-              width: 40,
-              height: 40,
+              width: 46,
+              height: 46,
               decoration: BoxDecoration(
-                color: iconBg,
-                borderRadius: BorderRadius.circular(11),
+                color: brandColor.withValues(alpha: 0.22),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: brandColor.withValues(alpha: 0.42)),
               ),
-              child: Icon(icon, size: 22, color: iconColor),
+              clipBehavior: Clip.antiAlias,
+              child: (connected && avatarUrl != null && avatarUrl.isNotEmpty)
+                  ? CachedNetworkImage(imageUrl: avatarUrl, fit: BoxFit.cover)
+                  : Icon(icon, size: 26, color: Colors.white),
             ),
             const SizedBox(width: 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: Colors.white)),
-                  const SizedBox(height: 2),
-                  Text(subtitle, style: TextStyle(fontSize: 12, color: Colors.white.withValues(alpha: 0.52))),
+                  Text(
+                    title,
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.fade,
+                    style: _bodyStyle(
+                      size: 15.5,
+                      weight: FontWeight.w800,
+                      color: Colors.white,
+                      height: 1.2,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    subtitle,
+                    maxLines: 2,
+                    overflow: TextOverflow.fade,
+                    style: _bodyStyle(
+                      size: 12,
+                      color: Colors.white.withValues(alpha: 0.62),
+                      height: 1.3,
+                    ),
+                  ),
                 ],
               ),
             ),
-            Icon(Icons.arrow_forward_rounded, size: 18, color: Colors.white.withValues(alpha: 0.45)),
+            const SizedBox(width: 10),
+            if (loading)
+              SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2.2, color: brandColor),
+              )
+            else if (connected)
+              Container(
+                width: 28,
+                height: 28,
+                decoration: const BoxDecoration(
+                  color: CadenzaColors.emerald,
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(Icons.check_rounded, size: 17, color: Colors.black),
+              )
+            else
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  'Link',
+                  style: _bodyStyle(
+                    size: 12,
+                    weight: FontWeight.w700,
+                    color: Colors.white,
+                    height: 1.0,
+                  ),
+                ),
+              ),
           ],
         ),
       ),
     );
   }
 
-  // ===================== STEP 5B: GUEST PROFILE (Matches Desktop Screenshot 11) =====================
+  // ===================== STEP 2: YOUR TASTE =====================
 
-  Widget _buildGuestProfile() {
-    final previewName = _nameCtrl.text.trim().isNotEmpty ? _nameCtrl.text.trim() : 'Listener';
+  Widget _buildTasteStep(Color accent) {
+    final totalPicks = _pickedGenres.length + _pickedArtists.length;
+    final metGoal = totalPicks >= 3;
+
     return Column(
-      key: const ValueKey('ob-guest-profile'),
+      key: const ValueKey('step-taste'),
       children: [
         Expanded(
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+            padding: const EdgeInsets.fromLTRB(22, 10, 22, 20),
             children: [
-              const Text(
-                'Create your guest profile',
-                style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800, letterSpacing: -0.5),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Only a username is required. Avatar and banner are optional.',
-                style: TextStyle(fontSize: 13, color: Colors.white.withValues(alpha: 0.55)),
-              ),
-              const SizedBox(height: 18),
-              _profilePreviewCard(
-                displayName: previewName,
-                handle: null,
-                avatarUrl: null,
-                bannerUrl: null,
-                localAvatarPath: _avatarPath,
-                localBannerPath: _bannerPath,
-                bannerColor: _bannerColor,
-              ),
-              const SizedBox(height: 18),
-              TextField(
-                controller: _nameCtrl,
-                onChanged: (_) => setState(() {}),
-                style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600),
-                decoration: InputDecoration(
-                  hintText: 'Your username',
-                  hintStyle: TextStyle(color: Colors.white.withValues(alpha: 0.42)),
-                  filled: true,
-                  fillColor: const Color(0xFF151923),
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
-                  ),
-                  enabledBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: BorderSide(color: Colors.white.withValues(alpha: 0.35)),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 12),
               Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
                   Expanded(
-                    child: SpringTap(
-                      pressedScale: 0.96,
-                      onTap: () => _pickImage(isBanner: false),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(vertical: 11),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF1A1F2B),
-                          borderRadius: BorderRadius.circular(11),
-                          border: Border.all(color: Colors.white.withValues(alpha: 0.09)),
-                        ),
-                        child: const Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(Icons.person_outline_rounded, size: 16, color: Colors.white),
-                            SizedBox(width: 7),
-                            Text('Upload photo', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white)),
-                          ],
-                        ),
+                    child: Text('Tune your taste', style: _displayStyle(size: 30)),
+                  ),
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 220),
+                    padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: metGoal
+                          ? CadenzaColors.emerald.withValues(alpha: 0.18)
+                          : accent.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: metGoal
+                            ? CadenzaColors.emerald.withValues(alpha: 0.55)
+                            : accent.withValues(alpha: 0.35),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: SpringTap(
-                      pressedScale: 0.96,
-                      onTap: () => _pickImage(isBanner: true),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(vertical: 11),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFF1A1F2B),
-                          borderRadius: BorderRadius.circular(11),
-                          border: Border.all(color: Colors.white.withValues(alpha: 0.09)),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          metGoal ? Icons.check_circle_rounded : Icons.auto_awesome_rounded,
+                          size: 14,
+                          color: metGoal ? CadenzaColors.emerald : accent,
                         ),
-                        child: const Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(Icons.image_outlined, size: 16, color: Colors.white),
-                            SizedBox(width: 7),
-                            Text('Upload banner', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white)),
-                          ],
+                        const SizedBox(width: 5),
+                        Text(
+                          metGoal ? '$totalPicks picked' : '$totalPicks / 3+',
+                          style: _bodyStyle(
+                            size: 11.5,
+                            weight: FontWeight.w800,
+                            color: metGoal ? CadenzaColors.emerald : accent,
+                            height: 1.0,
+                          ),
                         ),
-                      ),
+                      ],
                     ),
                   ),
                 ],
               ),
-              const SizedBox(height: 18),
-              _sectionLabel('BANNER COLOR'),
+              const SizedBox(height: 8),
+              Text(
+                'Pick 3+ genres and artists so your Home feed and Daily Mixes hit right from track one.',
+                style: _bodyStyle(size: 13.5, color: Colors.white.withValues(alpha: 0.62)),
+              ),
+              const SizedBox(height: 20),
+
+              _sectionHeader('GENRES'),
               const SizedBox(height: 10),
-              Row(
+              Wrap(
+                spacing: 9,
+                runSpacing: 9,
                 children: [
-                  for (final c in _bannerSwatches)
-                    Padding(
-                      padding: const EdgeInsets.only(right: 10),
-                      child: SpringTap(
-                        pressedScale: 0.90,
-                        onTap: () => setState(() {
-                          _bannerColor = c;
-                          _bannerPath = null;
-                        }),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 160),
-                          width: 30,
-                          height: 30,
-                          decoration: BoxDecoration(
-                            color: c,
-                            borderRadius: BorderRadius.circular(9),
-                            border: Border.all(
-                              color: _bannerColor == c ? Colors.white : Colors.transparent,
-                              width: 2.2,
-                            ),
-                          ),
-                        ),
-                      ),
+                  for (final (label, topCol, botCol, icon) in _genres)
+                    _genrePill(
+                      label: label,
+                      topCol: topCol,
+                      botCol: botCol,
+                      icon: icon,
+                      selected: _pickedGenres.contains(label),
+                      onTap: () => _toggleGenre(label),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 24),
+
+              _sectionHeader('ARTISTS'),
+              const SizedBox(height: 10),
+              _buildArtistSearchField(accent),
+              if (_artistSearchCtrl.text.trim().isNotEmpty) ...[
+                const SizedBox(height: 10),
+                _buildArtistSearchResultsCard(accent),
+              ],
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 9,
+                children: [
+                  for (final artist in _displayArtistChips())
+                    _artistChip(
+                      name: artist,
+                      thumbUrl: _thumbForArtist(artist),
+                      selected: _containsArtist(artist),
+                      accent: accent,
+                      onTap: () => _toggleArtist(artist),
                     ),
                 ],
               ),
             ],
           ),
         ),
-        _bottomBar(
-          onBack: () => setState(() => _guestMode = false),
-          onContinue: () => _goTo(6),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(22, 8, 22, 8),
+          child: Row(
+            children: [
+              SpringTap(
+                pressedScale: 0.94,
+                onTap: () => _goTo(3),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                  child: Text(
+                    'Skip',
+                    style: _bodyStyle(
+                      size: 14,
+                      weight: FontWeight.w700,
+                      color: Colors.white.withValues(alpha: 0.56),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: _primaryActionButton(
+                  label: metGoal ? 'Personalize Home' : 'Pick ${3 - totalPicks} more (or continue)',
+                  icon: Icons.arrow_forward_rounded,
+                  accent: accent,
+                  onTap: () => _goTo(3),
+                ),
+              ),
+            ],
+          ),
         ),
       ],
     );
   }
 
-  // ===================== STEP 6: READY FINALE (Matches Desktop Screenshot 12) =====================
-
-  Widget _buildReady() {
-    final acc = ref.watch(accountProvider);
-    final discord = ref.watch(discordRpcProvider);
-    final displayName = _nameCtrl.text.trim().isNotEmpty
-        ? _nameCtrl.text.trim()
-        : (acc.discordDisplayName ?? discord.displayName ?? acc.googleName ?? 'Listener');
-    final handle = acc.discordUsername != null ? '@${acc.discordUsername}' : null;
-
-    return Column(
-      key: const ValueKey('ob-ready'),
-      children: [
-        Expanded(
-          child: Center(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.symmetric(horizontal: 24),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  _profilePreviewCard(
-                    displayName: displayName,
-                    handle: handle,
-                    avatarUrl: acc.discordAvatarUrl ?? discord.avatarUrl,
-                    bannerUrl: acc.discordBannerUrl,
-                    localAvatarPath: _avatarPath,
-                    localBannerPath: _bannerPath,
-                    bannerColor: acc.discordBannerColor != null
-                        ? Color(0xFF000000 | acc.discordBannerColor!)
-                        : _bannerColor,
+  Widget _genrePill({
+    required String label,
+    required Color topCol,
+    required Color botCol,
+    required IconData icon,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    return SpringTap(
+      pressedScale: 0.93,
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        curve: CadenzaCurves.ios,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          gradient: selected
+              ? LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [topCol, botCol],
+                )
+              : LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    topCol.withValues(alpha: 0.14),
+                    Colors.white.withValues(alpha: 0.04),
+                  ],
+                ),
+          borderRadius: BorderRadius.circular(24),
+          border: Border.all(
+            color: selected ? Colors.white : topCol.withValues(alpha: 0.34),
+            width: selected ? 1.6 : 1.0,
+          ),
+          boxShadow: selected
+              ? [
+                  BoxShadow(
+                    color: topCol.withValues(alpha: 0.38),
+                    blurRadius: 16,
+                    offset: const Offset(0, 4),
                   ),
-                  const SizedBox(height: 26),
-                  Text(
-                    'Welcome to Cadenza, $displayName',
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(
-                      fontSize: 25,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: -0.5,
-                      color: Colors.white,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Your player and personalized Home feed are ready.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 13.5, color: Colors.white.withValues(alpha: 0.55)),
-                  ),
-                  const SizedBox(height: 24),
-                  SpringTap(
-                    pressedScale: 0.96,
-                    onTap: _finish,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 14),
-                      decoration: BoxDecoration(
-                        color: Colors.white,
-                        borderRadius: BorderRadius.circular(14),
-                      ),
-                      child: const Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            'Continue to Cadenza',
-                            style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800, color: Colors.black),
-                          ),
-                          SizedBox(width: 8),
-                          Icon(Icons.arrow_forward_rounded, size: 17, color: Colors.black),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
+                ]
+              : null,
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              selected ? Icons.check_rounded : icon,
+              size: 15,
+              color: selected ? Colors.white : topCol,
+            ),
+            const SizedBox(width: 7),
+            Text(
+              label,
+              style: _bodyStyle(
+                size: 13.5,
+                weight: FontWeight.w700,
+                color: Colors.white,
+                height: 1.0,
               ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  List<String> _displayArtistChips() {
+    final ordered = <String>[];
+    final seen = <String>{};
+    for (final artist in _searchedPickedArtists) {
+      final key = artist.trim().toLowerCase();
+      if (key.isNotEmpty && _containsArtist(artist) && seen.add(key)) {
+        ordered.add(artist);
+      }
+    }
+    for (final artist in _artists) {
+      final key = artist.trim().toLowerCase();
+      if (seen.add(key)) {
+        ordered.add(artist);
+      }
+    }
+    return ordered;
+  }
+
+  String? _thumbForArtist(String name) {
+    final direct = _artistThumbs[name];
+    if (direct != null && direct.isNotEmpty) return direct;
+    final key = name.trim().toLowerCase();
+    for (final entry in _artistThumbs.entries) {
+      if (entry.key.trim().toLowerCase() == key && entry.value.isNotEmpty) {
+        return entry.value;
+      }
+    }
+    return null;
+  }
+
+  Widget _buildArtistSearchField(Color accent) {
+    final hasQuery = _artistSearchCtrl.text.isNotEmpty;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(16),
+      child: BackdropFilter(
+        filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+        child: Container(
+          decoration: BoxDecoration(
+            color: Colors.white.withValues(alpha: 0.07),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: hasQuery
+                  ? accent.withValues(alpha: 0.55)
+                  : Colors.white.withValues(alpha: 0.13),
+              width: hasQuery ? 1.25 : 1.0,
+            ),
+          ),
+          child: TextField(
+            controller: _artistSearchCtrl,
+            onChanged: _onArtistSearchChanged,
+            textInputAction: TextInputAction.search,
+            style: _bodyStyle(size: 14, weight: FontWeight.w600, color: Colors.white),
+            decoration: InputDecoration(
+              hintText: 'Search any artist...',
+              hintStyle: _bodyStyle(
+                size: 13.5,
+                color: Colors.white.withValues(alpha: 0.42),
+              ),
+              prefixIcon: Icon(
+                Icons.search_rounded,
+                size: 19,
+                color: hasQuery ? accent : Colors.white.withValues(alpha: 0.55),
+              ),
+              suffixIcon: (hasQuery || _searchingArtists)
+                  ? Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_searchingArtists)
+                          Padding(
+                            padding: EdgeInsets.only(right: hasQuery ? 6 : 14),
+                            child: SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: accent,
+                              ),
+                            ),
+                          ),
+                        if (hasQuery)
+                          IconButton(
+                            onPressed: _clearArtistSearch,
+                            splashRadius: 18,
+                            icon: Icon(
+                              Icons.close_rounded,
+                              size: 18,
+                              color: Colors.white.withValues(alpha: 0.65),
+                            ),
+                          ),
+                      ],
+                    )
+                  : null,
+              border: InputBorder.none,
+              contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
             ),
           ),
         ),
-        _bottomBar(onBack: () => _goTo(5)),
+      ),
+    );
+  }
+
+  Widget _buildArtistSearchResultsCard(Color accent) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(18),
+      child: BackdropFilter(
+        filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+        child: Container(
+          decoration: BoxDecoration(
+            color: const Color(0xFF121622).withValues(alpha: 0.84),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.11)),
+          ),
+          child: _searchingArtists && _artistSearchResults.isEmpty
+              ? Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: accent),
+                      ),
+                      const SizedBox(width: 12),
+                      Text(
+                        'Searching artists...',
+                        style: _bodyStyle(
+                          size: 13,
+                          color: Colors.white.withValues(alpha: 0.65),
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : _artistSearchResults.isEmpty
+                  ? Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                      child: Text(
+                        'No matching artists found for "${_artistSearchCtrl.text.trim()}"',
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.fade,
+                        style: _bodyStyle(
+                          size: 12.5,
+                          color: Colors.white.withValues(alpha: 0.52),
+                        ),
+                      ),
+                    )
+                  : Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (var i = 0; i < _artistSearchResults.length; i++) ...[
+                          _artistSearchResultRow(
+                            item: _artistSearchResults[i],
+                            accent: accent,
+                          ),
+                          if (i < _artistSearchResults.length - 1)
+                            Divider(
+                              height: 1,
+                              indent: 64,
+                              endIndent: 14,
+                              color: Colors.white.withValues(alpha: 0.07),
+                            ),
+                        ],
+                      ],
+                    ),
+        ),
+      ),
+    );
+  }
+
+  Widget _artistSearchResultRow({
+    required BrowseItem item,
+    required Color accent,
+  }) {
+    final name = item.title.trim();
+    final selected = _containsArtist(name);
+    final subtitle = item.subtitle.trim();
+
+    return SpringTap(
+      pressedScale: 0.98,
+      onTap: () => _toggleArtist(
+        name,
+        thumbUrl: item.thumbnail,
+        fromSearch: true,
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Row(
+          children: [
+            Container(
+              width: 40,
+              height: 40,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: selected
+                    ? accent.withValues(alpha: 0.28)
+                    : Colors.white.withValues(alpha: 0.10),
+                border: Border.all(
+                  color: selected
+                      ? accent.withValues(alpha: 0.70)
+                      : Colors.white.withValues(alpha: 0.14),
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: item.thumbnail.isNotEmpty
+                  ? CachedNetworkImage(
+                      imageUrl: item.thumbnail,
+                      memCacheWidth: 120,
+                      fit: BoxFit.cover,
+                      errorWidget: (_, _, _) => Center(
+                        child: Text(
+                          name.isNotEmpty ? name[0].toUpperCase() : 'A',
+                          style: _bodyStyle(
+                            size: 14,
+                            weight: FontWeight.w800,
+                            color: Colors.white,
+                            height: 1.0,
+                          ),
+                        ),
+                      ),
+                    )
+                  : Center(
+                      child: Text(
+                        name.isNotEmpty ? name[0].toUpperCase() : 'A',
+                        style: _bodyStyle(
+                          size: 14,
+                          weight: FontWeight.w800,
+                          color: Colors.white,
+                          height: 1.0,
+                        ),
+                      ),
+                    ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    name,
+                    maxLines: 1,
+                    softWrap: false,
+                    overflow: TextOverflow.fade,
+                    style: _bodyStyle(
+                      size: 14,
+                      weight: FontWeight.w700,
+                      color: Colors.white,
+                      height: 1.2,
+                    ),
+                  ),
+                  if (subtitle.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.fade,
+                      style: _bodyStyle(
+                        size: 11.5,
+                        color: Colors.white.withValues(alpha: 0.52),
+                        height: 1.2,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              curve: CadenzaCurves.ios,
+              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+              decoration: BoxDecoration(
+                color: selected
+                    ? accent.withValues(alpha: 0.22)
+                    : Colors.white.withValues(alpha: 0.09),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(
+                  color: selected ? accent : Colors.white.withValues(alpha: 0.18),
+                  width: selected ? 1.3 : 1.0,
+                ),
+              ),
+              child: Text(
+                selected ? '✓ Selected' : '+ Follow',
+                style: _bodyStyle(
+                  size: 11.5,
+                  weight: FontWeight.w800,
+                  color: selected ? accent : Colors.white,
+                  height: 1.0,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _artistChip({
+    required String name,
+    required String? thumbUrl,
+    required bool selected,
+    required Color accent,
+    required VoidCallback onTap,
+  }) {
+    return SpringTap(
+      pressedScale: 0.94,
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        curve: CadenzaCurves.ios,
+        padding: const EdgeInsets.fromLTRB(6, 6, 13, 6),
+        decoration: BoxDecoration(
+          color: selected
+              ? accent.withValues(alpha: 0.22)
+              : Colors.white.withValues(alpha: 0.06),
+          borderRadius: BorderRadius.circular(28),
+          border: Border.all(
+            color: selected ? accent : Colors.white.withValues(alpha: 0.11),
+            width: selected ? 1.5 : 1.0,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 28,
+              height: 28,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: selected
+                    ? accent.withValues(alpha: 0.35)
+                    : Colors.white.withValues(alpha: 0.10),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: thumbUrl != null && thumbUrl.isNotEmpty
+                  ? CachedNetworkImage(
+                      imageUrl: thumbUrl,
+                      memCacheWidth: 120,
+                      fit: BoxFit.cover,
+                    )
+                  : Center(
+                      child: Text(
+                        name.isNotEmpty ? name[0].toUpperCase() : 'A',
+                        style: _bodyStyle(
+                          size: 12,
+                          weight: FontWeight.w800,
+                          color: Colors.white.withValues(alpha: 0.85),
+                          height: 1.0,
+                        ),
+                      ),
+                    ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              name,
+              style: _bodyStyle(
+                size: 13,
+                weight: FontWeight.w700,
+                color: Colors.white,
+                height: 1.0,
+              ),
+            ),
+            if (selected) ...[
+              const SizedBox(width: 6),
+              Icon(Icons.check_circle_rounded, size: 15, color: accent),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ===================== STEP 3: MAKE IT YOURS (LIVE PREVIEW) =====================
+
+  Widget _buildCustomizeStep(ThemeSettings theme) {
+    final tCtrl = ref.read(themeSettingsProvider.notifier);
+    final accent = theme.accent;
+
+    return Column(
+      key: const ValueKey('step-customize'),
+      children: [
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(22, 8, 22, 16),
+            children: [
+              Text('Make it yours', style: _displayStyle(size: 29)),
+              const SizedBox(height: 5),
+              Text(
+                'Tap any style below and watch your player transform live.',
+                style: _bodyStyle(size: 13, color: Colors.white.withValues(alpha: 0.60)),
+              ),
+              const SizedBox(height: 14),
+
+              // LIVE INTERACTIVE MINI-PLAYER PREVIEW CARD
+              _buildLivePreviewCard(theme),
+              const SizedBox(height: 18),
+
+              // THEME PRESET
+              _sectionHeader('THEME PRESET'),
+              const SizedBox(height: 8),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final (key, label, swatch, bgSwatch) in _themePresets)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: SpringTap(
+                          pressedScale: 0.94,
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            tCtrl.applyThemePreset(key);
+                            setState(() => _selectedPreset = key);
+                          },
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 200),
+                            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
+                            decoration: BoxDecoration(
+                              color: _selectedPreset == key
+                                  ? swatch.withValues(alpha: 0.20)
+                                  : Colors.white.withValues(alpha: 0.06),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: _selectedPreset == key
+                                    ? swatch
+                                    : Colors.white.withValues(alpha: 0.11),
+                                width: _selectedPreset == key ? 1.5 : 1.0,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 14,
+                                  height: 14,
+                                  decoration: BoxDecoration(
+                                    color: bgSwatch,
+                                    shape: BoxShape.circle,
+                                    border: Border.all(color: swatch, width: 2.2),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Text(
+                                  label,
+                                  style: _bodyStyle(
+                                    size: 12.5,
+                                    weight: FontWeight.w700,
+                                    color: Colors.white,
+                                    height: 1.0,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+
+              // PLAYER STYLE
+              _sectionHeader('PLAYER STYLE'),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  for (var i = 0; i < _playerStyles.length; i++) ...[
+                    Expanded(
+                      child: _segmentedOption(
+                        label: _playerStyles[i].$2,
+                        icon: _playerStyles[i].$3,
+                        selected: theme.playerStyle == _playerStyles[i].$1,
+                        accent: accent,
+                        onTap: () {
+                          HapticFeedback.selectionClick();
+                          tCtrl.setPlayerStyle(_playerStyles[i].$1);
+                        },
+                      ),
+                    ),
+                    if (i < _playerStyles.length - 1) const SizedBox(width: 8),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 16),
+
+              // SEEKBAR STYLE
+              _sectionHeader('SEEKBAR STYLE'),
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.all(4),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.05),
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.09)),
+                ),
+                child: Row(
+                  children: [
+                    for (final (key, label) in _seekbarStyles)
+                      Expanded(
+                        child: SpringTap(
+                          pressedScale: 0.95,
+                          onTap: () {
+                            HapticFeedback.selectionClick();
+                            tCtrl.setSeekbarStyle(key);
+                          },
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 200),
+                            curve: CadenzaCurves.ios,
+                            padding: const EdgeInsets.symmetric(vertical: 10),
+                            decoration: BoxDecoration(
+                              color: theme.seekbarStyle == key
+                                  ? accent
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Center(
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  label,
+                                  style: _bodyStyle(
+                                    size: 12.5,
+                                    weight: FontWeight.w800,
+                                    color: theme.seekbarStyle == key
+                                        ? _contrastFor(accent)
+                                        : Colors.white.withValues(alpha: 0.72),
+                                    height: 1.0,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(22, 8, 22, 8),
+          child: _primaryActionButton(
+            label: 'Continue',
+            icon: Icons.arrow_forward_rounded,
+            accent: accent,
+            onTap: () => _goTo(4),
+          ),
+        ),
       ],
     );
   }
 
-  Widget _profilePreviewCard({
-    required String displayName,
-    required String? handle,
-    required String? avatarUrl,
-    required String? bannerUrl,
-    required String? localAvatarPath,
-    required String? localBannerPath,
-    required Color bannerColor,
+  Widget _segmentedOption({
+    required String label,
+    required IconData icon,
+    required bool selected,
+    required Color accent,
+    required VoidCallback onTap,
   }) {
-    final now = DateTime.now();
-    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    final memberSince = 'Member since ${months[now.month - 1]} ${now.day}, ${now.year}';
-
-    Widget bannerBg;
-    if (localBannerPath != null && File(localBannerPath).existsSync()) {
-      bannerBg = Image.file(File(localBannerPath), fit: BoxFit.cover);
-    } else if (bannerUrl != null && bannerUrl.isNotEmpty) {
-      bannerBg = CachedNetworkImage(imageUrl: bannerUrl, fit: BoxFit.cover);
-    } else {
-      bannerBg = DecoratedBox(
+    return SpringTap(
+      pressedScale: 0.94,
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        curve: CadenzaCurves.ios,
+        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 6),
         decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [bannerColor, bannerColor.withValues(alpha: 0.18)],
+          color: selected ? accent.withValues(alpha: 0.20) : Colors.white.withValues(alpha: 0.05),
+          borderRadius: BorderRadius.circular(13),
+          border: Border.all(
+            color: selected ? accent : Colors.white.withValues(alpha: 0.10),
+            width: selected ? 1.4 : 1.0,
           ),
         ),
-      );
-    }
-
-    Widget avatarContent;
-    if (localAvatarPath != null && File(localAvatarPath).existsSync()) {
-      avatarContent = Image.file(File(localAvatarPath), fit: BoxFit.cover);
-    } else if (avatarUrl != null && avatarUrl.isNotEmpty) {
-      avatarContent = CachedNetworkImage(imageUrl: avatarUrl, fit: BoxFit.cover);
-    } else {
-      avatarContent = Container(
-        color: const Color(0xFF242A38),
-        alignment: Alignment.center,
-        child: Text(
-          displayName.isNotEmpty ? displayName[0].toUpperCase() : 'C',
-          style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: Colors.white),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 17,
+              color: selected ? accent : Colors.white.withValues(alpha: 0.65),
+            ),
+            const SizedBox(height: 5),
+            FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                label,
+                style: _bodyStyle(
+                  size: 11.5,
+                  weight: FontWeight.w700,
+                  color: selected ? Colors.white : Colors.white.withValues(alpha: 0.70),
+                  height: 1.0,
+                ),
+              ),
+            ),
+          ],
         ),
-      );
-    }
+      ),
+    );
+  }
 
-    return Container(
-      width: double.infinity,
+  Widget _buildLivePreviewCard(ThemeSettings theme) {
+    final accent = theme.accent;
+    final isGlass = theme.liquidGlass;
+    final isOled = theme.oledMode;
+    final isWarm = _selectedPreset == 'vinyl';
+    final style = theme.playerStyle;
+
+    final Color cardBg = isOled
+        ? const Color(0xFF050608)
+        : isWarm
+            ? const Color(0xFF1A1410)
+            : isGlass
+                ? Colors.white.withValues(alpha: 0.08)
+                : const Color(0xFF131722);
+
+    final Color borderColor = isGlass
+        ? Colors.white.withValues(alpha: 0.28)
+        : accent.withValues(alpha: isOled ? 0.28 : 0.22);
+
+    final String previewArtist =
+        _pickedArtists.isNotEmpty ? _pickedArtists.first : 'The Weeknd';
+    final String previewTitle = switch (previewArtist) {
+      'Lil Tecca' => '500lbs',
+      'Drake' => 'Passionfruit',
+      'SZA' => 'Snooze',
+      'Central Cee' => 'Sprinter',
+      'ILLIT' => 'Magnetic',
+      'NewJeans' => 'Super Shy',
+      'Cup of Joe' => 'Tingin',
+      'Frank Ocean' => 'Nights',
+      'Billie Eilish' => 'BIRDS OF A FEATHER',
+      'Travis Scott' => 'TELEKINESIS',
+      'Arctic Monkeys' => '505',
+      _ => 'After Hours',
+    };
+    final String? coverUrl = _artistThumbs[previewArtist];
+
+    Widget cardBody = AnimatedContainer(
+      duration: const Duration(milliseconds: 280),
+      curve: CadenzaCurves.ios,
       decoration: BoxDecoration(
-        color: const Color(0xFF131722),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+        color: cardBg,
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: borderColor, width: isGlass ? 1.3 : 1.0),
         boxShadow: [
           BoxShadow(
-            color: Colors.black.withValues(alpha: 0.45),
-            blurRadius: 26,
+            color: accent.withValues(alpha: isOled ? 0.10 : 0.18),
+            blurRadius: 28,
             offset: const Offset(0, 12),
           ),
         ],
       ),
       clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      child: Stack(
         children: [
-          Stack(
-            clipBehavior: Clip.none,
-            children: [
-              SizedBox(height: 82, width: double.infinity, child: bannerBg),
-              Positioned(
-                left: 16,
-                bottom: -24,
-                child: Container(
-                  width: 58,
-                  height: 58,
-                  padding: const EdgeInsets.all(3),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF131722),
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(13),
-                    child: avatarContent,
+          // Full-bleed edge header glow when style == 'edge'
+          if (style == 'edge')
+            Positioned.fill(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      accent.withValues(alpha: 0.34),
+                      cardBg.withValues(alpha: 0.92),
+                      cardBg,
+                    ],
+                    stops: const [0.0, 0.55, 1.0],
                   ),
                 ),
               ),
-            ],
-          ),
+            ),
+
+          // Specular liquid glass top highlight
+          if (isGlass)
+            Positioned(
+              top: 0,
+              left: 0,
+              right: 0,
+              height: 44,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.white.withValues(alpha: 0.16),
+                      Colors.transparent,
+                    ],
+                  ),
+                ),
+              ),
+            ),
+
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 32, 16, 16),
+            padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  displayName,
-                  style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: Colors.white),
+                // Top preview badge + live indicator
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3.5),
+                      decoration: BoxDecoration(
+                        color: accent.withValues(alpha: 0.18),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          PlayingBarsIcon(
+                            playing: _previewPlaying,
+                            color: accent,
+                            size: 10,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            'LIVE PREVIEW',
+                            style: _bodyStyle(
+                              size: 9.5,
+                              weight: FontWeight.w800,
+                              letterSpacing: 1.0,
+                              color: accent,
+                              height: 1.0,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Spacer(),
+                    Text(
+                      '${_playerStyleDisplayName(style)} · ${_seekbarDisplayName(theme.seekbarStyle)}',
+                      maxLines: 1,
+                      softWrap: false,
+                      overflow: TextOverflow.fade,
+                      style: _bodyStyle(
+                        size: 10.5,
+                        weight: FontWeight.w600,
+                        color: Colors.white.withValues(alpha: 0.48),
+                        height: 1.0,
+                      ),
+                    ),
+                  ],
                 ),
-                if (handle != null && handle.isNotEmpty) ...[
-                  const SizedBox(height: 2),
-                  Text(handle, style: TextStyle(fontSize: 12.5, color: Colors.white.withValues(alpha: 0.55))),
-                ],
+                const SizedBox(height: 14),
+
+                // Center track showcase (adapts to Full / Card / Vinyl / Minimal)
+                Row(
+                  children: [
+                    if (style != 'minimal') ...[
+                      _buildPreviewArtwork(
+                        style: style,
+                        accent: accent,
+                        coverUrl: coverUrl,
+                      ),
+                      const SizedBox(width: 14),
+                    ],
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          if (style == 'minimal') ...[
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                              margin: const EdgeInsets.only(bottom: 6),
+                              decoration: BoxDecoration(
+                                border: Border.all(color: Colors.white.withValues(alpha: 0.22)),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Text(
+                                'FLAC · 24-BIT',
+                                style: _bodyStyle(
+                                  size: 9,
+                                  weight: FontWeight.w700,
+                                  letterSpacing: 0.8,
+                                  color: Colors.white.withValues(alpha: 0.72),
+                                  height: 1.0,
+                                ),
+                              ),
+                            ),
+                          ],
+                          Text(
+                            previewTitle,
+                            maxLines: 1,
+                            softWrap: false,
+                            overflow: TextOverflow.fade,
+                            style: _displayStyle(
+                              size: style == 'minimal' ? 21 : 18,
+                              letterSpacing: -0.4,
+                              height: 1.15,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Text(
+                            previewArtist,
+                            maxLines: 1,
+                            softWrap: false,
+                            overflow: TextOverflow.fade,
+                            style: _bodyStyle(
+                              size: 13,
+                              weight: FontWeight.w600,
+                              color: Colors.white.withValues(alpha: 0.62),
+                              height: 1.2,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    SpringTap(
+                      pressedScale: 0.86,
+                      onTap: () => setState(() => _previewLiked = !_previewLiked),
+                      child: Padding(
+                        padding: const EdgeInsets.all(6),
+                        child: AnimatedLikeIcon(
+                          liked: _previewLiked,
+                          accent: accent,
+                          size: 20,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    SpringTap(
+                      pressedScale: 0.88,
+                      onTap: () {
+                        setState(() {
+                          _previewPlaying = !_previewPlaying;
+                          if (_previewPlaying) {
+                            _vinylCtrl.repeat();
+                          } else {
+                            _vinylCtrl.stop();
+                          }
+                        });
+                      },
+                      child: Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          color: accent,
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: accent.withValues(alpha: 0.42),
+                              blurRadius: 14,
+                            ),
+                          ],
+                        ),
+                        child: Center(
+                          child: AnimatedPlayPauseIcon(
+                            playing: _previewPlaying,
+                            size: 22,
+                            color: _contrastFor(accent),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+
+                // Live animated Seekbar Preview (Wavelength / Wavey / Simple)
+                AnimatedBuilder(
+                  animation: _auroraCtrl,
+                  builder: (_, _) => SizedBox(
+                    height: 24,
+                    width: double.infinity,
+                    child: CustomPaint(
+                      painter: _PreviewSeekbarPainter(
+                        style: theme.seekbarStyle,
+                        accent: accent,
+                        phase: _previewPlaying ? _auroraCtrl.value * math.pi * 2 : 0.0,
+                        progress: 0.56,
+                      ),
+                    ),
+                  ),
+                ),
                 const SizedBox(height: 4),
-                Text(
-                  memberSince,
-                  style: TextStyle(fontSize: 11.5, color: Colors.white.withValues(alpha: 0.42)),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      '1:48',
+                      style: _bodyStyle(
+                        size: 10.5,
+                        weight: FontWeight.w600,
+                        color: Colors.white.withValues(alpha: 0.46),
+                        height: 1.0,
+                      ),
+                    ),
+                    Text(
+                      '3:12',
+                      style: _bodyStyle(
+                        size: 10.5,
+                        weight: FontWeight.w600,
+                        color: Colors.white.withValues(alpha: 0.46),
+                        height: 1.0,
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -1645,141 +2239,750 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
         ],
       ),
     );
-  }
 
-  Widget _sectionLabel(String label) => Text(
-        label,
-        style: TextStyle(
-          fontSize: 11,
-          fontWeight: FontWeight.w700,
-          letterSpacing: 0.9,
-          color: Colors.white.withValues(alpha: 0.45),
+    if (isGlass) {
+      cardBody = ClipRRect(
+        borderRadius: BorderRadius.circular(24),
+        child: BackdropFilter(
+          filter: ui.ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+          child: cardBody,
         ),
       );
+    }
 
-  Widget _bottomBar({
-    VoidCallback? onBack,
-    VoidCallback? onSkip,
-    VoidCallback? onContinue,
+    return cardBody;
+  }
+
+  Widget _buildPreviewArtwork({
+    required String style,
+    required Color accent,
+    required String? coverUrl,
   }) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
-      child: Row(
-        children: [
-          if (onBack != null)
-            SpringTap(
-              pressedScale: 0.94,
-              onTap: onBack,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF181C26),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
-                ),
-                child: const Text('Back', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: Colors.white)),
-              ),
+    if (style == 'vinyl') {
+      return RotationTransition(
+        turns: _vinylCtrl,
+        child: Container(
+          width: 64,
+          height: 64,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            gradient: const RadialGradient(
+              colors: [Color(0xFF222530), Color(0xFF0A0B0F), Color(0xFF1A1D26)],
+              stops: [0.35, 0.72, 1.0],
             ),
-          if (onBack != null && onSkip != null) const SizedBox(width: 8),
-          if (onSkip != null)
-            SpringTap(
-              pressedScale: 0.94,
-              onTap: onSkip,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF181C26),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
-                ),
-                child: Text(
-                  'Skip',
-                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: Colors.white.withValues(alpha: 0.78)),
-                ),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.16), width: 1.2),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.55),
+                blurRadius: 14,
               ),
+            ],
+          ),
+          child: Center(
+            child: Container(
+              width: 28,
+              height: 28,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: accent,
+                border: Border.all(color: Colors.black, width: 2.2),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: coverUrl != null && coverUrl.isNotEmpty
+                  ? CachedNetworkImage(imageUrl: coverUrl, fit: BoxFit.cover)
+                  : Center(
+                      child: Container(
+                        width: 6,
+                        height: 6,
+                        decoration: const BoxDecoration(
+                          color: Colors.black,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                    ),
             ),
-          const Spacer(),
-          if (onContinue != null)
-            SpringTap(
-              pressedScale: 0.95,
-              onTap: onContinue,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+          ),
+        ),
+      );
+    }
+
+    final double radius = style == 'edge' ? 16 : 10;
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 220),
+      width: style == 'edge' ? 62 : 56,
+      height: style == 'edge' ? 62 : 56,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(radius),
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [accent, const Color(0xFF1B1F2E)],
+        ),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: style == 'square' ? 0.24 : 0.12),
+          width: style == 'square' ? 1.5 : 1.0,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: coverUrl != null && coverUrl.isNotEmpty
+          ? CachedNetworkImage(imageUrl: coverUrl, fit: BoxFit.cover)
+          : Center(
+              child: CadenzaMark(size: 28, arcColor: Colors.white, barsColor: Colors.white),
+            ),
+    );
+  }
+
+  String _playerStyleDisplayName(String style) => switch (style) {
+        'square' => 'Card',
+        'vinyl' => 'Vinyl',
+        'minimal' => 'Minimal',
+        _ => 'Full',
+      };
+
+  String _seekbarDisplayName(String style) => switch (style) {
+        'wavey' => 'Wavey',
+        'simple' => 'Simple',
+        _ => 'Wavelength',
+      };
+
+  // ===================== STEP 4: AUDIO QUALITY & FINISH =====================
+
+  Widget _buildAudioFinishStep(ThemeSettings theme) {
+    final accent = theme.accent;
+    final acc = ref.watch(accountProvider);
+    final totalTaste = _pickedGenres.length + _pickedArtists.length;
+
+    return Column(
+      key: const ValueKey('step-audio'),
+      children: [
+        Expanded(
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(22, 12, 22, 20),
+            children: [
+              Text('Studio-grade sound', style: _displayStyle(size: 30)),
+              const SizedBox(height: 8),
+              Text(
+                'Choose your default streaming fidelity. You can switch anytime inside Audio Lab.',
+                style: _bodyStyle(size: 13.5, color: Colors.white.withValues(alpha: 0.62)),
+              ),
+              const SizedBox(height: 22),
+
+              _audioQualityCard(
+                keyName: 'Lossless',
+                title: 'Lossless FLAC',
+                subtitle: 'Uncompressed 24-bit studio master with instant stream fallback',
+                badge: 'HI-RES',
+                bitrate: '~1411 kbps',
+                icon: Icons.spatial_audio_off_rounded,
+                badgeColor: const Color(0xFFF5A623),
+                selected: _selectedQuality == 'Lossless',
+                accent: accent,
+              ),
+              const SizedBox(height: 12),
+              _audioQualityCard(
+                keyName: 'High',
+                title: 'High (Opus)',
+                subtitle: 'Transparent, crisp acoustics balanced for everyday listening',
+                badge: 'RECOMMENDED',
+                bitrate: '256 kbps',
+                icon: Icons.graphic_eq_rounded,
+                badgeColor: CadenzaColors.emerald,
+                selected: _selectedQuality == 'High',
+                accent: accent,
+              ),
+              const SizedBox(height: 12),
+              _audioQualityCard(
+                keyName: 'Low',
+                title: 'Data Saver',
+                subtitle: 'Instant playback with minimal mobile data usage',
+                badge: 'LIGHT',
+                bitrate: '96 kbps',
+                icon: Icons.data_saver_on_rounded,
+                badgeColor: CadenzaColors.cyan,
+                selected: _selectedQuality == 'Low',
+                accent: accent,
+              ),
+              const SizedBox(height: 24),
+
+              // Compact Setup Summary Strip
+              Container(
+                padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: Colors.white,
-                  borderRadius: BorderRadius.circular(12),
+                  color: Colors.white.withValues(alpha: 0.05),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.09)),
                 ),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'CONTINUE',
-                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, letterSpacing: 0.5, color: Colors.black),
+                      'READY TO LAUNCH',
+                      style: _bodyStyle(
+                        size: 10,
+                        weight: FontWeight.w800,
+                        letterSpacing: 1.3,
+                        color: Colors.white.withValues(alpha: 0.45),
+                        height: 1.0,
+                      ),
                     ),
-                    SizedBox(width: 6),
-                    Icon(Icons.arrow_forward_rounded, size: 16, color: Colors.black),
+                    const SizedBox(height: 10),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        _summaryChip(
+                          Icons.person_rounded,
+                          acc.isSignedIn
+                              ? (acc.discordDisplayName ?? acc.googleName ?? 'Synced')
+                              : (_nameCtrl.text.trim().isNotEmpty ? _nameCtrl.text.trim() : 'Guest'),
+                        ),
+                        _summaryChip(
+                          Icons.favorite_rounded,
+                          totalTaste > 0 ? '$totalTaste taste picks' : 'Curated mix',
+                        ),
+                        _summaryChip(
+                          Icons.palette_rounded,
+                          '${_playerStyleDisplayName(theme.playerStyle)} · ${_seekbarDisplayName(theme.seekbarStyle)}',
+                        ),
+                      ],
+                    ),
                   ],
                 ),
               ),
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(22, 8, 22, 8),
+          child: _primaryActionButton(
+            label: _finishing ? 'Launching Cadenza…' : 'Enter Cadenza',
+            icon: Icons.play_arrow_rounded,
+            accent: accent,
+            loading: _finishing,
+            onTap: _finish,
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _audioQualityCard({
+    required String keyName,
+    required String title,
+    required String subtitle,
+    required String badge,
+    required String bitrate,
+    required IconData icon,
+    required Color badgeColor,
+    required bool selected,
+    required Color accent,
+  }) {
+    return SpringTap(
+      pressedScale: 0.98,
+      onTap: () => _selectQuality(keyName),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 220),
+        curve: CadenzaCurves.ios,
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          gradient: selected
+              ? LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    accent.withValues(alpha: 0.22),
+                    const Color(0xFF131722).withValues(alpha: 0.92),
+                  ],
+                )
+              : null,
+          color: selected ? null : Colors.white.withValues(alpha: 0.05),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: selected ? accent : Colors.white.withValues(alpha: 0.10),
+            width: selected ? 1.6 : 1.0,
+          ),
+          boxShadow: selected
+              ? [
+                  BoxShadow(
+                    color: accent.withValues(alpha: 0.22),
+                    blurRadius: 18,
+                    offset: const Offset(0, 6),
+                  ),
+                ]
+              : null,
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 46,
+              height: 46,
+              decoration: BoxDecoration(
+                color: selected
+                    ? accent.withValues(alpha: 0.22)
+                    : Colors.white.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Icon(
+                icon,
+                size: 23,
+                color: selected ? accent : Colors.white.withValues(alpha: 0.78),
+              ),
             ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          title,
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.fade,
+                          style: _bodyStyle(
+                            size: 15.5,
+                            weight: FontWeight.w800,
+                            color: Colors.white,
+                            height: 1.15,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                        decoration: BoxDecoration(
+                          color: badgeColor.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: badgeColor.withValues(alpha: 0.40)),
+                        ),
+                        child: Text(
+                          badge,
+                          style: _bodyStyle(
+                            size: 9.5,
+                            weight: FontWeight.w800,
+                            letterSpacing: 0.6,
+                            color: badgeColor,
+                            height: 1.0,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    subtitle,
+                    style: _bodyStyle(
+                      size: 12,
+                      color: Colors.white.withValues(alpha: 0.58),
+                      height: 1.3,
+                    ),
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    bitrate,
+                    style: _bodyStyle(
+                      size: 11,
+                      weight: FontWeight.w700,
+                      color: selected ? accent : Colors.white.withValues(alpha: 0.42),
+                      height: 1.0,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              width: 24,
+              height: 24,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: selected ? accent : Colors.transparent,
+                border: Border.all(
+                  color: selected ? accent : Colors.white.withValues(alpha: 0.25),
+                  width: 1.8,
+                ),
+              ),
+              child: selected
+                  ? Icon(Icons.check_rounded, size: 15, color: _contrastFor(accent))
+                  : null,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _summaryChip(IconData icon, String text) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.07),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 13, color: Colors.white.withValues(alpha: 0.72)),
+          const SizedBox(width: 6),
+          Text(
+            text,
+            style: _bodyStyle(
+              size: 12,
+              weight: FontWeight.w600,
+              color: Colors.white.withValues(alpha: 0.88),
+              height: 1.0,
+            ),
+          ),
         ],
       ),
     );
   }
+
+  // ===================== SHARED UI PRIMITIVES =====================
+
+  Widget _sectionHeader(String text) {
+    return Text(
+      text,
+      style: _bodyStyle(
+        size: 11,
+        weight: FontWeight.w800,
+        letterSpacing: 1.35,
+        color: Colors.white.withValues(alpha: 0.46),
+        height: 1.0,
+      ),
+    );
+  }
+
+  Widget _primaryActionButton({
+    required String label,
+    required IconData icon,
+    required Color accent,
+    required VoidCallback onTap,
+    bool subtle = false,
+    bool loading = false,
+  }) {
+    final fg = subtle ? Colors.white : _contrastFor(accent);
+    return SpringTap(
+      pressedScale: 0.97,
+      onTap: loading ? null : onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 220),
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 20),
+        decoration: BoxDecoration(
+          color: subtle ? Colors.white.withValues(alpha: 0.11) : accent,
+          borderRadius: BorderRadius.circular(16),
+          border: subtle ? Border.all(color: Colors.white.withValues(alpha: 0.18)) : null,
+          boxShadow: subtle
+              ? null
+              : [
+                  BoxShadow(
+                    color: accent.withValues(alpha: 0.36),
+                    blurRadius: 22,
+                    offset: const Offset(0, 8),
+                  ),
+                ],
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (loading) ...[
+              SizedBox(
+                width: 17,
+                height: 17,
+                child: CircularProgressIndicator(strokeWidth: 2.2, color: fg),
+              ),
+              const SizedBox(width: 10),
+            ],
+            Flexible(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  label,
+                  style: _bodyStyle(
+                    size: 15,
+                    weight: FontWeight.w800,
+                    color: fg,
+                    height: 1.0,
+                  ),
+                ),
+              ),
+            ),
+            if (!loading) ...[
+              const SizedBox(width: 8),
+              Icon(icon, size: 18, color: fg),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Color _contrastFor(Color bg) {
+    return bg.computeLuminance() > 0.42 ? Colors.black : Colors.white;
+  }
 }
 
-class _DotGridPainter extends CustomPainter {
+// ===================== CUSTOM PAINTERS =====================
+
+class _AuroraBackdropPainter extends CustomPainter {
+  final double phase;
+  final int step;
+  final Color accent;
+  final bool oled;
+
+  _AuroraBackdropPainter({
+    required this.phase,
+    required this.step,
+    required this.accent,
+    required this.oled,
+  });
+
   @override
   void paint(Canvas canvas, Size size) {
-    final p = Paint()..color = Colors.white.withValues(alpha: 0.035);
-    const step = 22.0;
-    for (var y = 12.0; y < size.height; y += step) {
-      for (var x = 12.0; x < size.width; x += step) {
-        canvas.drawCircle(Offset(x, y), 0.9, p);
+    final rect = Offset.zero & size;
+
+    // Base deep obsidian / OLED canvas
+    canvas.drawRect(
+      rect,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: oled
+              ? const [Color(0xFF020305), Color(0xFF000000)]
+              : const [Color(0xFF0B0E16), Color(0xFF07090F)],
+        ).createShader(rect),
+    );
+
+    final double intensity = oled ? 0.14 : 0.24;
+    final Color secondary = switch (step) {
+      0 => const Color(0xFF38BDF8),
+      1 => const Color(0xFF5865F2),
+      2 => const Color(0xFFEC4899),
+      3 => const Color(0xFFA78BFA),
+      _ => const Color(0xFF34D399),
+    };
+
+    // Orbiting primary accent orb
+    final c1 = Offset(
+      size.width * (0.50 + 0.34 * math.cos(phase + step * 0.7)),
+      size.height * (0.24 + 0.12 * math.sin(phase * 1.2)),
+    );
+    final r1 = size.width * 0.78;
+    canvas.drawCircle(
+      c1,
+      r1,
+      Paint()
+        ..shader = RadialGradient(
+          colors: [accent.withValues(alpha: intensity), Colors.transparent],
+        ).createShader(Rect.fromCircle(center: c1, radius: r1)),
+    );
+
+    // Counter-orbiting secondary cover-color orb
+    final c2 = Offset(
+      size.width * (0.50 - 0.36 * math.sin(phase * 0.85 + step * 0.5)),
+      size.height * (0.76 + 0.11 * math.cos(phase)),
+    );
+    final r2 = size.width * 0.72;
+    canvas.drawCircle(
+      c2,
+      r2,
+      Paint()
+        ..shader = RadialGradient(
+          colors: [secondary.withValues(alpha: intensity * 0.85), Colors.transparent],
+        ).createShader(Rect.fromCircle(center: c2, radius: r2)),
+    );
+
+    // Subtle studio dot texture
+    final dotPaint = Paint()..color = Colors.white.withValues(alpha: oled ? 0.025 : 0.04);
+    const spacing = 28.0;
+    for (double y = 14; y < size.height; y += spacing) {
+      for (double x = 14; x < size.width; x += spacing) {
+        canvas.drawCircle(Offset(x, y), 0.9, dotPaint);
       }
     }
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+  bool shouldRepaint(covariant _AuroraBackdropPainter old) =>
+      old.phase != phase || old.step != step || old.accent != accent || old.oled != oled;
 }
 
-class _OrbitalSplashPainter extends CustomPainter {
-  final double phase;
-  _OrbitalSplashPainter({required this.phase});
+class _WelcomeOrbitalRingPainter extends CustomPainter {
+  final double angle;
+  final double pulse;
+  final Color accent;
+
+  _WelcomeOrbitalRingPainter({
+    required this.angle,
+    required this.pulse,
+    required this.accent,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
-    final c = Offset(size.width * 0.5, size.height * 0.5);
-    final ringPaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.16)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.0;
+    final center = Offset(size.width / 2, size.height / 2);
 
-    // 3 tilted orbital ellipses matching Desktop's splash animation
-    for (var r = 0; r < 3; r++) {
-      canvas.save();
-      canvas.translate(c.dx, c.dy);
-      canvas.rotate(r * 0.95 + phase * (r.isEven ? 0.12 : -0.09));
-      final rx = 86.0 + r * 12.0;
-      final ry = 46.0 + r * 9.0;
-      canvas.drawOval(Rect.fromCenter(center: Offset.zero, width: rx * 2, height: ry * 2), ringPaint);
-
-      final dotAngle = phase * (1.0 + r * 0.25) + r * 2.1;
-      final dx = math.cos(dotAngle) * rx;
-      final dy = math.sin(dotAngle) * ry;
+    // Soft outer rings
+    for (final (radius, alpha) in const [(68.0, 0.14), (92.0, 0.08)]) {
       canvas.drawCircle(
-        Offset(dx, dy),
-        4.2,
+        center,
+        radius + pulse * 3.0,
         Paint()
-          ..color = Colors.white.withValues(alpha: 0.25)
-          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 6),
+          ..color = Colors.white.withValues(alpha: alpha)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.0,
       );
-      canvas.drawCircle(Offset(dx, dy), 2.4, Paint()..color = Colors.white);
-      canvas.restore();
+    }
+
+    // Orbiting accent arc
+    final arcRect = Rect.fromCircle(center: center, radius: 68.0 + pulse * 3.0);
+    canvas.drawArc(
+      arcRect,
+      angle,
+      math.pi * 0.55,
+      false,
+      Paint()
+        ..color = accent.withValues(alpha: 0.72)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.2
+        ..strokeCap = StrokeCap.round,
+    );
+
+    // Orbiting luminous satellite dot
+    final dotOffset = Offset(
+      center.dx + math.cos(angle + math.pi * 0.55) * (68.0 + pulse * 3.0),
+      center.dy + math.sin(angle + math.pi * 0.55) * (68.0 + pulse * 3.0),
+    );
+    canvas.drawCircle(
+      dotOffset,
+      4.2,
+      Paint()..color = accent,
+    );
+    canvas.drawCircle(
+      dotOffset,
+      9.0,
+      Paint()..color = accent.withValues(alpha: 0.28),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _WelcomeOrbitalRingPainter old) =>
+      old.angle != angle || old.pulse != pulse || old.accent != accent;
+}
+
+class _PreviewSeekbarPainter extends CustomPainter {
+  final String style;
+  final Color accent;
+  final double phase;
+  final double progress;
+
+  _PreviewSeekbarPainter({
+    required this.style,
+    required this.accent,
+    required this.phase,
+    required this.progress,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final cy = size.height / 2;
+    final splitX = size.width * progress;
+
+    if (style == 'simple') {
+      final trackPaint = Paint()
+        ..color = Colors.white.withValues(alpha: 0.16)
+        ..strokeWidth = 4.0
+        ..strokeCap = StrokeCap.round;
+      final activePaint = Paint()
+        ..color = accent
+        ..strokeWidth = 4.0
+        ..strokeCap = StrokeCap.round;
+
+      canvas.drawLine(Offset(0, cy), Offset(size.width, cy), trackPaint);
+      canvas.drawLine(Offset(0, cy), Offset(splitX, cy), activePaint);
+      canvas.drawCircle(Offset(splitX, cy), 6.0, Paint()..color = Colors.white);
+      return;
+    }
+
+    if (style == 'wavey') {
+      final activePath = Path();
+      final restPath = Path();
+      const stepPx = 3.0;
+      for (double x = 0; x <= size.width; x += stepPx) {
+        final y = cy + math.sin((x * 0.085) - phase * 3.0) * 4.2;
+        if (x <= splitX) {
+          if (x == 0) {
+            activePath.moveTo(x, y);
+          } else {
+            activePath.lineTo(x, y);
+          }
+        } else {
+          if (restPath.getBounds().isEmpty) {
+            restPath.moveTo(x, y);
+          } else {
+            restPath.lineTo(x, y);
+          }
+        }
+      }
+      canvas.drawPath(
+        restPath,
+        Paint()
+          ..color = Colors.white.withValues(alpha: 0.18)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 3.0
+          ..strokeCap = StrokeCap.round,
+      );
+      canvas.drawPath(
+        activePath,
+        Paint()
+          ..color = accent
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 3.2
+          ..strokeCap = StrokeCap.round,
+      );
+      final thumbY = cy + math.sin((splitX * 0.085) - phase * 3.0) * 4.2;
+      canvas.drawCircle(Offset(splitX, thumbY), 5.5, Paint()..color = Colors.white);
+      return;
+    }
+
+    // Default: 'wavelength' bars
+    const barCount = 34;
+    final slotW = size.width / barCount;
+    final barW = (slotW * 0.54).clamp(2.2, 4.0);
+    for (var i = 0; i < barCount; i++) {
+      final frac = i / barCount;
+      final isPlayed = frac <= progress;
+      final wave = 0.28 +
+          0.72 *
+              ((math.sin(i * 0.75 + (isPlayed ? phase * 4.0 : 0.0)) +
+                          math.cos(i * 1.35)) *
+                      0.25 +
+                  0.5)
+                  .clamp(0.0, 1.0);
+      final h = (4.5 + wave * (size.height - 6.0)).clamp(4.5, size.height);
+      final x = i * slotW + (slotW - barW) * 0.5;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromCenter(center: Offset(x + barW / 2, cy), width: barW, height: h),
+          const Radius.circular(2),
+        ),
+        Paint()
+          ..color = isPlayed
+              ? accent
+              : Colors.white.withValues(alpha: 0.18),
+      );
     }
   }
 
   @override
-  bool shouldRepaint(covariant _OrbitalSplashPainter old) => old.phase != phase;
+  bool shouldRepaint(covariant _PreviewSeekbarPainter old) =>
+      old.style != style ||
+      old.accent != accent ||
+      old.phase != phase ||
+      old.progress != progress;
 }

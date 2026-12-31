@@ -164,6 +164,7 @@ class CadenzaNavPill extends ConsumerWidget {
 }
 
 class CadenzaMiniPlayer extends ConsumerWidget {
+  final GlobalKey? pillKey;
   final SongItem song;
   final bool playing;
   final bool liked;
@@ -175,6 +176,7 @@ class CadenzaMiniPlayer extends ConsumerWidget {
 
   const CadenzaMiniPlayer({
     super.key,
+    this.pillKey,
     required this.song,
     required this.playing,
     required this.liked,
@@ -207,6 +209,7 @@ class CadenzaMiniPlayer extends ConsumerWidget {
           pressedScale: 0.965,
           onTap: onTap,
           child: SizedBox(
+            key: pillKey,
             height: CadenzaMetrics.miniHeight,
             child: GlassSurface(
               borderRadius: 20,
@@ -259,14 +262,14 @@ class CadenzaMiniPlayer extends ConsumerWidget {
                             Text(
                               song.title,
                               maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                              overflow: TextOverflow.fade,
                               style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w700),
                             ),
                             const SizedBox(height: 1),
                             Text(
                               song.artist,
                               maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                              overflow: TextOverflow.fade,
                               style: const TextStyle(color: CadenzaColors.textSecondary, fontSize: 12),
                             ),
                           ],

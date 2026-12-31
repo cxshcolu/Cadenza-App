@@ -43,10 +43,9 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
   @override
   Widget build(BuildContext context) {
     final lib = ref.watch(libraryProvider);
-    final theme = ref.watch(themeSettingsProvider);
-    final accent = theme.accent;
-    final rounding = theme.coverRounding;
-    final playingId = ref.watch(playerProvider).current?.id;
+    final accent = ref.watch(themeSettingsProvider.select((t) => t.accent));
+    final rounding = ref.watch(themeSettingsProvider.select((t) => t.coverRounding));
+    final playingId = ref.watch(playerProvider.select((p) => p.current?.id));
     final ctrl = ref.read(playerProvider.notifier);
     final top = MediaQuery.of(context).padding.top;
 
@@ -334,6 +333,74 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           ),
         ),
       ),
+      // 2b. Smart Auto-Playlist: Most Played
+      if (lib.stats.topTracks.isNotEmpty)
+        _squareCard(
+          rounding: rounding,
+          title: 'Most played',
+          subtitle: '${lib.stats.topTracks.length} top cuts',
+          onTap: () {
+            final topSongs = lib.stats.topTracks
+                .map((e) => SongItem(id: e.id, title: e.title, artist: e.subtitle, thumbnail: e.thumbnail))
+                .toList();
+            Navigator.of(context).push(
+              cadenzaCollectionRoute<void>(
+                (routeAnim) => CollectionScreen(
+                  browseId: 'smart-most-played',
+                  initialTitle: 'Most Played',
+                  initialSubtitle: 'Smart playlist · Updated automatically from your listening stats',
+                  initialThumb: topSongs.first.thumbnail,
+                  preloadedSongs: topSongs,
+                  routeAnimation: routeAnim,
+                ),
+              ),
+            );
+          },
+          art: Container(
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [Color(0xFF7C3AED), Color(0xFF1E1B4B)],
+              ),
+            ),
+            alignment: Alignment.center,
+            child: const Icon(Icons.local_fire_department_rounded, size: 50, color: Colors.white),
+          ),
+        ),
+      // 2c. Smart Auto-Playlist: Recently Added
+      if (lib.likedSongs.isNotEmpty)
+        _squareCard(
+          rounding: rounding,
+          title: 'Recently added',
+          subtitle: 'Latest ${lib.likedSongs.take(25).length} likes',
+          onTap: () {
+            final latest = lib.likedSongs.take(25).toList();
+            Navigator.of(context).push(
+              cadenzaCollectionRoute<void>(
+                (routeAnim) => CollectionScreen(
+                  browseId: 'smart-recently-added',
+                  initialTitle: 'Recently Added',
+                  initialSubtitle: 'Smart playlist · Your latest saved tracks',
+                  initialThumb: latest.first.thumbnail,
+                  preloadedSongs: latest,
+                  routeAnimation: routeAnim,
+                ),
+              ),
+            );
+          },
+          art: Container(
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [Color(0xFF0F766E), Color(0xFF134E4A)],
+              ),
+            ),
+            alignment: Alignment.center,
+            child: const Icon(Icons.auto_awesome_rounded, size: 48, color: Colors.white),
+          ),
+        ),
       // 3. User playlists (with Hero cover flight -> top-middle cover just like Daily Mix!)
       for (final pl in lib.playlists)
         _squareCard(
@@ -365,15 +432,22 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
               fit: StackFit.expand,
               children: [
               if (pl.coverPath != null && pl.coverPath!.isNotEmpty && File(pl.coverPath!).existsSync())
-                Image.file(File(pl.coverPath!), fit: BoxFit.cover)
+                Image.file(File(pl.coverPath!), fit: BoxFit.cover, cacheWidth: 360)
               else if (pl.coverPath != null && pl.coverPath!.startsWith('http'))
-                CachedNetworkImage(imageUrl: pl.coverPath!, fit: BoxFit.cover)
+                CachedNetworkImage(
+                  imageUrl: pl.coverPath!,
+                  fit: BoxFit.cover,
+                  memCacheWidth: 360,
+                  memCacheHeight: 360,
+                )
               else if (pl.songs.isNotEmpty && pl.songs.first.thumbnail.isNotEmpty)
                 ImageFiltered(
                   imageFilter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
                   child: CachedNetworkImage(
                     imageUrl: pl.songs.first.thumbnail,
                     fit: BoxFit.cover,
+                    memCacheWidth: 240,
+                    memCacheHeight: 240,
                     color: Colors.black.withValues(alpha: 0.35),
                     colorBlendMode: BlendMode.darken,
                   ),
@@ -408,7 +482,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                 child: Text(
                   pl.name,
                   maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+                  overflow: TextOverflow.fade,
                   style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: Colors.white),
                 ),
               ),
@@ -444,6 +518,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
 
     return GridView.count(
       crossAxisCount: 2,
+      cacheExtent: 450,
       padding: const EdgeInsets.fromLTRB(CadenzaMetrics.gutter, 2, CadenzaMetrics.gutter, 150),
       mainAxisSpacing: 16,
       crossAxisSpacing: 14,
@@ -459,33 +534,35 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     required Widget art,
     required VoidCallback onTap,
   }) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          AspectRatio(
-            aspectRatio: 1,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(rounding),
-              child: art,
+    return RepaintBoundary(
+      child: GestureDetector(
+        onTap: onTap,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            AspectRatio(
+              aspectRatio: 1,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(rounding),
+                child: art,
+              ),
             ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            title,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: CadenzaColors.text),
-          ),
-          if (subtitle.isNotEmpty)
+            const SizedBox(height: 8),
             Text(
-              subtitle,
+              title,
               maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+              overflow: TextOverflow.fade,
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: CadenzaColors.text),
             ),
-        ],
+            if (subtitle.isNotEmpty)
+              Text(
+                subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.fade,
+                style: const TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -515,7 +592,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                 child: Text(
                   title,
                   maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                  overflow: TextOverflow.fade,
                   style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
                 ),
               ),
@@ -552,6 +629,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     final hasHttpCover = playlist.coverPath != null && playlist.coverPath!.startsWith('http');
 
     return ListView(
+      cacheExtent: 450,
       padding: EdgeInsets.fromLTRB(CadenzaMetrics.gutter, top + 10, CadenzaMetrics.gutter, 150),
       children: [
         Row(
@@ -590,11 +668,21 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
               width: 184,
               height: 184,
               child: hasFileCover
-                  ? Image.file(File(playlist.coverPath!), fit: BoxFit.cover)
+                  ? Image.file(File(playlist.coverPath!), fit: BoxFit.cover, cacheWidth: 460)
                   : hasHttpCover
-                      ? CachedNetworkImage(imageUrl: playlist.coverPath!, fit: BoxFit.cover)
+                      ? CachedNetworkImage(
+                          imageUrl: playlist.coverPath!,
+                          fit: BoxFit.cover,
+                          memCacheWidth: 460,
+                          memCacheHeight: 460,
+                        )
                       : (playlist.songs.isNotEmpty && playlist.songs.first.thumbnail.isNotEmpty)
-                          ? CachedNetworkImage(imageUrl: playlist.songs.first.thumbnail, fit: BoxFit.cover)
+                          ? CachedNetworkImage(
+                              imageUrl: playlist.songs.first.thumbnail,
+                              fit: BoxFit.cover,
+                              memCacheWidth: 460,
+                              memCacheHeight: 460,
+                            )
                           : Container(
                               decoration: const BoxDecoration(
                                 gradient: LinearGradient(
@@ -729,12 +817,17 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                         width: 38,
                         height: 38,
                         child: hit.thumbnail.isNotEmpty
-                            ? CachedNetworkImage(imageUrl: hit.thumbnail, fit: BoxFit.cover)
+                            ? CachedNetworkImage(
+                                imageUrl: hit.thumbnail,
+                                fit: BoxFit.cover,
+                                memCacheWidth: 120,
+                                memCacheHeight: 120,
+                              )
                             : ColoredBox(color: CadenzaColors.surfaceElevated),
                       ),
                     ),
-                    title: Text(hit.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700)),
-                    subtitle: Text(hit.song!.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5, color: CadenzaColors.textSecondary)),
+                    title: Text(hit.title, maxLines: 1, overflow: TextOverflow.fade, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700)),
+                    subtitle: Text(hit.song!.artist, maxLines: 1, overflow: TextOverflow.fade, style: const TextStyle(fontSize: 11.5, color: CadenzaColors.textSecondary)),
                     trailing: IconButton(
                       icon: const Icon(Icons.add_circle_outline_rounded, color: Colors.white),
                       onPressed: () {
@@ -774,7 +867,12 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                     width: 46,
                     height: 46,
                     child: s.thumbnail.isNotEmpty
-                        ? CachedNetworkImage(imageUrl: s.thumbnail, fit: BoxFit.cover)
+                        ? CachedNetworkImage(
+                            imageUrl: s.thumbnail,
+                            fit: BoxFit.cover,
+                            memCacheWidth: 144,
+                            memCacheHeight: 144,
+                          )
                         : Container(
                             color: CadenzaColors.surfaceElevated,
                             alignment: Alignment.center,
@@ -785,13 +883,13 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                 title: Text(
                   s.title,
                   maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                  overflow: TextOverflow.fade,
                   style: TextStyle(fontWeight: FontWeight.w700, color: active ? accent : CadenzaColors.text),
                 ),
                 subtitle: Text(
                   s.artist,
                   maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                  overflow: TextOverflow.fade,
                   style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
                 ),
                 trailing: IconButton(
@@ -810,12 +908,13 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Padding(
-        padding: const EdgeInsets.all(14),
-        child: GlassSurface(
-          borderRadius: 24,
-          isModal: true,
+      builder: (ctx) => RepaintBoundary(
+        child: Padding(
           padding: const EdgeInsets.all(14),
+          child: GlassSurface(
+            borderRadius: 24,
+            isModal: true,
+            padding: const EdgeInsets.all(14),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -862,6 +961,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
               ),
             ],
           ),
+        ),
         ),
       ),
     );
@@ -910,6 +1010,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       return Center(child: Text(emptyText, style: const TextStyle(color: CadenzaColors.textSecondary)));
     }
     return ListView.builder(
+      cacheExtent: 450,
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 150),
       itemCount: songs.length,
       itemBuilder: (_, i) {
@@ -923,7 +1024,12 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
               width: 46,
               height: 46,
               child: s.thumbnail.isNotEmpty
-                  ? CachedNetworkImage(imageUrl: s.thumbnail, fit: BoxFit.cover)
+                  ? CachedNetworkImage(
+                      imageUrl: s.thumbnail,
+                      fit: BoxFit.cover,
+                      memCacheWidth: 144,
+                      memCacheHeight: 144,
+                    )
                   : Container(
                       color: CadenzaColors.surfaceElevated,
                       alignment: Alignment.center,
@@ -934,7 +1040,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           title: Text(
             s.title,
             maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+            overflow: TextOverflow.fade,
             style: TextStyle(fontWeight: FontWeight.w600, color: active ? accent : CadenzaColors.text),
           ),
           subtitle: Row(
@@ -954,7 +1060,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                 child: Text(
                   s.artist,
                   maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                  overflow: TextOverflow.fade,
                   style: const TextStyle(color: CadenzaColors.textSecondary, fontSize: 12.5),
                 ),
               ),
@@ -989,12 +1095,13 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           final canCreate = nameCtrl.text.trim().isNotEmpty;
           final bottomInset = MediaQuery.of(ctx).viewInsets.bottom;
 
-          return Padding(
-            padding: EdgeInsets.fromLTRB(12, 0, 12, bottomInset + 14),
-            child: GlassSurface(
-              borderRadius: 26,
-              forceBlur: true,
-              padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
+          return RepaintBoundary(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(12, 0, 12, bottomInset + 14),
+              child: GlassSurface(
+                borderRadius: 26,
+                isModal: true,
+                padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1051,7 +1158,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                             width: 96,
                             height: 96,
                             child: coverPath != null && File(coverPath!).existsSync()
-                                ? Image.file(File(coverPath!), fit: BoxFit.cover)
+                                ? Image.file(File(coverPath!), fit: BoxFit.cover, cacheWidth: 240)
                                 : Container(
                                     decoration: BoxDecoration(
                                       gradient: LinearGradient(
@@ -1069,7 +1176,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                                     child: Text(
                                       liveTitle,
                                       maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
+                                      overflow: TextOverflow.fade,
                                       style: const TextStyle(
                                         fontSize: 11.5,
                                         fontWeight: FontWeight.w800,
@@ -1087,7 +1194,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                               Text(
                                 liveTitle,
                                 maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
+                                overflow: TextOverflow.fade,
                                 style: const TextStyle(
                                   fontSize: 17,
                                   fontWeight: FontWeight.w800,
@@ -1278,6 +1385,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                   ),
                 ],
               ),
+            ),
             ),
           );
         },

@@ -42,15 +42,24 @@ class GlassSurface extends ConsumerWidget {
         (isModal || forceBlur || liquidCards);
 
     if (allowShader) {
-      // Cap live GPU blur tightly and always use GlassQuality.standard on mobile so sheets & lists stay silky smooth!
+      // Cap live GPU blur tightly (especially on modal sheets) and always use GlassQuality.standard
+      // on mobile so opening 3-dot menus, sheets & lists stay silky 60/120fps with zero GPU stalls!
       final bool allowLiveBlur = blurOn && perfMode == 'quality' && (isModal || forceBlur);
+      final double rawSigma = isModal
+          ? (2.5 + 2.0 * s).clamp(0.0, 4.5)
+          : forceBlur
+              ? (3.0 + 2.5 * s).clamp(0.0, 5.5)
+              : 0.0;
+      final double blurSigma = (allowLiveBlur && rawSigma > 0.5) ? rawSigma : 0.0;
+      final bool ownLayer = blurSigma > 0.5;
+
       final LiquidGlassSettings settings = isModal
           ? LiquidGlassSettings(
-              glassColor: const Color(0xFF0E121D).withValues(alpha: 0.68 + 0.14 * (1.0 - s)),
-              thickness: 16.0 + 10.0 * s,
-              blur: allowLiveBlur ? (4.5 + 3.5 * s) : 0.0,
-              refractiveIndex: 1.24 + 0.10 * s,
-              chromaticAberration: 0.010 + 0.012 * s,
+              glassColor: const Color(0xFF0E121D).withValues(alpha: 0.72 + 0.14 * (1.0 - s)),
+              thickness: 14.0 + 8.0 * s,
+              blur: blurSigma,
+              refractiveIndex: 1.22 + 0.08 * s,
+              chromaticAberration: 0.008 + 0.010 * s,
               lightIntensity: rim ? (0.62 + 0.24 * s) : 0.16,
               fresnelStrength: rim ? (0.88 + 0.24 * s) : 0.20,
               rimLight: rim ? (0.36 + 0.22 * s) : 0.0,
@@ -64,7 +73,7 @@ class GlassSurface extends ConsumerWidget {
               ? LiquidGlassSettings(
                   glassColor: const Color(0xFF0E121D).withValues(alpha: 0.34 + 0.12 * (1.0 - s)),
                   thickness: 14.0 + 8.0 * s,
-                  blur: allowLiveBlur ? (3.0 + 2.5 * s) : 0.0,
+                  blur: blurSigma,
                   refractiveIndex: 1.22 + 0.08 * s,
                   chromaticAberration: 0.008 + 0.010 * s,
                   lightIntensity: rim ? (0.58 + 0.22 * s) : 0.14,
@@ -92,7 +101,6 @@ class GlassSurface extends ConsumerWidget {
                   bodyMode: GlassBodyMode.clear,
                 );
 
-      final ownLayer = allowLiveBlur;
       return RepaintBoundary(
         child: GlassContainer(
           useOwnLayer: ownLayer,
@@ -117,7 +125,7 @@ class GlassSurface extends ConsumerWidget {
                 ? Colors.white.withValues(alpha: 0.07)
                 : CadenzaColors.surface));
 
-    return ClipRRect(
+    final surface = ClipRRect(
       borderRadius: radius,
       child: Container(
         padding: padding,
@@ -141,5 +149,6 @@ class GlassSurface extends ConsumerWidget {
         child: child,
       ),
     );
+    return isModal ? RepaintBoundary(child: surface) : surface;
   }
 }

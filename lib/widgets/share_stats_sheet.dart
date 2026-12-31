@@ -291,7 +291,7 @@ class _ShareStatsSheetState extends ConsumerState<_ShareStatsSheet> {
                                         Text(
                                           label,
                                           maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
+                                          overflow: TextOverflow.fade,
                                           style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
                                         ),
                                       ],
@@ -518,7 +518,7 @@ class _ShareStatsSheetState extends ConsumerState<_ShareStatsSheet> {
                           child: Text(
                             topArtists[i].title,
                             maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                            overflow: TextOverflow.fade,
                             style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: Colors.white),
                           ),
                         ),
@@ -591,13 +591,13 @@ class _ShareStatsSheetState extends ConsumerState<_ShareStatsSheet> {
                               Text(
                                 topTracks[i].title,
                                 maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
+                                overflow: TextOverflow.fade,
                                 style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: Colors.white),
                               ),
                               Text(
                                 topTracks[i].subtitle,
                                 maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
+                                overflow: TextOverflow.fade,
                                 style: const TextStyle(fontSize: 10.5, color: Colors.white60),
                               ),
                             ],
@@ -658,14 +658,14 @@ class _ShareStatsSheetState extends ConsumerState<_ShareStatsSheet> {
           Text(
             label,
             maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+            overflow: TextOverflow.fade,
             style: const TextStyle(fontSize: 8.5, fontWeight: FontWeight.w800, letterSpacing: 0.6, color: Colors.white60),
           ),
           const SizedBox(height: 4),
           Text(
             value,
             maxLines: 1,
-            overflow: TextOverflow.ellipsis,
+            overflow: TextOverflow.fade,
             style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900, color: valColor, letterSpacing: -0.4),
           ),
         ],

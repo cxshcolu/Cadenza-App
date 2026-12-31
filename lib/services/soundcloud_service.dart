@@ -45,14 +45,47 @@ class SoundCloudService {
     return null;
   }
 
-  /// Resolves a matching full-length progressive MP3 stream on SoundCloud for [song].
+  /// Resolves a matching full-length progressive MP3 or HLS stream on SoundCloud for [song].
+  /// Automatically retries with title-only + relaxed fuzzy matching for meme/indie/UGC tracks.
   Future<ResolvedStream?> resolveFallback(SongItem song) async {
     if (!fallbackEnabled) return null;
-    final title = song.title.trim();
-    if (title.isEmpty) return null;
-    final artist = song.artist.trim();
-    final query = artist.isEmpty ? title : '$artist $title';
+    final rawTitle = song.title.trim();
+    if (rawTitle.isEmpty) return null;
+    final cleanTitle = _stripNoiseTags(rawTitle);
+    final cleanArtist = _cleanArtist(song.artist);
 
+    // Build ordered query chain: (query, relaxedTitleOnly)
+    final queries = <(String, bool)>[];
+    final seenQueries = <String>{};
+    void addQuery(String q, bool relaxed) {
+      final trimmed = q.trim();
+      if (trimmed.isEmpty) return;
+      final key = trimmed.toLowerCase();
+      if (seenQueries.add(key)) {
+        queries.add((trimmed, relaxed));
+      }
+    }
+
+    if (cleanArtist.isNotEmpty) {
+      addQuery('$cleanArtist ${cleanTitle.isNotEmpty ? cleanTitle : rawTitle}', false);
+    }
+    if (cleanTitle.isNotEmpty) {
+      addQuery(cleanTitle, true);
+    }
+    addQuery(rawTitle, true);
+
+    for (final (query, relaxed) in queries) {
+      final hit = await _searchAndResolve(query, song, relaxed: relaxed);
+      if (hit != null) return hit;
+    }
+    return null;
+  }
+
+  Future<ResolvedStream?> _searchAndResolve(
+    String query,
+    SongItem song, {
+    required bool relaxed,
+  }) async {
     for (var attempt = 0; attempt < 2; attempt++) {
       final cid = await _ensureClientId(forceRefresh: attempt > 0);
       if (cid == null || cid.isEmpty) return null;
@@ -61,7 +94,7 @@ class SoundCloudService {
         queryParameters: {
           'q': query,
           'client_id': cid,
-          'limit': '10',
+          'limit': '15',
           'offset': '0',
         },
       );
@@ -83,19 +116,23 @@ class SoundCloudService {
       try {
         final body = jsonDecode(resp.body) as Map<String, dynamic>;
         final collection = (body['collection'] as List<dynamic>?) ?? const [];
-        final bestUrl = _pickBestTranscodeUrl(collection, song);
-        if (bestUrl == null) return null;
+        final picked = _pickBestTranscode(collection, song, relaxed: relaxed);
+        if (picked == null) return null;
 
-        final sep = bestUrl.contains('?') ? '&' : '?';
+        final sep = picked.url.contains('?') ? '&' : '?';
         final resolveResp = await _http
-            .get(Uri.parse('$bestUrl${sep}client_id=$cid'), headers: const {'User-Agent': _ua})
+            .get(Uri.parse('${picked.url}${sep}client_id=$cid'), headers: const {'User-Agent': _ua})
             .timeout(const Duration(seconds: 10));
         if (resolveResp.statusCode < 200 || resolveResp.statusCode >= 300) return null;
 
         final resolved = jsonDecode(resolveResp.body) as Map<String, dynamic>;
         final streamUrl = (resolved['url'] ?? '').toString();
         if (streamUrl.isEmpty) return null;
-        return ResolvedStream(url: streamUrl, userAgent: _ua);
+        return ResolvedStream(
+          url: streamUrl,
+          userAgent: _ua,
+          mimeType: picked.isHls ? 'application/vnd.apple.mpegurl' : picked.mimeType,
+        );
       } catch (_) {
         return null;
       }
@@ -103,15 +140,22 @@ class SoundCloudService {
     return null;
   }
 
-  String? _pickBestTranscodeUrl(List<dynamic> items, SongItem song) {
-    final wantTitle = _normalize(song.title);
-    final wantArtist = _normalize(song.artist);
+  ({String url, bool isHls, String mimeType})? _pickBestTranscode(
+    List<dynamic> items,
+    SongItem song, {
+    required bool relaxed,
+  }) {
+    final wantTitleRaw = _normalize(song.title);
+    final wantTitleClean = _normalize(_stripNoiseTags(song.title));
+    final wantTitle = wantTitleClean.isNotEmpty ? wantTitleClean : wantTitleRaw;
+    final wantArtist = _normalize(_cleanArtist(song.artist));
     final wantDur = (song.durationSecs != null && song.durationSecs! > 0)
         ? song.durationSecs!.toDouble()
         : null;
 
+    final minScore = relaxed ? 30 : 40;
     int bestScore = -999;
-    String? bestUrl;
+    ({String url, bool isHls, String mimeType})? best;
 
     for (final raw in items) {
       if (raw is! Map<String, dynamic>) continue;
@@ -120,19 +164,40 @@ class SoundCloudService {
       final transcodings = media['transcodings'];
       if (transcodings is! List) continue;
 
-      String? transcodeUrl;
+      ({String url, bool isHls, String mimeType})? chosen;
+      ({String url, bool isHls, String mimeType})? hlsPreferred;
+      ({String url, bool isHls, String mimeType})? hlsAny;
       for (final tr in transcodings) {
         if (tr is! Map<String, dynamic>) continue;
         final fmt = tr['format'];
         final proto = (fmt is Map<String, dynamic>) ? (fmt['protocol'] ?? '').toString() : '';
+        final mime = (fmt is Map<String, dynamic>) ? (fmt['mime_type'] ?? '').toString() : '';
         final snipped = tr['snipped'] == true;
         final url = (tr['url'] ?? '').toString();
-        if (proto == 'progressive' && !snipped && url.isNotEmpty) {
-          transcodeUrl = url;
+        if (snipped || url.isEmpty) continue;
+        if (proto == 'progressive') {
+          chosen = (
+            url: url,
+            isHls: false,
+            mimeType: mime.isNotEmpty ? mime.split(';').first.trim() : 'audio/mpeg',
+          );
           break;
         }
+        if (proto == 'hls') {
+          final entry = (
+            url: url,
+            isHls: true,
+            mimeType: mime.isNotEmpty ? mime.split(';').first.trim() : 'application/vnd.apple.mpegurl',
+          );
+          if (mime.contains('mp4') || mime.contains('mpeg')) {
+            hlsPreferred ??= entry;
+          } else {
+            hlsAny ??= entry;
+          }
+        }
       }
-      if (transcodeUrl == null) continue;
+      chosen ??= hlsPreferred ?? hlsAny;
+      if (chosen == null) continue;
 
       final candTitle = (raw['title'] ?? '').toString();
       final user = raw['user'];
@@ -150,15 +215,24 @@ class SoundCloudService {
       final combined = '$ca $ct';
 
       var score = 0;
-      if (ct == wantTitle) {
+      if (ct == wantTitle || ct == wantTitleRaw) {
         score += 90;
-      } else if (ct.contains(wantTitle) || (wantTitle.length >= 5 && wantTitle.contains(ct))) {
-        score += 55;
+      } else if (ct.contains(wantTitle) ||
+          (wantTitle.length >= 4 && wantTitle.contains(ct)) ||
+          (wantTitleRaw.isNotEmpty && ct.contains(wantTitleRaw))) {
+        score += 60;
       } else {
         final words = wantTitle.split(' ').where((w) => w.length >= 2).toList();
-        final hits = words.where(combined.contains).length;
-        if (words.isEmpty || hits * 2 < words.length) continue;
-        score += 25;
+        final hits = words.where((w) => ct.contains(w) || combined.contains(w)).length;
+        if (words.isEmpty) continue;
+        final ratio = hits / words.length;
+        if (ratio >= 0.75) {
+          score += 50;
+        } else if (ratio >= 0.50) {
+          score += 35;
+        } else {
+          continue;
+        }
       }
 
       if (wantArtist.isNotEmpty) {
@@ -181,7 +255,7 @@ class SoundCloudService {
         'cover',
         'live',
       ]) {
-        if (ct.contains(bad) && !wantTitle.contains(bad)) {
+        if (ct.contains(bad) && !wantTitleRaw.contains(bad)) {
           score -= 35;
         }
       }
@@ -197,17 +271,38 @@ class SoundCloudService {
         }
       }
 
-      if (score >= 40 && score > bestScore) {
+      if (score >= minScore && score > bestScore) {
         bestScore = score;
-        bestUrl = transcodeUrl;
+        best = chosen;
       }
     }
 
-    return bestUrl;
+    return best;
+  }
+
+  String _stripNoiseTags(String s) {
+    return s
+        .replaceAll(
+          RegExp(
+            r'\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|visualizer|lyric\s*video)?|lyrics?|audio|hd|hq|4k|meme|full\s*version|explicit|clean)[^\)\]]*[\)\]]',
+            caseSensitive: false,
+          ),
+          ' ',
+        )
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+  }
+
+  String _cleanArtist(String s) {
+    return s
+        .replaceAll(RegExp(r'\s*-\s*topic$', caseSensitive: false), '')
+        .replaceAll(RegExp(r'\bvevo$', caseSensitive: false), '')
+        .trim();
   }
 
   String _normalize(String s) {
-    final lower = s.toLowerCase();
+    // Strip apostrophes/smart quotes first so "It's" -> "its" matches "Its"
+    final lower = s.toLowerCase().replaceAll(RegExp(r"['’`]"), '');
     final cleaned = lower.replaceAll(RegExp(r'[^a-z0-9\u00c0-\uffff]+'), ' ').trim();
     return cleaned;
   }

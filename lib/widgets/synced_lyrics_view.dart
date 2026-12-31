@@ -121,6 +121,7 @@ double backingPresence(Duration start, Duration end, Duration pos) {
           words: leadWords,
           agent: line.agent,
           isBackground: line.isBackground,
+          subText: line.subText,
         ),
         LyricLine(
           time: backWords.first.start,
@@ -143,6 +144,7 @@ double backingPresence(Duration start, Duration end, Duration pos) {
       text: leadText,
       agent: line.agent,
       isBackground: line.isBackground,
+      subText: line.subText,
     ),
     LyricLine(
       time: bStart,
@@ -247,6 +249,7 @@ class _MappedWord {
 List<_MappedWord> _mapWordsToText(String fullText, List<LyricWord> spans) {
   final out = <_MappedWord>[];
   var cursor = 0;
+  var prevStartSec = -1.0;
   for (var i = 0; i < spans.length; i++) {
     final w = spans[i];
     final clean = w.text.trim();
@@ -255,7 +258,11 @@ List<_MappedWord> _mapWordsToText(String fullText, List<LyricWord> spans) {
     final startIdx = found >= 0 ? found : cursor.clamp(0, fullText.length);
     final endIdx = (startIdx + clean.length).clamp(startIdx, fullText.length);
     cursor = endIdx;
-    final startSec = w.start.inMilliseconds / 1000.0;
+    var startSec = w.start.inMilliseconds / 1000.0;
+    if (prevStartSec >= 0.0 && startSec < prevStartSec) {
+      startSec = prevStartSec;
+    }
+    prevStartSec = startSec;
     final endSec = math.max(startSec + 0.06, w.end.inMilliseconds / 1000.0);
     final nextStart = i + 1 < spans.length ? spans[i + 1].start.inMilliseconds / 1000.0 : endSec + 1.0;
     out.add(_MappedWord(
@@ -425,7 +432,7 @@ class SmoothKaraokeLine extends StatelessWidget {
         fullText,
         textAlign: textAlign,
         maxLines: maxLines,
-        overflow: maxLines != null ? TextOverflow.ellipsis : null,
+        overflow: maxLines != null ? TextOverflow.fade : null,
         style: baseStyle,
       );
     }
@@ -1119,10 +1126,18 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
             ],
           );
 
-    final roman = romanizeOn ? romanizeIfNonLatin(line.text) : null;
+    // Prefer Apple Music's official embedded translation/sub-line (matching Desktop!),
+    // falling back to local romanization only when no embedded sub-line exists.
+    final embeddedSub = (line.subText != null &&
+            line.subText!.trim().isNotEmpty &&
+            line.subText!.trim().toLowerCase() != line.text.trim().toLowerCase())
+        ? line.subText!.trim()
+        : null;
+    final roman = romanizeOn ? (embeddedSub ?? romanizeIfNonLatin(line.text)) : embeddedSub;
     final cleanTrans = (translatedLine != null &&
             translatedLine.trim().isNotEmpty &&
-            translatedLine.trim().toLowerCase() != line.text.trim().toLowerCase())
+            translatedLine.trim().toLowerCase() != line.text.trim().toLowerCase() &&
+            translatedLine.trim().toLowerCase() != (roman ?? '').toLowerCase())
         ? translatedLine.trim()
         : null;
     final Widget bodyWithRoman = (roman == null && cleanTrans == null)
@@ -1132,13 +1147,15 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
             children: [
               textWidget,
               if (roman != null) ...[
-                const SizedBox(height: 4),
+                const SizedBox(height: 5),
                 Text(
                   roman,
+                  textAlign: align,
                   style: TextStyle(
                     fontSize: (active ? 14.0 : 12.5) * scale,
                     fontWeight: FontWeight.w500,
-                    color: Colors.white.withValues(alpha: active ? 0.72 : 0.42),
+                    height: 1.3,
+                    color: Colors.white.withValues(alpha: active ? 0.74 : 0.44),
                   ),
                 ),
               ],
@@ -1146,10 +1163,12 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
                 const SizedBox(height: 3),
                 Text(
                   cleanTrans,
+                  textAlign: align,
                   style: TextStyle(
                     fontSize: (active ? 14.0 : 12.5) * scale,
                     fontWeight: FontWeight.w500,
-                    color: Colors.white.withValues(alpha: active ? 0.76 : 0.42),
+                    height: 1.3,
+                    color: Colors.white.withValues(alpha: active ? 0.78 : 0.44),
                   ),
                 ),
               ],
@@ -1209,56 +1228,56 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     );
 
     if (blurSigma > 0.25 && !borderOn) {
-      content = RepaintBoundary(
-        child: ImageFiltered(
-          imageFilter: ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
-          child: content,
-        ),
+      content = ImageFiltered(
+        imageFilter: ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
+        child: content,
       );
     }
 
-    return GestureDetector(
+    return RepaintBoundary(
       key: _keys[i],
-      behavior: HitTestBehavior.opaque,
-      onTapDown: widget.song != null ? (_) => setState(() => _holdingIndex = i) : null,
-      onTapUp: (_) {
-        if (_holdingIndex == i) setState(() => _holdingIndex = null);
-      },
-      onTapCancel: () {
-        if (_holdingIndex == i) setState(() => _holdingIndex = null);
-      },
-      onTap: widget.lyrics.synced
-          ? () {
-              _userScrolledAt = DateTime.fromMillisecondsSinceEpoch(0);
-              setState(() {
-                _anchorPos = line.time;
-                _anchorTime = DateTime.now();
-                _smoothPos = line.time;
-              });
-              widget.onSeek(line.time);
-            }
-          : null,
-      onLongPress: widget.song != null
-          ? () async {
-              setState(() {
-                _holdingIndex = null;
-                _longPressedIndex = i;
-              });
-              await showShareLyricsSheet(
-                context,
-                song: widget.song!,
-                lyrics: widget.lyrics,
-                initialLineIndex: i,
-                translatedLines: allTranslatedLines,
-              );
-              if (mounted) {
-                setState(() => _longPressedIndex = null);
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: widget.song != null ? (_) => setState(() => _holdingIndex = i) : null,
+        onTapUp: (_) {
+          if (_holdingIndex == i) setState(() => _holdingIndex = null);
+        },
+        onTapCancel: () {
+          if (_holdingIndex == i) setState(() => _holdingIndex = null);
+        },
+        onTap: widget.lyrics.synced
+            ? () {
+                _userScrolledAt = DateTime.fromMillisecondsSinceEpoch(0);
+                setState(() {
+                  _anchorPos = line.time;
+                  _anchorTime = DateTime.now();
+                  _smoothPos = line.time;
+                });
+                widget.onSeek(line.time);
               }
-            }
-          : null,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: content,
+            : null,
+        onLongPress: widget.song != null
+            ? () async {
+                setState(() {
+                  _holdingIndex = null;
+                  _longPressedIndex = i;
+                });
+                await showShareLyricsSheet(
+                  context,
+                  song: widget.song!,
+                  lyrics: widget.lyrics,
+                  initialLineIndex: i,
+                  translatedLines: allTranslatedLines,
+                );
+                if (mounted) {
+                  setState(() => _longPressedIndex = null);
+                }
+              }
+            : null,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: content,
+        ),
       ),
     );
   }

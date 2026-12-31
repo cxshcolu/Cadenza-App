@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import '../models/song.dart';
@@ -113,6 +114,7 @@ class InnerTubeService {
   String? _visitorData;
   final Map<String, String> _clientVisitorIds = {};
   final Map<String, _CachedStream> _streamCache = {};
+  final Map<String, Future<ResolvedStream?>> _inFlightStreams = {};
   int _lastWorkingClient = 0;
 
   void invalidateStream(String videoId) {
@@ -127,7 +129,7 @@ class InnerTubeService {
             Uri.parse('https://music.youtube.com/sw.js_data'),
             headers: const {'User-Agent': _webUa},
           )
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 5));
       if (resp.statusCode == 200 && resp.body.length > 5) {
         final raw = jsonDecode(resp.body.substring(5));
         if (raw is List && raw.isNotEmpty && raw[0] is List && raw[0].length > 2) {
@@ -695,7 +697,7 @@ class InnerTubeService {
             },
             body: jsonEncode({'context': {'client': c['client']}}),
           )
-          .timeout(const Duration(seconds: 10));
+          .timeout(const Duration(seconds: 5));
       if (resp.statusCode == 200) {
         final j = jsonDecode(resp.body) as Map<String, dynamic>;
         final vd = _dig(j, ['responseContext', 'visitorData']) as String?;
@@ -731,7 +733,7 @@ class InnerTubeService {
       final req = http.Request('GET', Uri.parse(url))
         ..headers['User-Agent'] = ua
         ..headers['Range'] = rangeVal;
-      final streamed = await _http.send(req).timeout(const Duration(seconds: 7));
+      final streamed = await _http.send(req).timeout(const Duration(seconds: 4));
       final code = streamed.statusCode;
       await streamed.stream.drain<void>().catchError((_) {});
       return (code >= 200 && code < 300) || (!sizeKnown && code == 416);
@@ -748,7 +750,24 @@ class InnerTubeService {
       if (cached != null && DateTime.now().isBefore(cached.expiresAt)) {
         return cached.stream;
       }
+      final pending = _inFlightStreams[videoId];
+      if (pending != null) return pending;
     }
+
+    final future = _resolveStreamInternal(videoId, forceRefresh: forceRefresh);
+    if (!forceRefresh) {
+      _inFlightStreams[videoId] = future;
+    }
+    try {
+      return await future;
+    } finally {
+      if (_inFlightStreams[videoId] == future) {
+        _inFlightStreams.remove(videoId);
+      }
+    }
+  }
+
+  Future<ResolvedStream?> _resolveStreamInternal(String videoId, {bool forceRefresh = false}) async {
 
     final clients = <Map<String, dynamic>>[
       {
@@ -863,6 +882,66 @@ class InnerTubeService {
           'gl': 'US',
         },
       },
+      {
+        'key': 'TV_EMBEDDED',
+        'origin': 'https://www.youtube.com',
+        'name': 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+        'version': '2.0',
+        'id': '85',
+        'apiFmt': '1',
+        'ownVisitor': true,
+        'embedUrl': 'https://www.youtube.com/',
+        'ua': 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+        'client': {
+          'clientName': 'TVHTML5_SIMPLY_EMBEDDED_PLAYER',
+          'clientVersion': '2.0',
+          'clientScreen': 'EMBED',
+          'platform': 'TV',
+          'utcOffsetMinutes': 0,
+          'hl': 'en',
+          'gl': 'US',
+        },
+      },
+      {
+        'key': 'ANDROID_TESTSUITE',
+        'origin': 'https://www.youtube.com',
+        'name': 'ANDROID_TESTSUITE',
+        'version': '1.9',
+        'id': '30',
+        'apiFmt': '2',
+        'ownVisitor': true,
+        'ua': 'com.google.android.youtube/1.9 (Linux; U; Android 11) gzip',
+        'client': {
+          'clientName': 'ANDROID_TESTSUITE',
+          'clientVersion': '1.9',
+          'osName': 'Android',
+          'osVersion': '11',
+          'androidSdkVersion': 30,
+          'clientScreen': 'WATCH',
+          'platform': 'MOBILE',
+          'utcOffsetMinutes': 0,
+          'hl': 'en',
+          'gl': 'US',
+        },
+      },
+      {
+        'key': 'WEB_EMBEDDED_PLAYER',
+        'origin': 'https://www.youtube.com',
+        'name': 'WEB_EMBEDDED_PLAYER',
+        'version': '1.20260707.01.00',
+        'id': '56',
+        'apiFmt': '1',
+        'ownVisitor': false,
+        'embedUrl': 'https://www.youtube.com/',
+        'ua': _webUa,
+        'client': {
+          'clientName': 'WEB_EMBEDDED_PLAYER',
+          'clientVersion': '1.20260707.01.00',
+          'clientScreen': 'EMBED',
+          'hl': 'en',
+          'gl': 'US',
+        },
+      },
     ];
 
     final startIdx = forceRefresh
@@ -870,13 +949,19 @@ class InnerTubeService {
         : _lastWorkingClient.clamp(0, clients.length - 1);
 
     final now = DateTime.now();
+    final anyHealthy = clients.any((c) {
+      final k = (c['key'] ?? c['name']) as String;
+      final cd = _clientCooldownUntil[k];
+      return cd == null || !now.isBefore(cd);
+    });
+
     for (var off = 0; off < clients.length; off++) {
       final idx = (startIdx + off) % clients.length;
       final c = clients[idx];
       final clientKey = (c['key'] ?? c['name']) as String;
-      // Skip clients currently in rate-limit / 403 cooldown (unless we're on the last fallback pass)
+      // Skip clients currently in rate-limit / 403 cooldown only when other healthy clients remain
       final cd = _clientCooldownUntil[clientKey];
-      if (!forceRefresh && cd != null && now.isBefore(cd)) continue;
+      if (!forceRefresh && anyHealthy && cd != null && now.isBefore(cd)) continue;
       try {
         if (forceRefresh && c['ownVisitor'] == true) {
           _clientVisitorIds.remove(clientKey);
@@ -885,6 +970,7 @@ class InnerTubeService {
         final clientCtx = Map<String, dynamic>.from(c['client'] as Map<String, dynamic>);
         if (visitor != null) clientCtx['visitorData'] = visitor;
         final ua = c['ua'] as String;
+        final embedUrl = c['embedUrl'] as String?;
 
         final resp = await _http
             .post(
@@ -903,10 +989,13 @@ class InnerTubeService {
                 'cpn': _newCpn(),
                 'contentCheckOk': true,
                 'racyCheckOk': true,
-                'context': {'client': clientCtx},
+                'context': {
+                  'client': clientCtx,
+                  if (embedUrl != null) 'thirdParty': {'embedUrl': embedUrl},
+                },
               }),
             )
-            .timeout(const Duration(seconds: 12));
+            .timeout(const Duration(seconds: 6));
         if (resp.statusCode == 429 || resp.statusCode == 403) {
           _clientCooldownUntil[clientKey] = now.add(const Duration(minutes: 5));
           if (c['ownVisitor'] == true) _clientVisitorIds.remove(clientKey);
@@ -916,7 +1005,8 @@ class InnerTubeService {
         final json = jsonDecode(resp.body) as Map<String, dynamic>;
         final playStatus = (_dig(json, ['playabilityStatus', 'status']) ?? '').toString();
         if (playStatus != 'OK') {
-          if (playStatus == 'LOGIN_REQUIRED') {
+          final reason = (_dig(json, ['playabilityStatus', 'reason']) ?? '').toString().toLowerCase();
+          if (reason.contains('not a bot') || reason.contains('too many')) {
             _clientCooldownUntil[clientKey] = now.add(const Duration(minutes: 5));
           }
           if (c['ownVisitor'] == true) {
@@ -927,43 +1017,66 @@ class InnerTubeService {
           continue;
         }
 
-        final adaptive = _dig(json, ['streamingData', 'adaptiveFormats']);
-        if (adaptive is! List) continue;
+        final streamingData = json['streamingData'] as Map<String, dynamic>?;
+        if (streamingData == null) continue;
+        final adaptive = streamingData['adaptiveFormats'];
+        final muxedFormats = streamingData['formats'];
 
         String? bestUrl;
         String? bestMime;
         int? bestLen;
         int bestScore = -1;
+        bool isMuxed = false;
         final quality = InnerTubeService.preferredQuality;
-        for (final f in adaptive) {
-          if (f is! Map<String, dynamic>) continue;
-          final rawMime = (f['mimeType'] ?? '').toString();
-          final url = f['url'] as String?;
-          if (url == null || url.isEmpty || !rawMime.startsWith('audio/')) continue;
-          final cleanMime = rawMime.split(';').first.trim();
-          final br = (f['bitrate'] as num?)?.toInt() ?? 0;
-          final cl = int.tryParse((f['contentLength'] ?? '').toString());
-          // Strongly prefer audio/mp4 (AAC) for rock-solid ExoPlayer & AVPlayer hardware decoding
-          final mp4Bonus = cleanMime == 'audio/mp4' ? 200000 : 0;
-          final int score;
-          if (quality == 'Low') {
-            score = 500000 - (br - 72000).abs() + mp4Bonus;
-          } else if (quality == 'High') {
-            score = br + mp4Bonus;
-          } else {
-            score = br.clamp(0, 165000) + mp4Bonus;
-          }
-          if (score > bestScore) {
-            bestScore = score;
-            bestUrl = url;
-            bestMime = cleanMime;
-            bestLen = cl;
+
+        void considerFormats(dynamic list, {required bool allowMuxedVideo}) {
+          if (list is! List) return;
+          for (final f in list) {
+            if (f is! Map<String, dynamic>) continue;
+            final rawMime = (f['mimeType'] ?? '').toString();
+            final url = f['url'] as String?;
+            if (url == null || url.isEmpty) continue;
+            final isAudio = rawMime.startsWith('audio/');
+            final isMuxedMp4 = allowMuxedVideo && rawMime.startsWith('video/mp4');
+            if (!isAudio && !isMuxedMp4) continue;
+            final cleanMime = rawMime.split(';').first.trim();
+            final br = (f['bitrate'] as num?)?.toInt() ?? 0;
+            final cl = int.tryParse((f['contentLength'] ?? '').toString());
+            // Strongly prefer audio/mp4 (AAC) > audio/webm (Opus) > muxed video/mp4 fallback
+            final formatBonus = cleanMime == 'audio/mp4'
+                ? 200000
+                : (isAudio ? 100000 : 0);
+            final int score;
+            if (quality == 'Low') {
+              score = 500000 - (br - 72000).abs() + formatBonus;
+            } else if (quality == 'High') {
+              score = br + formatBonus;
+            } else {
+              score = br.clamp(0, 165000) + formatBonus;
+            }
+            if (score > bestScore) {
+              bestScore = score;
+              bestUrl = url;
+              bestMime = isMuxedMp4 ? 'audio/mp4' : cleanMime;
+              bestLen = cl;
+              isMuxed = isMuxedMp4;
+            }
           }
         }
+
+        // 1. Prefer audio-only adaptiveFormats (audio/mp4, audio/webm)
+        considerFormats(adaptive, allowMuxedVideo: false);
+        // 2. Fallback to muxed formats (video/mp4 with audio) for rare meme/UGC uploads lacking adaptive audio
+        if (bestUrl == null) {
+          considerFormats(muxedFormats, allowMuxedVideo: true);
+        }
+
         if (bestUrl != null) {
-          final needsFullProbe = c['name'] != 'VISIONOS';
+          final isIosClient = c['name'] == 'IOS' || c['name'] == 'IOS_MUSIC';
+          final needsFullProbe = isIosClient ||
+              (!isMuxed && c['name'] != 'VISIONOS' && bestLen != null && bestLen! > 1024);
           final ok = await _verifyStreamPlayable(
-            bestUrl,
+            bestUrl!,
             ua,
             bestLen,
             probeEnd: needsFullProbe,
@@ -974,7 +1087,7 @@ class InnerTubeService {
           }
           _lastWorkingClient = idx;
           final resolved = ResolvedStream(
-            url: bestUrl,
+            url: bestUrl!,
             userAgent: ua,
             mimeType: bestMime,
             contentLength: bestLen,
@@ -985,6 +1098,24 @@ class InnerTubeService {
           );
           return resolved;
         }
+
+        // 3. Last-resort HLS manifest fallback (e.g. IOS/VISIONOS when direct adaptive URLs are absent)
+        final hlsUrl = streamingData['hlsManifestUrl'] as String?;
+        if (hlsUrl != null && hlsUrl.isNotEmpty) {
+          _lastWorkingClient = idx;
+          final resolved = ResolvedStream(
+            url: hlsUrl,
+            userAgent: ua,
+            mimeType: 'application/vnd.apple.mpegurl',
+          );
+          _streamCache[videoId] = _CachedStream(
+            resolved,
+            DateTime.now().add(const Duration(hours: 3)),
+          );
+          return resolved;
+        }
+      } on TimeoutException {
+        _clientCooldownUntil[clientKey] = now.add(const Duration(seconds: 90));
       } catch (_) {}
     }
     return null;

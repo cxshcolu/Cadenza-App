@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:ui';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:liquid_glass_widgets/liquid_glass_widgets.dart';
 import '../models/song.dart';
 import '../providers/library_provider.dart';
 import '../providers/music_provider.dart';
@@ -48,21 +50,112 @@ class CollectionScreen extends ConsumerStatefulWidget {
 }
 
 class _CollectionScreenState extends ConsumerState<CollectionScreen> {
+  static const _displayFont = 'Outfit';
+  static const _bodyFont = 'PlusJakartaSans';
+
   late bool _addingSongs;
+  bool _searchExpanded = false;
+  final ScrollController _scrollCtrl = ScrollController();
   final TextEditingController _addQueryCtrl = TextEditingController();
+  final TextEditingController _filterCtrl = TextEditingController();
+  final FocusNode _filterFocus = FocusNode();
+  String _sortMode = 'default'; // 'default' | 'title' | 'artist' | 'duration'
   List<SongItem> _ytHits = const [];
   bool _searchingYt = false;
+
+  final ValueNotifier<double> _headerCollapseT = ValueNotifier<double>(0.0);
+  String? _extractedCoverKey;
+  Color? _coverWashColor;
+  bool _routeSettled = false;
+  bool _routeListenerAttached = false;
+  Timer? _settleFallbackTimer;
 
   @override
   void initState() {
     super.initState();
     _addingSongs = widget.openAddInitially;
+    _scrollCtrl.addListener(_onScroll);
+    if (widget.browseId.startsWith('daily-mix-')) {
+      final num = int.tryParse(widget.browseId.replaceFirst('daily-mix-', '')) ?? 1;
+      _coverWashColor = CadenzaDailyMixCover.colorForNumber(num);
+    }
+    _settleFallbackTimer = Timer(const Duration(milliseconds: 280), _markRouteSettled);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_routeListenerAttached) return;
+    _routeListenerAttached = true;
+    final anim = widget.routeAnimation ?? ModalRoute.of(context)?.animation;
+    if (anim == null || anim.status == AnimationStatus.completed) {
+      _markRouteSettled();
+    } else {
+      void onStatus(AnimationStatus status) {
+        if (status == AnimationStatus.completed) {
+          anim.removeStatusListener(onStatus);
+          _markRouteSettled();
+        }
+      }
+      anim.addStatusListener(onStatus);
+    }
+  }
+
+  void _markRouteSettled() {
+    if (_routeSettled || !mounted) return;
+    _settleFallbackTimer?.cancel();
+    setState(() => _routeSettled = true);
+  }
+
+  void _onScroll() {
+    if (!_scrollCtrl.hasClients) return;
+    final t = ((_scrollCtrl.offset - 210.0) / 70.0).clamp(0.0, 1.0);
+    if ((t - _headerCollapseT.value).abs() > 0.015) {
+      _headerCollapseT.value = t;
+    }
   }
 
   @override
   void dispose() {
+    _settleFallbackTimer?.cancel();
+    _scrollCtrl.removeListener(_onScroll);
+    _scrollCtrl.dispose();
+    _headerCollapseT.dispose();
     _addQueryCtrl.dispose();
+    _filterCtrl.dispose();
+    _filterFocus.dispose();
     super.dispose();
+  }
+
+  void _scheduleCoverColorExtract(String cover) {
+    if (!_routeSettled) return;
+    if (widget.browseId.startsWith('daily-mix-')) return;
+    if (cover.isEmpty || cover == _extractedCoverKey) return;
+    _extractedCoverKey = cover;
+    Future.microtask(() async {
+      try {
+        final ImageProvider provider;
+        if (cover.startsWith('http')) {
+          provider = ResizeImage(CachedNetworkImageProvider(cover), width: 96);
+        } else if (File(cover).existsSync()) {
+          provider = ResizeImage(FileImage(File(cover)), width: 96);
+        } else {
+          return;
+        }
+        final scheme = await ColorScheme.fromImageProvider(
+          provider: provider,
+          brightness: Brightness.dark,
+        );
+        final hsl = HSLColor.fromColor(scheme.primary);
+        final wash = hsl
+            .withSaturation(hsl.saturation.clamp(0.35, 0.78))
+            .withLightness(hsl.lightness.clamp(0.38, 0.56))
+            .toColor();
+        if (mounted && _extractedCoverKey == cover) {
+          setState(() => _coverWashColor = wash);
+        }
+      } catch (_) {}
+    });
   }
 
   Future<void> _searchYtToAdd(String q) async {
@@ -82,6 +175,43 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
       }
     } catch (_) {
       if (mounted) setState(() => _searchingYt = false);
+    }
+  }
+
+  String _formatTrackSummary(List<SongItem> songs) {
+    final count = songs.length;
+    final trackLabel = '$count ${count == 1 ? 'track' : 'tracks'}';
+    final totalSecs = songs.fold<int>(0, (sum, s) => sum + (s.durationSecs ?? 0));
+    if (totalSecs <= 0) return trackLabel;
+    final totalMins = (totalSecs / 60).round();
+    final hours = totalMins ~/ 60;
+    final mins = totalMins % 60;
+    if (hours > 0) {
+      return mins > 0 ? '$trackLabel · ${hours}h ${mins}m' : '$trackLabel · ${hours}h';
+    }
+    return '$trackLabel · ${mins > 0 ? mins : 1}m';
+  }
+
+  Future<void> _shareCollection(CollectionData col, UserPlaylist? livePlaylist) async {
+    final String shareText;
+    if (livePlaylist != null) {
+      final trackLines = col.songs
+          .take(12)
+          .map((s) => '• ${s.title} — ${s.artist}')
+          .join('\n');
+      final more = col.songs.length > 12 ? '\n…and ${col.songs.length - 12} more' : '';
+      shareText = '${col.title} (${_formatTrackSummary(col.songs)})\n$trackLines$more';
+    } else if (widget.browseId.startsWith('VL') || widget.browseId.startsWith('PL') || widget.browseId.startsWith('RD')) {
+      final listId = widget.browseId.startsWith('VL') ? widget.browseId.substring(2) : widget.browseId;
+      shareText = 'https://music.youtube.com/playlist?list=$listId';
+    } else if (widget.browseId.startsWith('MPRE') || widget.browseId.startsWith('OLAK')) {
+      shareText = 'https://music.youtube.com/browse/${widget.browseId}';
+    } else {
+      shareText = '${col.title} — ${_formatTrackSummary(col.songs)}';
+    }
+    await Clipboard.setData(ClipboardData(text: shareText));
+    if (mounted) {
+      ref.read(toastProvider.notifier).show('Copied link to clipboard');
     }
   }
 
@@ -107,7 +237,7 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
         title: livePlaylist.name,
         subtitle: (livePlaylist.description != null && livePlaylist.description!.trim().isNotEmpty)
             ? livePlaylist.description!.trim()
-            : '${livePlaylist.songs.length} ${livePlaylist.songs.length == 1 ? 'song' : 'songs'} in your library',
+            : '',
         thumbnail: (livePlaylist.coverPath != null && livePlaylist.coverPath!.isNotEmpty)
             ? livePlaylist.coverPath!
             : (livePlaylist.songs.isNotEmpty ? livePlaylist.songs.first.thumbnail : widget.initialThumb),
@@ -137,143 +267,150 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
     );
     final headerAnim = CurvedAnimation(
       parent: anim,
-      curve: const Interval(0.26, 0.82, curve: CadenzaCurves.ios),
+      curve: const Interval(0.24, 0.80, curve: CadenzaCurves.ios),
     );
     final listAnim = CurvedAnimation(
       parent: anim,
-      curve: const Interval(0.40, 1.0, curve: CadenzaCurves.ios),
+      curve: const Interval(0.38, 1.0, curve: CadenzaCurves.ios),
     );
 
     final effectiveHeroTag = widget.heroTag ?? 'collection-art-${widget.browseId}';
-    final backdropThumb = (livePlaylist?.coverPath != null && livePlaylist!.coverPath!.startsWith('http'))
-        ? livePlaylist.coverPath!
-        : (livePlaylist != null && livePlaylist.songs.isNotEmpty && livePlaylist.songs.first.thumbnail.isNotEmpty)
-            ? livePlaylist.songs.first.thumbnail
-            : widget.initialThumb;
+    final resolvedCover = asyncData.maybeWhen(
+      data: (col) => col.thumbnail.isNotEmpty ? col.thumbnail : widget.initialThumb,
+      orElse: () => (livePlaylist?.coverPath != null && livePlaylist!.coverPath!.isNotEmpty)
+          ? livePlaylist.coverPath!
+          : (livePlaylist != null && livePlaylist.songs.isNotEmpty && livePlaylist.songs.first.thumbnail.isNotEmpty)
+              ? livePlaylist.songs.first.thumbnail
+              : widget.initialThumb,
+    );
+    _scheduleCoverColorExtract(resolvedCover);
 
-    final useLiquid = ref.watch(themeSettingsProvider.select((t) => t.liquidGlass));
-    final liquidS = ref.watch(themeSettingsProvider.select((t) => t.liquidStrength)).clamp(0.2, 1.0);
     final blurOn = ref.watch(themeSettingsProvider.select((t) => t.blurEnabled));
+    final oledMode = ref.watch(themeSettingsProvider.select((t) => t.oledMode));
+    final baseBg = oledMode ? Colors.black : CadenzaColors.bg;
+    final washColor = _coverWashColor ?? accent;
 
-    final Widget artworkAura = backdropThumb.isNotEmpty && backdropThumb.startsWith('http')
-        ? Align(
-            alignment: Alignment.topCenter,
-            child: SizedBox(
-              height: 360,
-              width: double.infinity,
-              child: ShaderMask(
-                shaderCallback: (rect) => const LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [Color(0x44FFFFFF), Colors.transparent],
-                ).createShader(rect),
-                blendMode: BlendMode.dstIn,
-                child: CachedNetworkImage(
-                  imageUrl: backdropThumb,
-                  fit: BoxFit.cover,
-                  memCacheWidth: 160,
-                ),
-              ),
-            ),
-          )
-        : const SizedBox.expand();
+    final Widget backdropLayer = _buildAtmosphericBackdrop(
+      cover: resolvedCover,
+      washColor: washColor,
+      baseBg: baseBg,
+      blurOn: blurOn,
+    );
 
     return Scaffold(
       backgroundColor: Colors.transparent,
       body: Stack(
         fit: StackFit.expand,
         children: [
-          FadeTransition(
-            opacity: bgAnim,
-            child: useLiquid
-                ? GlassContainer(
-                    useOwnLayer: true,
-                    quality: blurOn ? GlassQuality.premium : GlassQuality.standard,
-                    shape: const LiquidRoundedSuperellipse(borderRadius: 0),
-                    settings: LiquidGlassSettings(
-                      glassColor: const Color(0xFF0C0F18).withValues(alpha: 0.34 + 0.14 * (1.0 - liquidS)),
-                      thickness: 14.0 + 8.0 * liquidS,
-                      blur: blurOn ? (12.0 + 8.0 * liquidS) : 0.0,
-                      refractiveIndex: 1.18 + 0.08 * liquidS,
-                      chromaticAberration: 0.008,
-                      lightIntensity: 0.25,
-                      fresnelStrength: 0.30,
-                      rimLight: 0.0,
-                      saturation: 1.25 + 0.15 * liquidS,
-                      glowIntensity: 0.20,
-                      bodyMode: GlassBodyMode.clear,
-                    ),
-                    child: artworkAura,
-                  )
-                : DecoratedBox(
-                    decoration: const BoxDecoration(color: CadenzaColors.bg),
-                    child: artworkAura,
-                  ),
+          RepaintBoundary(
+            child: FadeTransition(
+              opacity: bgAnim,
+              child: DecoratedBox(
+                decoration: BoxDecoration(color: baseBg),
+                child: backdropLayer,
+              ),
+            ),
           ),
 
           asyncData.when(
-            loading: () => _loadingView(context, accent, effectiveHeroTag, headerAnim),
-            error: (e, _) => _errorView(context, e.toString(), accent),
+            loading: () => _loadingView(context, accent, effectiveHeroTag, headerAnim, blurOn),
+            error: (e, _) => _errorView(context, e.toString(), accent, blurOn),
             data: (col) {
               final cover = col.thumbnail.isNotEmpty ? col.thumbnail : widget.initialThumb;
               final downloadedCount = col.songs.where((s) => downloadedIds.contains(s.id)).length;
               final allDownloaded = col.songs.isNotEmpty && downloadedCount == col.songs.length;
               final isPlaylistDownloading = col.songs.any((s) => downloadingIds.contains(s.id));
-              final dlProgress = col.songs.isNotEmpty ? (downloadedCount / col.songs.length).clamp(0.0, 1.0) : 0.0;
+              final dlProgress = col.songs.isNotEmpty
+                  ? (downloadedCount / col.songs.length).clamp(0.0, 1.0)
+                  : 0.0;
+
+              final eyebrow = widget.browseId.startsWith('daily-mix-')
+                  ? 'DAILY MIX'
+                  : isOwnPlaylist
+                      ? 'PLAYLIST'
+                      : widget.browseId.startsWith('MPRE')
+                          ? 'ALBUM'
+                          : 'COLLECTION';
 
               return CustomScrollView(
+                controller: _scrollCtrl,
+                cacheExtent: 600,
                 physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
                 slivers: [
                   SliverAppBar(
                     backgroundColor: Colors.transparent,
+                    surfaceTintColor: Colors.transparent,
                     elevation: 0,
                     pinned: true,
+                    centerTitle: true,
+                    toolbarHeight: 58,
+                    leadingWidth: 64,
+                    flexibleSpace: ValueListenableBuilder<double>(
+                      valueListenable: _headerCollapseT,
+                      builder: (_, t, _) => t > 0.02
+                          ? ColoredBox(color: baseBg.withValues(alpha: 0.82 * t))
+                          : const SizedBox.shrink(),
+                    ),
                     leading: FadeTransition(
                       opacity: headerAnim,
-                      child: Padding(
-                        padding: const EdgeInsets.only(left: 8),
-                        child: SpringTap(
-                          pressedScale: 0.90,
-                          onTap: () => Navigator.of(context).pop(),
-                          child: Container(
-                            margin: const EdgeInsets.all(6),
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.12),
-                              shape: BoxShape.circle,
-                              border: Border.all(color: Colors.white.withValues(alpha: 0.18)),
-                            ),
-                            child: const Icon(Icons.arrow_back_ios_new_rounded, size: 17, color: Colors.white),
-                          ),
+                      child: Center(
+                        child: _FrostedCircleButton(
+                          icon: Icons.arrow_back_ios_new_rounded,
+                          iconSize: 17,
+                          blurOn: _routeSettled && blurOn,
+                          onTap: () => Navigator.of(context).maybePop(),
+                        ),
+                      ),
+                    ),
+                    title: ValueListenableBuilder<double>(
+                      valueListenable: _headerCollapseT,
+                      builder: (_, t, child) => Opacity(opacity: t, child: child),
+                      child: Text(
+                        col.title,
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.fade,
+                        style: const TextStyle(
+                          fontFamily: _displayFont,
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w800,
+                          color: CadenzaColors.text,
+                          letterSpacing: -0.2,
                         ),
                       ),
                     ),
                     actions: [
-                      if (livePlaylist != null)
-                        FadeTransition(
-                          opacity: headerAnim,
-                          child: Padding(
-                            padding: const EdgeInsets.only(right: 12),
-                            child: SpringTap(
-                              pressedScale: 0.90,
-                              onTap: () => _openPlaylistMenu(context, livePlaylist, libCtrl),
-                              child: Container(
-                                width: 40,
-                                height: 40,
-                                decoration: BoxDecoration(
-                                  color: Colors.white.withValues(alpha: 0.12),
-                                  shape: BoxShape.circle,
-                                  border: Border.all(color: Colors.white.withValues(alpha: 0.18)),
-                                ),
-                                child: const Icon(Icons.more_horiz_rounded, size: 20, color: Colors.white),
+                      FadeTransition(
+                        opacity: headerAnim,
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 12),
+                          child: Center(
+                            child: _FrostedCircleButton(
+                              icon: Icons.more_horiz_rounded,
+                              iconSize: 20,
+                              blurOn: _routeSettled && blurOn,
+                              onTap: () => _openCollectionMenu(
+                                context,
+                                col: col,
+                                cover: cover,
+                                livePlaylist: livePlaylist,
+                                isOwnPlaylist: isOwnPlaylist,
+                                isSavedToLibrary: isSavedToLibrary,
+                                allDownloaded: allDownloaded,
+                                isPlaylistDownloading: isPlaylistDownloading,
+                                libCtrl: libCtrl,
+                                accent: accent,
                               ),
                             ),
                           ),
                         ),
+                      ),
                     ],
                   ),
+
                   SliverToBoxAdapter(
                     child: Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 6, 24, 20),
+                      padding: const EdgeInsets.fromLTRB(22, 8, 22, 18),
                       child: Column(
                         children: [
                           Hero(
@@ -282,7 +419,7 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                               return Material(
                                 type: MaterialType.transparency,
                                 child: ClipRRect(
-                                  borderRadius: BorderRadius.circular(18),
+                                  borderRadius: BorderRadius.circular(20),
                                   child: toCtx.widget,
                                 ),
                               );
@@ -291,12 +428,22 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                               width: 210,
                               height: 210,
                               decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(18),
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.14),
+                                  width: 0.9,
+                                ),
                                 boxShadow: [
                                   BoxShadow(
-                                    color: Colors.black.withValues(alpha: 0.45),
-                                    blurRadius: 28,
+                                    color: washColor.withValues(alpha: 0.30),
+                                    blurRadius: 38,
+                                    spreadRadius: -6,
                                     offset: const Offset(0, 14),
+                                  ),
+                                  BoxShadow(
+                                    color: Colors.black.withValues(alpha: 0.56),
+                                    blurRadius: 28,
+                                    offset: const Offset(0, 16),
                                   ),
                                 ],
                               ),
@@ -308,242 +455,247 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                                       ),
                                       thumbnail: cover,
                                       size: 210,
-                                      borderRadius: 18,
+                                      borderRadius: 20,
                                     )
                                   : ClipRRect(
-                                      borderRadius: BorderRadius.circular(18),
+                                      borderRadius: BorderRadius.circular(19),
                                       child: _buildCoverWidget(cover, col.title, accent),
                                     ),
                             ),
                           ),
-                          const SizedBox(height: 16),
+                          const SizedBox(height: 18),
 
                           AnimatedBuilder(
                             animation: headerAnim,
                             builder: (_, child) => Opacity(
                               opacity: headerAnim.value,
                               child: Transform.translate(
-                                offset: Offset(0, 18 * (1.0 - headerAnim.value)),
+                                offset: Offset(0, 16 * (1.0 - headerAnim.value)),
                                 child: child,
                               ),
                             ),
                             child: Column(
                               children: [
                                 Text(
-                                  isOwnPlaylist ? 'PLAYLIST' : 'COLLECTION',
-                                  style: const TextStyle(
-                                    fontSize: 11,
+                                  eyebrow,
+                                  style: TextStyle(
+                                    fontFamily: _bodyFont,
+                                    fontSize: 10.5,
                                     fontWeight: FontWeight.w800,
-                                    letterSpacing: 1.2,
-                                    color: CadenzaColors.textSecondary,
+                                    letterSpacing: 1.5,
+                                    color: accent.withValues(alpha: 0.90),
                                   ),
                                 ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  col.title,
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(
-                                    fontSize: 24,
-                                    fontWeight: FontWeight.w800,
-                                    color: CadenzaColors.text,
-                                    letterSpacing: -0.4,
+                                const SizedBox(height: 5),
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                                  child: Text(
+                                    col.title,
+                                    textAlign: TextAlign.center,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.fade,
+                                    style: const TextStyle(
+                                      fontFamily: _displayFont,
+                                      fontSize: 26,
+                                      fontWeight: FontWeight.w800,
+                                      color: CadenzaColors.text,
+                                      letterSpacing: -0.5,
+                                      height: 1.15,
+                                    ),
                                   ),
                                 ),
                                 if (col.subtitle.isNotEmpty) ...[
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    col.subtitle,
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(
-                                      fontSize: 13,
-                                      color: CadenzaColors.textSecondary,
+                                  const SizedBox(height: 5),
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                                    child: Text(
+                                      col.subtitle,
+                                      textAlign: TextAlign.center,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.fade,
+                                      style: const TextStyle(
+                                        fontFamily: _bodyFont,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w500,
+                                        color: CadenzaColors.textSecondary,
+                                        height: 1.32,
+                                      ),
                                     ),
                                   ),
                                 ],
-                                const SizedBox(height: 18),
-                                Wrap(
-                                  alignment: WrapAlignment.center,
-                                  spacing: 10,
-                                  runSpacing: 10,
-                                  children: [
-                                    SpringTap(
-                                      pressedScale: 0.94,
-                                      onTap: col.songs.isEmpty
-                                          ? null
-                                          : () => ctrl.playList(col.songs, 0),
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-                                        decoration: BoxDecoration(
-                                          color: col.songs.isEmpty
-                                              ? Colors.white.withValues(alpha: 0.14)
-                                              : accent,
-                                          borderRadius: BorderRadius.circular(18),
-                                          boxShadow: col.songs.isEmpty
-                                              ? null
-                                              : [
-                                                  BoxShadow(
-                                                    color: accent.withValues(alpha: 0.32),
-                                                    blurRadius: 16,
-                                                    offset: const Offset(0, 6),
-                                                  ),
-                                                ],
-                                        ),
-                                        child: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Icon(
-                                              Icons.play_arrow_rounded,
-                                              color: col.songs.isEmpty ? CadenzaColors.textSecondary : Colors.black,
-                                              size: 22,
-                                            ),
-                                            const SizedBox(width: 6),
-                                            Text(
-                                              'Play',
-                                              style: TextStyle(
-                                                fontWeight: FontWeight.w800,
-                                                color: col.songs.isEmpty ? CadenzaColors.textSecondary : Colors.black,
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ),
+                                if (col.songs.isNotEmpty) ...[
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    _formatTrackSummary(col.songs),
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      fontFamily: _bodyFont,
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: CadenzaColors.textTertiary,
+                                      letterSpacing: 0.1,
                                     ),
-                                    SpringTap(
-                                      pressedScale: 0.94,
-                                      onTap: col.songs.isEmpty
-                                          ? null
-                                          : () {
-                                              final list = List<SongItem>.of(col.songs)..shuffle();
-                                              ctrl.playList(list, 0);
-                                            },
-                                      child: GlassSurface(
-                                        borderRadius: 18,
-                                        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-                                        child: const Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Icon(Icons.shuffle_rounded, size: 18, color: Colors.white),
-                                            SizedBox(width: 6),
-                                            Text('Shuffle', style: TextStyle(fontWeight: FontWeight.w700, color: Colors.white)),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                    if (!isOwnPlaylist)
+                                  ),
+                                ],
+                                const SizedBox(height: 20),
+
+                                // Cohesive Action Bar: Primary Play pill, frosted Shuffle pill, compact circular glass icons
+                                FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
                                       SpringTap(
-                                        pressedScale: 0.92,
+                                        pressedScale: 0.94,
                                         onTap: col.songs.isEmpty
                                             ? null
-                                            : () async {
-                                                final saved = await libCtrl.toggleSaveCollection(
-                                                  collectionId: widget.browseId,
-                                                  title: col.title,
-                                                  subtitle: col.subtitle,
-                                                  coverUrl: cover,
-                                                  songs: col.songs,
-                                                );
-                                                ref.read(toastProvider.notifier).show(
-                                                      saved
-                                                          ? 'Saved "${col.title}" to Library'
-                                                          : 'Removed "${col.title}" from Library',
-                                                    );
-                                              },
-                                        child: GlassSurface(
-                                          borderRadius: 18,
-                                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                                          child: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Icon(
-                                                isSavedToLibrary
-                                                    ? Icons.library_add_check_rounded
-                                                    : Icons.library_add_outlined,
-                                                size: 18,
-                                                color: isSavedToLibrary ? accent : Colors.white,
-                                              ),
-                                              const SizedBox(width: 5),
-                                              Text(
-                                                isSavedToLibrary ? 'Saved' : 'Save',
-                                                style: TextStyle(
-                                                  fontWeight: FontWeight.w700,
-                                                  color: isSavedToLibrary ? accent : Colors.white,
-                                                ),
-                                              ),
-                                            ],
+                                            : () => ctrl.playList(col.songs, 0),
+                                        child: Container(
+                                          height: 42,
+                                          padding: const EdgeInsets.symmetric(horizontal: 19),
+                                          decoration: BoxDecoration(
+                                            color: col.songs.isEmpty
+                                                ? Colors.white.withValues(alpha: 0.12)
+                                                : accent,
+                                            borderRadius: BorderRadius.circular(999),
+                                            boxShadow: col.songs.isEmpty
+                                                ? null
+                                                : [
+                                                    BoxShadow(
+                                                      color: accent.withValues(alpha: 0.36),
+                                                      blurRadius: 18,
+                                                      offset: const Offset(0, 6),
+                                                    ),
+                                                  ],
                                           ),
-                                        ),
-                                      ),
-                                    if (livePlaylist != null)
-                                      SpringTap(
-                                        pressedScale: 0.92,
-                                        onTap: () => setState(() => _addingSongs = !_addingSongs),
-                                        child: GlassSurface(
-                                          borderRadius: 18,
-                                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                                           child: Row(
                                             mainAxisSize: MainAxisSize.min,
                                             children: [
                                               Icon(
-                                                _addingSongs ? Icons.close_rounded : Icons.add_rounded,
-                                                size: 18,
-                                                color: Colors.white,
+                                                Icons.play_arrow_rounded,
+                                                color: col.songs.isEmpty
+                                                    ? CadenzaColors.textSecondary
+                                                    : Colors.black,
+                                                size: 21,
                                               ),
                                               const SizedBox(width: 4),
-                                              const Text('Add', style: TextStyle(fontWeight: FontWeight.w700, color: Colors.white)),
+                                              Text(
+                                                'Play',
+                                                style: TextStyle(
+                                                  fontFamily: _bodyFont,
+                                                  fontSize: 13.5,
+                                                  fontWeight: FontWeight.w800,
+                                                  color: col.songs.isEmpty
+                                                      ? CadenzaColors.textSecondary
+                                                      : Colors.black,
+                                                ),
+                                              ),
                                             ],
                                           ),
                                         ),
                                       ),
-                                    SpringTap(
-                                      pressedScale: 0.92,
-                                      onTap: col.songs.isEmpty || isPlaylistDownloading
-                                          ? null
-                                          : () async {
-                                              if (allDownloaded) {
-                                                final n = await libCtrl.removePlaylistDownloads(col.songs);
-                                                ref.read(toastProvider.notifier).show(
-                                                      'Removed $n offline ${n == 1 ? 'download' : 'downloads'}',
-                                                    );
-                                              } else {
-                                                ref.read(toastProvider.notifier).show(
-                                                      'Downloading to Cadenza Downloaded Songs...',
-                                                    );
-                                                final n = await libCtrl.downloadPlaylist(col.songs);
-                                                ref.read(toastProvider.notifier).show(
-                                                      n > 0
-                                                          ? 'Downloaded $n ${n == 1 ? 'song' : 'songs'} offline!'
-                                                          : 'Could not download tracks right now',
-                                                      isError: n == 0,
-                                                    );
-                                              }
-                                            },
-                                      child: GlassSurface(
-                                        borderRadius: 18,
-                                        padding: const EdgeInsets.all(12),
-                                        child: isPlaylistDownloading
-                                            ? SizedBox(
-                                                width: 19,
-                                                height: 19,
-                                                child: CircularProgressIndicator(
-                                                  value: dlProgress > 0.02 ? dlProgress : null,
-                                                  strokeWidth: 2.2,
-                                                  color: accent,
-                                                  backgroundColor: Colors.white.withValues(alpha: 0.16),
+                                      const SizedBox(width: 8),
+                                      SpringTap(
+                                        pressedScale: 0.94,
+                                        onTap: col.songs.isEmpty
+                                            ? null
+                                            : () {
+                                                final list = List<SongItem>.of(col.songs)..shuffle();
+                                                ctrl.playList(list, 0);
+                                              },
+                                        child: GlassSurface(
+                                          borderRadius: 999,
+                                          fallbackColor: Colors.white.withValues(alpha: 0.10),
+                                          padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 10),
+                                          child: const Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(Icons.shuffle_rounded, size: 16.5, color: Colors.white),
+                                              SizedBox(width: 5),
+                                              Text(
+                                                'Shuffle',
+                                                style: TextStyle(
+                                                  fontFamily: _bodyFont,
+                                                  fontSize: 13.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: Colors.white,
                                                 ),
-                                              )
-                                            : Icon(
-                                                allDownloaded
-                                                    ? Icons.cloud_done_rounded
-                                                    : Icons.download_rounded,
-                                                size: 19,
-                                                color: allDownloaded ? accent : Colors.white,
                                               ),
+                                            ],
+                                          ),
+                                        ),
                                       ),
-                                    ),
-                                  ],
+                                      const SizedBox(width: 8),
+                                      if (livePlaylist != null)
+                                        _ActionCircleGlassButton(
+                                          icon: _addingSongs ? Icons.close_rounded : Icons.add_rounded,
+                                          active: _addingSongs,
+                                          accent: accent,
+                                          tooltip: 'Add songs',
+                                          onTap: () => setState(() => _addingSongs = !_addingSongs),
+                                        )
+                                      else
+                                        _ActionCircleGlassButton(
+                                          icon: isSavedToLibrary
+                                              ? Icons.library_add_check_rounded
+                                              : Icons.library_add_outlined,
+                                          active: isSavedToLibrary,
+                                          accent: accent,
+                                          tooltip: isSavedToLibrary ? 'Saved' : 'Save to library',
+                                          onTap: col.songs.isEmpty
+                                              ? null
+                                              : () async {
+                                                  final saved = await libCtrl.toggleSaveCollection(
+                                                    collectionId: widget.browseId,
+                                                    title: col.title,
+                                                    subtitle: col.subtitle,
+                                                    coverUrl: cover,
+                                                    songs: col.songs,
+                                                  );
+                                                  ref.read(toastProvider.notifier).show(
+                                                        saved
+                                                            ? 'Saved "${col.title}" to Library'
+                                                            : 'Removed "${col.title}" from Library',
+                                                      );
+                                                },
+                                        ),
+                                      const SizedBox(width: 7),
+                                      _ActionCircleGlassButton(
+                                        icon: allDownloaded
+                                            ? Icons.cloud_done_rounded
+                                            : Icons.download_rounded,
+                                        active: allDownloaded,
+                                        accent: accent,
+                                        tooltip: allDownloaded ? 'Downloaded' : 'Download offline',
+                                        loading: isPlaylistDownloading,
+                                        progress: dlProgress,
+                                        onTap: col.songs.isEmpty || isPlaylistDownloading
+                                            ? null
+                                            : () => _handleDownloadToggle(col.songs, allDownloaded, libCtrl),
+                                      ),
+                                      const SizedBox(width: 7),
+                                      _ActionCircleGlassButton(
+                                        icon: Icons.more_horiz_rounded,
+                                        accent: accent,
+                                        tooltip: 'More options',
+                                        onTap: () => _openCollectionMenu(
+                                          context,
+                                          col: col,
+                                          cover: cover,
+                                          livePlaylist: livePlaylist,
+                                          isOwnPlaylist: isOwnPlaylist,
+                                          isSavedToLibrary: isSavedToLibrary,
+                                          allDownloaded: allDownloaded,
+                                          isPlaylistDownloading: isPlaylistDownloading,
+                                          libCtrl: libCtrl,
+                                          accent: accent,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
 
-                                // Desktop-matched "Add songs to playlist" card with instant Recent/Liked/Local suggestions!
+                                // Add songs panel for own playlists
                                 if (livePlaylist != null && _addingSongs) ...[
                                   const SizedBox(height: 18),
                                   _buildAddSongsPanel(livePlaylist, lib, localTracks, libCtrl, accent),
@@ -559,119 +711,515 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                   if (col.songs.isEmpty)
                     SliverToBoxAdapter(
                       child: Padding(
-                        padding: const EdgeInsets.fromLTRB(24, 24, 24, 140),
+                        padding: const EdgeInsets.fromLTRB(28, 28, 28, 170),
                         child: Center(
                           child: Text(
                             livePlaylist != null
-                                ? 'No songs yet — tap + Add to build your playlist.'
+                                ? 'No songs yet — tap + to build your playlist.'
                                 : 'No songs in this collection.',
                             textAlign: TextAlign.center,
-                            style: const TextStyle(color: CadenzaColors.textSecondary, fontSize: 13.5),
+                            style: const TextStyle(
+                              fontFamily: _bodyFont,
+                              color: CadenzaColors.textSecondary,
+                              fontSize: 13.5,
+                            ),
                           ),
                         ),
                       ),
                     )
-                  else
-                    SliverList.builder(
-                      itemCount: col.songs.length,
-                      itemBuilder: (context, i) {
-                        final s = col.songs[i];
-                        final active = s.id == playingId;
-                        return AnimatedBuilder(
-                          animation: listAnim,
-                          builder: (_, child) => Opacity(
-                            opacity: listAnim.value,
-                            child: Transform.translate(
-                              offset: Offset(0, 22 * (1.0 - listAnim.value)),
-                              child: child,
-                            ),
-                          ),
-                          child: SpringTap(
-                            pressedScale: 0.96,
-                            onTap: () => ctrl.playList(col.songs, i),
-                            child: ListTile(
-                              contentPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 2),
-                              leading: ClipRRect(
-                                borderRadius: BorderRadius.circular(8),
-                                child: SizedBox(
-                                  width: 46,
-                                  height: 46,
-                                  child: Stack(
-                                    fit: StackFit.expand,
+                  else ...[
+                    // Sleek Collapsible Search & Sort Bar
+                    SliverToBoxAdapter(
+                      child: Builder(
+                        builder: (_) {
+                          final seenKeys = <String>{};
+                          final dupIds = <String>[];
+                          for (final s in col.songs) {
+                            final key = '${s.title.toLowerCase().trim()}|${s.artist.toLowerCase().trim()}';
+                            if (!seenKeys.add(key)) dupIds.add(s.id);
+                          }
+                          final showSearchField = _searchExpanded || _filterCtrl.text.isNotEmpty;
+
+                          return Padding(
+                            padding: const EdgeInsets.fromLTRB(18, 2, 18, 12),
+                            child: Column(
+                              children: [
+                                AnimatedSize(
+                                  duration: const Duration(milliseconds: 220),
+                                  curve: CadenzaCurves.ios,
+                                  child: showSearchField
+                                      ? Padding(
+                                          padding: const EdgeInsets.only(bottom: 10),
+                                          child: Container(
+                                            height: 40,
+                                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                                            decoration: BoxDecoration(
+                                              color: Colors.white.withValues(alpha: 0.08),
+                                              borderRadius: BorderRadius.circular(14),
+                                              border: Border.all(
+                                                color: Colors.white.withValues(alpha: 0.14),
+                                                width: 0.9,
+                                              ),
+                                            ),
+                                            child: Row(
+                                              children: [
+                                                const Icon(
+                                                  Icons.search_rounded,
+                                                  size: 17,
+                                                  color: CadenzaColors.textSecondary,
+                                                ),
+                                                const SizedBox(width: 8),
+                                                Expanded(
+                                                  child: TextField(
+                                                    controller: _filterCtrl,
+                                                    focusNode: _filterFocus,
+                                                    onChanged: (_) => setState(() {}),
+                                                    style: const TextStyle(
+                                                      fontFamily: _bodyFont,
+                                                      color: Colors.white,
+                                                      fontSize: 13.5,
+                                                    ),
+                                                    decoration: InputDecoration(
+                                                      isDense: true,
+                                                      contentPadding: EdgeInsets.zero,
+                                                      hintText: 'Find in ${col.songs.length} tracks...',
+                                                      hintStyle: const TextStyle(
+                                                        fontFamily: _bodyFont,
+                                                        color: CadenzaColors.textTertiary,
+                                                        fontSize: 13,
+                                                      ),
+                                                      border: InputBorder.none,
+                                                    ),
+                                                  ),
+                                                ),
+                                                GestureDetector(
+                                                  onTap: () {
+                                                    _filterCtrl.clear();
+                                                    _filterFocus.unfocus();
+                                                    setState(() => _searchExpanded = false);
+                                                  },
+                                                  child: const Padding(
+                                                    padding: EdgeInsets.all(4),
+                                                    child: Icon(
+                                                      Icons.close_rounded,
+                                                      size: 16,
+                                                      color: CadenzaColors.textSecondary,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        )
+                                      : const SizedBox.shrink(),
+                                ),
+                                SizedBox(
+                                  height: 32,
+                                  child: ListView(
+                                    scrollDirection: Axis.horizontal,
                                     children: [
-                                      s.thumbnail.isNotEmpty
-                                          ? CachedNetworkImage(imageUrl: s.thumbnail, fit: BoxFit.cover)
-                                          : Container(color: CadenzaColors.surfaceElevated),
-                                      if (active)
-                                        Container(
-                                          color: Colors.black.withValues(alpha: 0.45),
+                                      SpringTap(
+                                        pressedScale: 0.93,
+                                        onTap: () {
+                                          setState(() => _searchExpanded = !showSearchField);
+                                          if (!showSearchField) {
+                                            Future.microtask(() => _filterFocus.requestFocus());
+                                          } else {
+                                            _filterCtrl.clear();
+                                            _filterFocus.unfocus();
+                                          }
+                                        },
+                                        child: Container(
+                                          padding: const EdgeInsets.symmetric(horizontal: 11),
                                           alignment: Alignment.center,
-                                          child: PlayingBarsIcon(playing: isPlaying, color: accent, size: 15),
+                                          decoration: BoxDecoration(
+                                            color: showSearchField
+                                                ? accent.withValues(alpha: 0.20)
+                                                : Colors.white.withValues(alpha: 0.07),
+                                            borderRadius: BorderRadius.circular(999),
+                                            border: Border.all(
+                                              color: showSearchField
+                                                  ? accent.withValues(alpha: 0.75)
+                                                  : Colors.white.withValues(alpha: 0.11),
+                                            ),
+                                          ),
+                                          child: Row(
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              Icon(
+                                                Icons.search_rounded,
+                                                size: 14,
+                                                color: showSearchField ? accent : CadenzaColors.textSecondary,
+                                              ),
+                                              const SizedBox(width: 4),
+                                              Text(
+                                                'Search',
+                                                style: TextStyle(
+                                                  fontFamily: _bodyFont,
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: showSearchField ? accent : CadenzaColors.textSecondary,
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 7),
+                                      for (final (k, lbl) in const [
+                                        ('default', 'Default'),
+                                        ('title', 'Title'),
+                                        ('artist', 'Artist'),
+                                        ('duration', 'Duration'),
+                                      ]) ...[
+                                        SpringTap(
+                                          pressedScale: 0.93,
+                                          onTap: () => setState(() => _sortMode = k),
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                                            alignment: Alignment.center,
+                                            decoration: BoxDecoration(
+                                              color: _sortMode == k
+                                                  ? accent.withValues(alpha: 0.20)
+                                                  : Colors.white.withValues(alpha: 0.06),
+                                              borderRadius: BorderRadius.circular(999),
+                                              border: Border.all(
+                                                color: _sortMode == k
+                                                    ? accent.withValues(alpha: 0.80)
+                                                    : Colors.white.withValues(alpha: 0.10),
+                                              ),
+                                            ),
+                                            child: Text(
+                                              lbl,
+                                              style: TextStyle(
+                                                fontFamily: _bodyFont,
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w700,
+                                                color: _sortMode == k ? accent : CadenzaColors.textSecondary,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        const SizedBox(width: 7),
+                                      ],
+                                      if (livePlaylist != null && dupIds.isNotEmpty)
+                                        SpringTap(
+                                          pressedScale: 0.93,
+                                          onTap: () async {
+                                            final kept = <String>{};
+                                            var removed = 0;
+                                            for (final s in List<SongItem>.from(livePlaylist.songs)) {
+                                              final k = '${s.title.toLowerCase().trim()}|${s.artist.toLowerCase().trim()}';
+                                              if (!kept.add(k)) {
+                                                await libCtrl.removeSongFromPlaylist(livePlaylist.id, s.id);
+                                                removed++;
+                                              }
+                                            }
+                                            ref.read(toastProvider.notifier).show(
+                                                  'Cleaned $removed duplicate ${removed == 1 ? 'track' : 'tracks'}',
+                                                );
+                                          },
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                                            alignment: Alignment.center,
+                                            decoration: BoxDecoration(
+                                              color: CadenzaColors.coral.withValues(alpha: 0.16),
+                                              borderRadius: BorderRadius.circular(999),
+                                              border: Border.all(
+                                                color: CadenzaColors.coral.withValues(alpha: 0.48),
+                                              ),
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                const Icon(
+                                                  Icons.cleaning_services_rounded,
+                                                  size: 12.5,
+                                                  color: CadenzaColors.coral,
+                                                ),
+                                                const SizedBox(width: 5),
+                                                Text(
+                                                  'Clean ${dupIds.length} dupes',
+                                                  style: const TextStyle(
+                                                    fontFamily: _bodyFont,
+                                                    fontSize: 11.5,
+                                                    fontWeight: FontWeight.w700,
+                                                    color: CadenzaColors.coral,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
                                         ),
                                     ],
                                   ),
                                 ),
-                              ),
-                              title: Text(
-                                s.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  color: active ? accent : CadenzaColors.text,
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+
+                    // Polished Track Rows
+                    Builder(
+                      builder: (_) {
+                        final q = _filterCtrl.text.trim().toLowerCase();
+                        final visibleSongs = col.songs.where((s) {
+                          if (q.isEmpty) return true;
+                          return s.title.toLowerCase().contains(q) || s.artist.toLowerCase().contains(q);
+                        }).toList();
+                        if (_sortMode == 'title') {
+                          visibleSongs.sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
+                        } else if (_sortMode == 'artist') {
+                          visibleSongs.sort((a, b) => a.artist.toLowerCase().compareTo(b.artist.toLowerCase()));
+                        } else if (_sortMode == 'duration') {
+                          visibleSongs.sort((a, b) => (b.durationSecs ?? 0).compareTo(a.durationSecs ?? 0));
+                        }
+
+                        if (visibleSongs.isEmpty) {
+                          return SliverToBoxAdapter(
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(24, 32, 24, 48),
+                              child: Center(
+                                child: Text(
+                                  'No tracks matching "${_filterCtrl.text.trim()}"',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    fontFamily: _bodyFont,
+                                    color: CadenzaColors.textSecondary,
+                                    fontSize: 13.5,
+                                  ),
                                 ),
                               ),
-                              subtitle: Row(
-                                children: [
-                                  if (downloadingIds.contains(s.id)) ...[
-                                    SizedBox(
-                                      width: 12,
-                                      height: 12,
-                                      child: CircularProgressIndicator(strokeWidth: 1.8, color: accent),
-                                    ),
-                                    const SizedBox(width: 6),
-                                  ] else if (downloadedIds.contains(s.id)) ...[
-                                    Icon(Icons.arrow_circle_down_rounded, size: 14, color: accent),
-                                    const SizedBox(width: 5),
-                                  ],
-                                  Expanded(
-                                    child: Text(
-                                      s.artist,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(color: CadenzaColors.textSecondary, fontSize: 12.5),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              trailing: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Text(
-                                    s.formattedDuration,
-                                    style: const TextStyle(color: CadenzaColors.textTertiary, fontSize: 12),
-                                  ),
-                                  if (livePlaylist != null)
-                                    IconButton(
-                                      icon: const Icon(Icons.remove_circle_outline_rounded, size: 18, color: CadenzaColors.textTertiary),
-                                      onPressed: () {
-                                        libCtrl.removeSongFromPlaylist(livePlaylist.id, s.id);
-                                        ref.read(toastProvider.notifier).show('Removed "${s.title}"');
-                                      },
-                                    ),
-                                  IconButton(
-                                    icon: const Icon(Icons.more_horiz_rounded, size: 19, color: CadenzaColors.textSecondary),
-                                    onPressed: () => showSongContextSheet(context, ref, s),
-                                  ),
-                                ],
-                              ),
-                              onLongPress: () => showSongContextSheet(context, ref, s),
                             ),
-                          ),
+                          );
+                        }
+
+                        return SliverList.builder(
+                          itemCount: visibleSongs.length,
+                          itemBuilder: (context, i) {
+                            final s = visibleSongs[i];
+                            final active = s.id == playingId;
+                            final isDownloading = downloadingIds.contains(s.id);
+                            final isDownloaded = downloadedIds.contains(s.id);
+
+                            return RepaintBoundary(
+                              child: FadeTransition(
+                                opacity: listAnim,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+                                child: SpringTap(
+                                  pressedScale: 0.975,
+                                  onTap: () => ctrl.playList(visibleSongs, i),
+                                  child: GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onLongPress: () => showSongContextSheet(context, ref, s),
+                                    child: AnimatedContainer(
+                                      duration: const Duration(milliseconds: 200),
+                                      padding: const EdgeInsets.fromLTRB(8, 7, 4, 7),
+                                      decoration: BoxDecoration(
+                                        color: active
+                                            ? accent.withValues(alpha: 0.11)
+                                            : Colors.transparent,
+                                        borderRadius: BorderRadius.circular(14),
+                                        border: active
+                                            ? Border.all(
+                                                color: accent.withValues(alpha: 0.24),
+                                                width: 0.8,
+                                              )
+                                            : null,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          ClipRRect(
+                                            borderRadius: BorderRadius.circular(10),
+                                            child: Container(
+                                              width: 48,
+                                              height: 48,
+                                              decoration: BoxDecoration(
+                                                color: CadenzaColors.surfaceElevated,
+                                                border: Border.all(
+                                                  color: Colors.white.withValues(alpha: 0.08),
+                                                  width: 0.6,
+                                                ),
+                                              ),
+                                              child: Stack(
+                                                fit: StackFit.expand,
+                                                children: [
+                                                  if (s.thumbnail.isNotEmpty)
+                                                    CachedNetworkImage(
+                                                      imageUrl: s.thumbnail,
+                                                      fit: BoxFit.cover,
+                                                      memCacheWidth: 144,
+                                                      memCacheHeight: 144,
+                                                    )
+                                                  else
+                                                    const Icon(
+                                                      Icons.music_note_rounded,
+                                                      size: 20,
+                                                      color: CadenzaColors.textTertiary,
+                                                    ),
+                                                  if (active)
+                                                    Container(
+                                                      color: Colors.black.withValues(alpha: 0.50),
+                                                      alignment: Alignment.center,
+                                                      child: PlayingBarsIcon(
+                                                        playing: isPlaying,
+                                                        color: accent,
+                                                        size: 16,
+                                                      ),
+                                                    ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 12),
+                                          Expanded(
+                                            child: Column(
+                                              crossAxisAlignment: CrossAxisAlignment.start,
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Row(
+                                                  children: [
+                                                    Expanded(
+                                                      child: Text(
+                                                        s.title,
+                                                        maxLines: 1,
+                                                        softWrap: false,
+                                                        overflow: TextOverflow.fade,
+                                                        style: TextStyle(
+                                                          fontFamily: _bodyFont,
+                                                          fontSize: 14.5,
+                                                          fontWeight: active ? FontWeight.w700 : FontWeight.w600,
+                                                          color: active ? accent : CadenzaColors.text,
+                                                          letterSpacing: -0.1,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                    if (s.isLocal)
+                                                      Container(
+                                                        margin: const EdgeInsets.only(left: 6),
+                                                        padding: const EdgeInsets.symmetric(
+                                                          horizontal: 5.5,
+                                                          vertical: 1.5,
+                                                        ),
+                                                        decoration: BoxDecoration(
+                                                          color: accent.withValues(alpha: 0.16),
+                                                          borderRadius: BorderRadius.circular(5),
+                                                          border: Border.all(
+                                                            color: accent.withValues(alpha: 0.35),
+                                                            width: 0.6,
+                                                          ),
+                                                        ),
+                                                        child: Text(
+                                                          'LOCAL',
+                                                          style: TextStyle(
+                                                            fontFamily: _bodyFont,
+                                                            fontSize: 8.5,
+                                                            fontWeight: FontWeight.w800,
+                                                            letterSpacing: 0.4,
+                                                            color: accent,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                  ],
+                                                ),
+                                                const SizedBox(height: 3),
+                                                Row(
+                                                  children: [
+                                                    if (isDownloading) ...[
+                                                      SizedBox(
+                                                        width: 11,
+                                                        height: 11,
+                                                        child: CircularProgressIndicator(
+                                                          strokeWidth: 1.7,
+                                                          color: accent,
+                                                        ),
+                                                      ),
+                                                      const SizedBox(width: 6),
+                                                    ] else if (isDownloaded) ...[
+                                                      Icon(
+                                                        Icons.arrow_circle_down_rounded,
+                                                        size: 13.5,
+                                                        color: accent,
+                                                      ),
+                                                      const SizedBox(width: 5),
+                                                    ],
+                                                    Expanded(
+                                                      child: Text(
+                                                        s.artist,
+                                                        maxLines: 1,
+                                                        softWrap: false,
+                                                        overflow: TextOverflow.fade,
+                                                        style: const TextStyle(
+                                                          fontFamily: _bodyFont,
+                                                          color: CadenzaColors.textSecondary,
+                                                          fontSize: 12.5,
+                                                          fontWeight: FontWeight.w500,
+                                                        ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          if (s.formattedDuration.isNotEmpty)
+                                            Padding(
+                                              padding: const EdgeInsets.only(right: 2),
+                                              child: Text(
+                                                s.formattedDuration,
+                                                style: const TextStyle(
+                                                  fontFamily: _bodyFont,
+                                                  color: CadenzaColors.textTertiary,
+                                                  fontSize: 11.5,
+                                                  fontWeight: FontWeight.w600,
+                                                  fontFeatures: [FontFeature.tabularFigures()],
+                                                ),
+                                              ),
+                                            ),
+                                          if (livePlaylist != null)
+                                            IconButton(
+                                              visualDensity: VisualDensity.compact,
+                                              padding: const EdgeInsets.all(6),
+                                              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                              icon: const Icon(
+                                                Icons.remove_circle_outline_rounded,
+                                                size: 17.5,
+                                                color: CadenzaColors.textTertiary,
+                                              ),
+                                              onPressed: () {
+                                                libCtrl.removeSongFromPlaylist(livePlaylist.id, s.id);
+                                                ref.read(toastProvider.notifier).show('Removed "${s.title}"');
+                                              },
+                                            ),
+                                          IconButton(
+                                            visualDensity: VisualDensity.compact,
+                                            padding: const EdgeInsets.all(6),
+                                            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                                            icon: const Icon(
+                                              Icons.more_horiz_rounded,
+                                              size: 19,
+                                              color: CadenzaColors.textSecondary,
+                                            ),
+                                            onPressed: () => showSongContextSheet(context, ref, s),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                ),
+                              ),
+                            );
+                          },
                         );
                       },
                     ),
-                  const SliverPadding(padding: EdgeInsets.only(bottom: 140)),
+                  ],
+                  const SliverPadding(padding: EdgeInsets.only(bottom: 170)),
                 ],
               );
             },
@@ -681,12 +1229,124 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
     );
   }
 
+  Widget _buildAtmosphericBackdrop({
+    required String cover,
+    required Color washColor,
+    required Color baseBg,
+    required bool blurOn,
+  }) {
+    Widget? coverImage;
+    if (cover.isNotEmpty && cover.startsWith('http')) {
+      coverImage = CachedNetworkImage(
+        imageUrl: cover,
+        fit: BoxFit.cover,
+        memCacheWidth: 160,
+        memCacheHeight: 160,
+      );
+    } else if (cover.isNotEmpty && File(cover).existsSync()) {
+      coverImage = Image.file(
+        File(cover),
+        fit: BoxFit.cover,
+        cacheWidth: 160,
+        cacheHeight: 160,
+      );
+    }
+
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        // Top blurred cover wash
+        if (coverImage != null)
+          Align(
+            alignment: Alignment.topCenter,
+            child: RepaintBoundary(
+              child: SizedBox(
+                height: 430,
+                width: double.infinity,
+                child: ShaderMask(
+                  shaderCallback: (rect) => const LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    stops: [0.0, 0.45, 0.85, 1.0],
+                    colors: [
+                      Color(0x99FFFFFF),
+                      Color(0x55FFFFFF),
+                      Color(0x14FFFFFF),
+                      Colors.transparent,
+                    ],
+                  ).createShader(rect),
+                  blendMode: BlendMode.dstIn,
+                  child: blurOn
+                      ? ImageFiltered(
+                          imageFilter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+                          child: Transform.scale(
+                            scale: 1.18,
+                            child: coverImage,
+                          ),
+                        )
+                      : coverImage,
+                ),
+              ),
+            ),
+          ),
+
+        // Dynamic cover-accent gradient dissolve
+        AnimatedContainer(
+          duration: const Duration(milliseconds: 450),
+          curve: Curves.easeOut,
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              stops: const [0.0, 0.34, 0.62, 1.0],
+              colors: [
+                washColor.withValues(alpha: 0.34),
+                washColor.withValues(alpha: 0.14),
+                baseBg.withValues(alpha: 0.88),
+                baseBg,
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _handleDownloadToggle(
+    List<SongItem> songs,
+    bool allDownloaded,
+    LibraryController libCtrl,
+  ) async {
+    if (allDownloaded) {
+      final n = await libCtrl.removePlaylistDownloads(songs);
+      ref.read(toastProvider.notifier).show(
+            'Removed $n offline ${n == 1 ? 'download' : 'downloads'}',
+          );
+    } else {
+      ref.read(toastProvider.notifier).show(
+            'Downloading to Cadenza Downloaded Songs...',
+          );
+      final n = await libCtrl.downloadPlaylist(songs);
+      ref.read(toastProvider.notifier).show(
+            n > 0
+                ? 'Downloaded $n ${n == 1 ? 'song' : 'songs'} offline!'
+                : 'Could not download tracks right now',
+            isError: n == 0,
+          );
+    }
+  }
+
   Widget _buildCoverWidget(String cover, String title, Color accent) {
     if (cover.isNotEmpty && !cover.startsWith('http') && File(cover).existsSync()) {
-      return Image.file(File(cover), fit: BoxFit.cover);
+      return Image.file(File(cover), fit: BoxFit.cover, cacheWidth: 540);
     }
     if (cover.isNotEmpty && cover.startsWith('http')) {
-      return CachedNetworkImage(imageUrl: cover, fit: BoxFit.cover);
+      return CachedNetworkImage(
+        imageUrl: cover,
+        fit: BoxFit.cover,
+        memCacheWidth: 540,
+        memCacheHeight: 540,
+      );
     }
     return Container(
       decoration: const BoxDecoration(
@@ -713,7 +1373,6 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
     final existingIds = playlist.songs.map((s) => s.id).toSet();
     final q = _addQueryCtrl.text.trim().toLowerCase();
 
-    // Build deduplicated pool from Recent -> Liked -> Local library
     final seen = <String>{...existingIds};
     final pool = <SongItem>[];
     for (final list in [lib.recent, lib.likedSongs, localTracks]) {
@@ -728,7 +1387,6 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
       }
     }
 
-    // Merge YouTube search hits below local/library matches when user searched
     final displaySongs = <SongItem>[
       ...pool.take(8),
       if (q.isNotEmpty)
@@ -742,11 +1400,26 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            children: const [
-              Text('Add songs to playlist', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: Colors.white)),
+          const Row(
+            children: [
+              Text(
+                'Add songs to playlist',
+                style: TextStyle(
+                  fontFamily: _displayFont,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w800,
+                  color: Colors.white,
+                ),
+              ),
               Spacer(),
-              Text('Recent, liked & local', style: TextStyle(fontSize: 11, color: CadenzaColors.textSecondary)),
+              Text(
+                'Recent, liked & local',
+                style: TextStyle(
+                  fontFamily: _bodyFont,
+                  fontSize: 11,
+                  color: CadenzaColors.textSecondary,
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 10),
@@ -755,7 +1428,7 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
             decoration: BoxDecoration(
               color: Colors.white.withValues(alpha: 0.08),
               borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.22)),
+              border: Border.all(color: Colors.white.withValues(alpha: 0.18)),
             ),
             child: Row(
               children: [
@@ -764,12 +1437,20 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                 Expanded(
                   child: TextField(
                     controller: _addQueryCtrl,
-                    style: const TextStyle(color: Colors.white, fontSize: 13.5),
+                    style: const TextStyle(
+                      fontFamily: _bodyFont,
+                      color: Colors.white,
+                      fontSize: 13.5,
+                    ),
                     decoration: const InputDecoration(
                       isDense: true,
                       contentPadding: EdgeInsets.symmetric(vertical: 10),
                       hintText: 'Search your recent, liked, or YouTube...',
-                      hintStyle: TextStyle(color: CadenzaColors.textTertiary, fontSize: 13),
+                      hintStyle: TextStyle(
+                        fontFamily: _bodyFont,
+                        color: CadenzaColors.textTertiary,
+                        fontSize: 13,
+                      ),
                       border: InputBorder.none,
                     ),
                     onChanged: (_) => setState(() {}),
@@ -777,13 +1458,25 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                   ),
                 ),
                 if (_searchingYt)
-                  const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                  const SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                  )
                 else if (_addQueryCtrl.text.isNotEmpty)
                   GestureDetector(
                     onTap: () => _searchYtToAdd(_addQueryCtrl.text),
                     child: const Padding(
                       padding: EdgeInsets.symmetric(horizontal: 4),
-                      child: Text('Search', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.white)),
+                      child: Text(
+                        'Search',
+                        style: TextStyle(
+                          fontFamily: _bodyFont,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.white,
+                        ),
+                      ),
                     ),
                   ),
               ],
@@ -797,7 +1490,11 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                 child: Text(
                   'Play or like songs — or press Search to find tracks on YouTube Music.',
                   textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+                  style: TextStyle(
+                    fontFamily: _bodyFont,
+                    fontSize: 12,
+                    color: CadenzaColors.textSecondary,
+                  ),
                 ),
               ),
             )
@@ -813,7 +1510,12 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                         width: 40,
                         height: 40,
                         child: s.thumbnail.isNotEmpty
-                            ? CachedNetworkImage(imageUrl: s.thumbnail, fit: BoxFit.cover)
+                            ? CachedNetworkImage(
+                                imageUrl: s.thumbnail,
+                                fit: BoxFit.cover,
+                                memCacheWidth: 120,
+                                memCacheHeight: 120,
+                              )
                             : Container(color: CadenzaColors.surfaceElevated),
                       ),
                     ),
@@ -825,14 +1527,25 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                           Text(
                             s.title,
                             maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: Colors.white),
+                            softWrap: false,
+                            overflow: TextOverflow.fade,
+                            style: const TextStyle(
+                              fontFamily: _bodyFont,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
                           ),
                           Text(
                             s.artist,
                             maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 11.5, color: CadenzaColors.textSecondary),
+                            softWrap: false,
+                            overflow: TextOverflow.fade,
+                            style: const TextStyle(
+                              fontFamily: _bodyFont,
+                              fontSize: 11.5,
+                              color: CadenzaColors.textSecondary,
+                            ),
                           ),
                         ],
                       ),
@@ -851,7 +1564,15 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                           borderRadius: BorderRadius.circular(10),
                           border: Border.all(color: Colors.white.withValues(alpha: 0.16)),
                         ),
-                        child: const Text('+ Add', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.white)),
+                        child: const Text(
+                          '+ Add',
+                          style: TextStyle(
+                            fontFamily: _bodyFont,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
+                          ),
+                        ),
                       ),
                     ),
                   ],
@@ -862,57 +1583,155 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
     );
   }
 
-  void _openPlaylistMenu(BuildContext context, UserPlaylist pl, LibraryController libCtrl) {
+  void _openCollectionMenu(
+    BuildContext context, {
+    required CollectionData col,
+    required String cover,
+    required UserPlaylist? livePlaylist,
+    required bool isOwnPlaylist,
+    required bool isSavedToLibrary,
+    required bool allDownloaded,
+    required bool isPlaylistDownloading,
+    required LibraryController libCtrl,
+    required Color accent,
+  }) {
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: Colors.transparent,
-      builder: (ctx) => Padding(
-        padding: const EdgeInsets.all(14),
-        child: GlassSurface(
-          borderRadius: 24,
-          isModal: true,
-          forceBlur: true,
-          padding: const EdgeInsets.all(12),
+      builder: (ctx) => RepaintBoundary(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: GlassSurface(
+            borderRadius: 24,
+            isModal: true,
+            padding: const EdgeInsets.all(12),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (livePlaylist != null) ...[
+                ListTile(
+                  leading: const Icon(Icons.edit_outlined),
+                  title: const Text(
+                    'Edit playlist',
+                    style: TextStyle(fontFamily: _bodyFont, fontWeight: FontWeight.w700),
+                  ),
+                  subtitle: const Text(
+                    'Name, description & cover photo',
+                    style: TextStyle(
+                      fontFamily: _bodyFont,
+                      fontSize: 12,
+                      color: CadenzaColors.textSecondary,
+                    ),
+                  ),
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    _openEditPlaylistModal(context, livePlaylist, libCtrl);
+                  },
+                ),
+                ListTile(
+                  leading: const Icon(Icons.add_rounded),
+                  title: const Text(
+                    'Add songs',
+                    style: TextStyle(fontFamily: _bodyFont, fontWeight: FontWeight.w700),
+                  ),
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    setState(() => _addingSongs = true);
+                  },
+                ),
+                ListTile(
+                  leading: Icon(livePlaylist.isPinned ? Icons.push_pin_outlined : Icons.push_pin_rounded),
+                  title: Text(
+                    livePlaylist.isPinned ? 'Unpin playlist' : 'Pin to top',
+                    style: const TextStyle(fontFamily: _bodyFont, fontWeight: FontWeight.w700),
+                  ),
+                  onTap: () {
+                    libCtrl.updatePlaylistMeta(livePlaylist.id, isPinned: !livePlaylist.isPinned);
+                    Navigator.of(ctx).pop();
+                  },
+                ),
+              ],
+              if (!isOwnPlaylist && col.songs.isNotEmpty)
+                ListTile(
+                  leading: Icon(
+                    isSavedToLibrary ? Icons.library_add_check_rounded : Icons.library_add_outlined,
+                    color: isSavedToLibrary ? accent : Colors.white,
+                  ),
+                  title: Text(
+                    isSavedToLibrary ? 'Remove from Library' : 'Save to Library',
+                    style: const TextStyle(fontFamily: _bodyFont, fontWeight: FontWeight.w700),
+                  ),
+                  onTap: () async {
+                    Navigator.of(ctx).pop();
+                    final saved = await libCtrl.toggleSaveCollection(
+                      collectionId: widget.browseId,
+                      title: col.title,
+                      subtitle: col.subtitle,
+                      coverUrl: cover,
+                      songs: col.songs,
+                    );
+                    ref.read(toastProvider.notifier).show(
+                          saved
+                              ? 'Saved "${col.title}" to Library'
+                              : 'Removed "${col.title}" from Library',
+                        );
+                  },
+                ),
+              if (col.songs.isNotEmpty && !isPlaylistDownloading)
+                ListTile(
+                  leading: Icon(
+                    allDownloaded ? Icons.cloud_done_rounded : Icons.download_rounded,
+                    color: allDownloaded ? accent : Colors.white,
+                  ),
+                  title: Text(
+                    allDownloaded ? 'Remove offline downloads' : 'Download all offline',
+                    style: const TextStyle(fontFamily: _bodyFont, fontWeight: FontWeight.w700),
+                  ),
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    _handleDownloadToggle(col.songs, allDownloaded, libCtrl);
+                  },
+                ),
               ListTile(
-                leading: const Icon(Icons.edit_outlined),
-                title: const Text('Edit playlist', style: TextStyle(fontWeight: FontWeight.w700)),
-                subtitle: const Text('Name, description & cover photo', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
+                leading: const Icon(Icons.ios_share_rounded),
+                title: const Text(
+                  'Share link',
+                  style: TextStyle(fontFamily: _bodyFont, fontWeight: FontWeight.w700),
+                ),
+                subtitle: const Text(
+                  'Copy shareable link to clipboard',
+                  style: TextStyle(
+                    fontFamily: _bodyFont,
+                    fontSize: 12,
+                    color: CadenzaColors.textSecondary,
+                  ),
+                ),
                 onTap: () {
                   Navigator.of(ctx).pop();
-                  _openEditPlaylistModal(context, pl, libCtrl);
+                  _shareCollection(col, livePlaylist);
                 },
               ),
-              ListTile(
-                leading: const Icon(Icons.add_rounded),
-                title: const Text('Add songs', style: TextStyle(fontWeight: FontWeight.w700)),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  setState(() => _addingSongs = true);
-                },
-              ),
-              ListTile(
-                leading: Icon(pl.isPinned ? Icons.push_pin_outlined : Icons.push_pin_rounded),
-                title: Text(pl.isPinned ? 'Unpin playlist' : 'Pin to top', style: const TextStyle(fontWeight: FontWeight.w700)),
-                onTap: () {
-                  libCtrl.updatePlaylistMeta(pl.id, isPinned: !pl.isPinned);
-                  Navigator.of(ctx).pop();
-                },
-              ),
-              ListTile(
-                leading: const Icon(Icons.delete_outline_rounded, color: CadenzaColors.coral),
-                title: const Text('Delete playlist', style: TextStyle(color: CadenzaColors.coral, fontWeight: FontWeight.w700)),
-                onTap: () async {
-                  Navigator.of(ctx).pop();
-                  await libCtrl.deletePlaylist(pl.id);
-                  ref.read(toastProvider.notifier).show('Deleted "${pl.name}"');
-                  if (mounted) Navigator.of(this.context).pop();
-                },
-              ),
+              if (livePlaylist != null)
+                ListTile(
+                  leading: const Icon(Icons.delete_outline_rounded, color: CadenzaColors.coral),
+                  title: const Text(
+                    'Delete playlist',
+                    style: TextStyle(
+                      fontFamily: _bodyFont,
+                      color: CadenzaColors.coral,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  onTap: () async {
+                    Navigator.of(ctx).pop();
+                    await libCtrl.deletePlaylist(livePlaylist.id);
+                    ref.read(toastProvider.notifier).show('Deleted "${livePlaylist.name}"');
+                    if (mounted) Navigator.of(this.context).pop();
+                  },
+                ),
             ],
           ),
+        ),
         ),
       ),
     );
@@ -932,13 +1751,13 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
         builder: (ctx, setSheetState) {
           final liveTitle = nameCtrl.text.trim().isEmpty ? 'Untitled playlist' : nameCtrl.text.trim();
           final bottomInset = MediaQuery.of(ctx).viewInsets.bottom;
-          return Padding(
-            padding: EdgeInsets.fromLTRB(12, 0, 12, bottomInset + 14),
-            child: GlassSurface(
-              borderRadius: 26,
-              isModal: true,
-              forceBlur: true,
-              padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
+          return RepaintBoundary(
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(12, 0, 12, bottomInset + 14),
+              child: GlassSurface(
+                borderRadius: 26,
+                isModal: true,
+                padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -956,7 +1775,15 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                         child: const Icon(Icons.edit_outlined, size: 18, color: Colors.white),
                       ),
                       const SizedBox(width: 11),
-                      const Text('Edit playlist', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: Colors.white)),
+                      const Text(
+                        'Edit playlist',
+                        style: TextStyle(
+                          fontFamily: _displayFont,
+                          fontSize: 19,
+                          fontWeight: FontWeight.w800,
+                          color: Colors.white,
+                        ),
+                      ),
                       const Spacer(),
                       GestureDetector(
                         onTap: () => Navigator.of(ctx).pop(),
@@ -967,7 +1794,11 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                             color: Colors.white.withValues(alpha: 0.08),
                             borderRadius: BorderRadius.circular(10),
                           ),
-                          child: const Icon(Icons.close_rounded, size: 17, color: CadenzaColors.textSecondary),
+                          child: const Icon(
+                            Icons.close_rounded,
+                            size: 17,
+                            color: CadenzaColors.textSecondary,
+                          ),
                         ),
                       ),
                     ],
@@ -987,10 +1818,18 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                           child: SizedBox(
                             width: 92,
                             height: 92,
-                            child: (coverPath != null && coverPath!.isNotEmpty && !coverPath!.startsWith('http') && File(coverPath!).existsSync())
-                                ? Image.file(File(coverPath!), fit: BoxFit.cover)
+                            child: (coverPath != null &&
+                                    coverPath!.isNotEmpty &&
+                                    !coverPath!.startsWith('http') &&
+                                    File(coverPath!).existsSync())
+                                ? Image.file(File(coverPath!), fit: BoxFit.cover, cacheWidth: 240)
                                 : (coverPath != null && coverPath!.startsWith('http'))
-                                    ? CachedNetworkImage(imageUrl: coverPath!, fit: BoxFit.cover)
+                                    ? CachedNetworkImage(
+                                        imageUrl: coverPath!,
+                                        fit: BoxFit.cover,
+                                        memCacheWidth: 240,
+                                        memCacheHeight: 240,
+                                      )
                                     : Container(
                                         decoration: const BoxDecoration(
                                           gradient: LinearGradient(
@@ -1004,8 +1843,13 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                                         child: Text(
                                           liveTitle,
                                           maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: Colors.white),
+                                          overflow: TextOverflow.fade,
+                                          style: const TextStyle(
+                                            fontFamily: _displayFont,
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w800,
+                                            color: Colors.white,
+                                          ),
                                         ),
                                       ),
                           ),
@@ -1015,9 +1859,28 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(liveTitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: Colors.white)),
+                              Text(
+                                liveTitle,
+                                maxLines: 1,
+                                softWrap: false,
+                                overflow: TextOverflow.fade,
+                                style: const TextStyle(
+                                  fontFamily: _displayFont,
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w800,
+                                  color: Colors.white,
+                                ),
+                              ),
                               const SizedBox(height: 4),
-                              const Text('Adapts automatically to your playlist artwork', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary, height: 1.3)),
+                              const Text(
+                                'Adapts automatically to your playlist artwork',
+                                style: TextStyle(
+                                  fontFamily: _bodyFont,
+                                  fontSize: 12,
+                                  color: CadenzaColors.textSecondary,
+                                  height: 1.3,
+                                ),
+                              ),
                               const SizedBox(height: 10),
                               SpringTap(
                                 pressedScale: 0.94,
@@ -1043,7 +1906,15 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                                     children: [
                                       Icon(Icons.album_outlined, size: 15, color: Colors.white),
                                       SizedBox(width: 6),
-                                      Text('Upload photo', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.white)),
+                                      Text(
+                                        'Upload photo',
+                                        style: TextStyle(
+                                          fontFamily: _bodyFont,
+                                          fontSize: 12.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: Colors.white,
+                                        ),
+                                      ),
                                     ],
                                   ),
                                 ),
@@ -1055,7 +1926,16 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                     ),
                   ),
                   const SizedBox(height: 14),
-                  const Text('PLAYLIST NAME', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 0.9, color: CadenzaColors.textSecondary)),
+                  const Text(
+                    'PLAYLIST NAME',
+                    style: TextStyle(
+                      fontFamily: _bodyFont,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.9,
+                      color: CadenzaColors.textSecondary,
+                    ),
+                  ),
                   const SizedBox(height: 6),
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -1066,13 +1946,26 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                     ),
                     child: TextField(
                       controller: nameCtrl,
-                      style: const TextStyle(color: Colors.white, fontSize: 14.5),
+                      style: const TextStyle(
+                        fontFamily: _bodyFont,
+                        color: Colors.white,
+                        fontSize: 14.5,
+                      ),
                       decoration: const InputDecoration(border: InputBorder.none),
                       onChanged: (_) => setSheetState(() {}),
                     ),
                   ),
                   const SizedBox(height: 12),
-                  const Text('DESCRIPTION', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, letterSpacing: 0.9, color: CadenzaColors.textSecondary)),
+                  const Text(
+                    'DESCRIPTION',
+                    style: TextStyle(
+                      fontFamily: _bodyFont,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.9,
+                      color: CadenzaColors.textSecondary,
+                    ),
+                  ),
                   const SizedBox(height: 6),
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -1083,10 +1976,18 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                     ),
                     child: TextField(
                       controller: descCtrl,
-                      style: const TextStyle(color: Colors.white, fontSize: 14),
+                      style: const TextStyle(
+                        fontFamily: _bodyFont,
+                        color: Colors.white,
+                        fontSize: 14,
+                      ),
                       decoration: const InputDecoration(
                         hintText: 'Optional mood, vibe, or notes',
-                        hintStyle: TextStyle(color: CadenzaColors.textTertiary, fontSize: 13.5),
+                        hintStyle: TextStyle(
+                          fontFamily: _bodyFont,
+                          color: CadenzaColors.textTertiary,
+                          fontSize: 13.5,
+                        ),
                         border: InputBorder.none,
                       ),
                     ),
@@ -1103,7 +2004,15 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                             color: Colors.white.withValues(alpha: 0.08),
                             borderRadius: BorderRadius.circular(13),
                           ),
-                          child: const Text('Cancel', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: Colors.white)),
+                          child: const Text(
+                            'Cancel',
+                            style: TextStyle(
+                              fontFamily: _bodyFont,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                              color: Colors.white,
+                            ),
+                          ),
                         ),
                       ),
                       const SizedBox(width: 10),
@@ -1129,7 +2038,15 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                               color: Colors.white,
                               borderRadius: BorderRadius.circular(13),
                             ),
-                            child: const Text('Save changes', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: Colors.black)),
+                            child: const Text(
+                              'Save changes',
+                              style: TextStyle(
+                                fontFamily: _bodyFont,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w800,
+                                color: Colors.black,
+                              ),
+                            ),
                           ),
                         ),
                       ),
@@ -1137,6 +2054,7 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                   ),
                 ],
               ),
+            ),
             ),
           );
         },
@@ -1149,76 +2067,376 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
     Color accent,
     String effectiveHeroTag,
     Animation<double> headerAnim,
-  ) =>
-      SafeArea(
-        child: Column(
-          children: [
-            Align(
-              alignment: Alignment.centerLeft,
-              child: IconButton(
-                icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
-                onPressed: () => Navigator.of(context).pop(),
-              ),
+    bool blurOn,
+  ) {
+    final eyebrow = widget.browseId.startsWith('daily-mix-')
+        ? 'DAILY MIX'
+        : widget.userPlaylistId != null
+            ? 'PLAYLIST'
+            : widget.browseId.startsWith('MPRE')
+                ? 'ALBUM'
+                : 'COLLECTION';
+    return CustomScrollView(
+      physics: const NeverScrollableScrollPhysics(),
+      slivers: [
+        SliverAppBar(
+          backgroundColor: Colors.transparent,
+          surfaceTintColor: Colors.transparent,
+          elevation: 0,
+          pinned: true,
+          centerTitle: true,
+          toolbarHeight: 58,
+          leadingWidth: 64,
+          leading: Center(
+            child: _FrostedCircleButton(
+              icon: Icons.arrow_back_ios_new_rounded,
+              iconSize: 17,
+              blurOn: _routeSettled && blurOn,
+              onTap: () => Navigator.of(context).maybePop(),
             ),
-            const SizedBox(height: 6),
-            Hero(
-              tag: effectiveHeroTag,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(18),
-                child: SizedBox(
-                  width: 210,
-                  height: 210,
-                  child: widget.initialThumb.isNotEmpty
-                      ? CachedNetworkImage(imageUrl: widget.initialThumb, fit: BoxFit.cover)
-                      : Container(
-                          color: CadenzaColors.surfaceElevated,
-                          alignment: Alignment.center,
-                          child: CadenzaMark(size: 56, arcColor: accent),
-                        ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            FadeTransition(
-              opacity: headerAnim,
-              child: Text(
-                widget.initialTitle,
-                textAlign: TextAlign.center,
-                style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800),
-              ),
-            ),
-            Expanded(child: Center(child: CircularProgressIndicator(color: accent))),
-          ],
+          ),
         ),
-      );
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(22, 8, 22, 18),
+            child: Column(
+              children: [
+                Hero(
+                  tag: effectiveHeroTag,
+                  child: Container(
+                    width: 210,
+                    height: 210,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.14),
+                        width: 0.9,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.50),
+                          blurRadius: 28,
+                          offset: const Offset(0, 14),
+                        ),
+                      ],
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(19),
+                      child: widget.initialThumb.isNotEmpty
+                          ? CachedNetworkImage(
+                              imageUrl: widget.initialThumb,
+                              fit: BoxFit.cover,
+                              memCacheWidth: 540,
+                              memCacheHeight: 540,
+                            )
+                          : Container(
+                              color: CadenzaColors.surfaceElevated,
+                              alignment: Alignment.center,
+                              child: CadenzaMark(size: 56, arcColor: accent),
+                            ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 18),
+                FadeTransition(
+                  opacity: headerAnim,
+                  child: Column(
+                    children: [
+                      Text(
+                        eyebrow,
+                        style: TextStyle(
+                          fontFamily: _bodyFont,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 1.5,
+                          color: accent.withValues(alpha: 0.90),
+                        ),
+                      ),
+                      const SizedBox(height: 5),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Text(
+                          widget.initialTitle,
+                          textAlign: TextAlign.center,
+                          maxLines: 2,
+                          overflow: TextOverflow.fade,
+                          style: const TextStyle(
+                            fontFamily: _displayFont,
+                            fontSize: 26,
+                            fontWeight: FontWeight.w800,
+                            color: CadenzaColors.text,
+                            letterSpacing: -0.5,
+                            height: 1.15,
+                          ),
+                        ),
+                      ),
+                      if (widget.initialSubtitle != null && widget.initialSubtitle!.isNotEmpty) ...[
+                        const SizedBox(height: 5),
+                        Text(
+                          widget.initialSubtitle!,
+                          textAlign: TextAlign.center,
+                          maxLines: 2,
+                          overflow: TextOverflow.fade,
+                          style: const TextStyle(
+                            fontFamily: _bodyFont,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: CadenzaColors.textSecondary,
+                            height: 1.32,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 20),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Container(
+                            width: 96,
+                            height: 42,
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.10),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            width: 102,
+                            height: 42,
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.07),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            width: 42,
+                            height: 42,
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.07),
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          sliver: SliverList.builder(
+            itemCount: 6,
+            itemBuilder: (_, i) => Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Row(
+                children: [
+                  Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.07),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Container(
+                          height: 12,
+                          width: i.isEven ? 170 : 140,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.09),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                        ),
+                        const SizedBox(height: 7),
+                        Container(
+                          height: 10,
+                          width: 100,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.05),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 
-  Widget _errorView(BuildContext context, String err, Color accent) => SafeArea(
+  Widget _errorView(BuildContext context, String err, Color accent, bool blurOn) => SafeArea(
         child: Column(
           children: [
-            Align(
-              alignment: Alignment.centerLeft,
-              child: IconButton(
-                icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
-                onPressed: () => Navigator.of(context).pop(),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              child: Row(
+                children: [
+                  _FrostedCircleButton(
+                    icon: Icons.arrow_back_ios_new_rounded,
+                    iconSize: 17,
+                    blurOn: _routeSettled && blurOn,
+                    onTap: () => Navigator.of(context).maybePop(),
+                  ),
+                ],
               ),
             ),
             Expanded(
               child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text('Could not load "${widget.initialTitle}"', style: const TextStyle(fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 12),
-                    FilledButton(
-                      onPressed: () => ref.invalidate(collectionProvider(widget.browseId)),
-                      style: FilledButton.styleFrom(backgroundColor: accent, foregroundColor: Colors.black),
-                      child: const Text('Retry'),
-                    ),
-                  ],
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 28),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'Could not load "${widget.initialTitle}"',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          fontFamily: _displayFont,
+                          fontSize: 17,
+                          fontWeight: FontWeight.w700,
+                          color: CadenzaColors.text,
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      FilledButton(
+                        onPressed: () => ref.invalidate(collectionProvider(widget.browseId)),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: accent,
+                          foregroundColor: Colors.black,
+                          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
+                          shape: const StadiumBorder(),
+                        ),
+                        child: const Text(
+                          'Retry',
+                          style: TextStyle(fontFamily: _bodyFont, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
           ],
         ),
       );
+}
+
+class _FrostedCircleButton extends StatelessWidget {
+  final IconData icon;
+  final double iconSize;
+  final bool blurOn;
+  final VoidCallback onTap;
+
+  const _FrostedCircleButton({
+    required this.icon,
+    required this.iconSize,
+    required this.blurOn,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final inner = Container(
+      width: 40,
+      height: 40,
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.34),
+        shape: BoxShape.circle,
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.18),
+          width: 0.9,
+        ),
+      ),
+      alignment: Alignment.center,
+      child: Icon(icon, size: iconSize, color: Colors.white),
+    );
+
+    return RepaintBoundary(
+      child: SpringTap(
+        pressedScale: 0.90,
+        onTap: onTap,
+        child: ClipOval(
+          child: blurOn
+              ? BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+                  child: inner,
+                )
+              : inner,
+        ),
+      ),
+    );
+  }
+}
+
+class _ActionCircleGlassButton extends StatelessWidget {
+  final IconData icon;
+  final Color accent;
+  final bool active;
+  final bool loading;
+  final double progress;
+  final String? tooltip;
+  final VoidCallback? onTap;
+
+  const _ActionCircleGlassButton({
+    required this.icon,
+    required this.accent,
+    this.active = false,
+    this.loading = false,
+    this.progress = 0.0,
+    this.tooltip,
+    this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final btn = SpringTap(
+      pressedScale: 0.92,
+      onTap: onTap,
+      child: GlassSurface(
+        borderRadius: 999,
+        fallbackColor: active
+            ? accent.withValues(alpha: 0.18)
+            : Colors.white.withValues(alpha: 0.09),
+        padding: EdgeInsets.zero,
+        child: SizedBox(
+          width: 42,
+          height: 42,
+          child: Center(
+            child: loading
+                ? SizedBox(
+                    width: 19,
+                    height: 19,
+                    child: CircularProgressIndicator(
+                      value: progress > 0.02 ? progress : null,
+                      strokeWidth: 2.2,
+                      color: accent,
+                      backgroundColor: Colors.white.withValues(alpha: 0.16),
+                    ),
+                  )
+                : Icon(
+                    icon,
+                    size: 19,
+                    color: active ? accent : Colors.white,
+                  ),
+          ),
+        ),
+      ),
+    );
+
+    if (tooltip != null) {
+      return Tooltip(message: tooltip!, child: btn);
+    }
+    return btn;
+  }
 }

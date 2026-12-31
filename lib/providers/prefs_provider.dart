@@ -12,6 +12,7 @@ class AppPrefs {
   final bool highQualityCover;
   final List<String> tasteGenres;
   final List<String> tasteArtists;
+  final List<String> followedArtists;
 
   const AppPrefs({
     this.loaded = false,
@@ -22,7 +23,14 @@ class AppPrefs {
     this.highQualityCover = true,
     this.tasteGenres = const [],
     this.tasteArtists = const [],
+    this.followedArtists = const [],
   });
+
+  bool isFollowingArtist(String artistName) {
+    final key = artistName.trim().toLowerCase();
+    if (key.isEmpty) return false;
+    return followedArtists.any((a) => a.trim().toLowerCase() == key);
+  }
 
   AppPrefs copyWith({
     bool? loaded,
@@ -33,6 +41,7 @@ class AppPrefs {
     bool? highQualityCover,
     List<String>? tasteGenres,
     List<String>? tasteArtists,
+    List<String>? followedArtists,
   }) =>
       AppPrefs(
         loaded: loaded ?? this.loaded,
@@ -43,6 +52,7 @@ class AppPrefs {
         highQualityCover: highQualityCover ?? this.highQualityCover,
         tasteGenres: tasteGenres ?? this.tasteGenres,
         tasteArtists: tasteArtists ?? this.tasteArtists,
+        followedArtists: followedArtists ?? this.followedArtists,
       );
 }
 
@@ -72,6 +82,7 @@ class AppPrefsController extends Notifier<AppPrefs> {
       highQualityCover: p.getBool('pref_hq_cover') ?? true,
       tasteGenres: p.getStringList('pref_taste_genres') ?? const [],
       tasteArtists: p.getStringList('pref_taste_artists') ?? const [],
+      followedArtists: p.getStringList('pref_followed_artists') ?? const [],
     );
   }
 
@@ -136,6 +147,28 @@ class AppPrefsController extends Notifier<AppPrefs> {
     final p = await SharedPreferences.getInstance();
     await p.setStringList('pref_taste_genres', genres);
     state = state.copyWith(tasteGenres: genres);
+  }
+
+  bool isFollowingArtist(String artistName) => state.isFollowingArtist(artistName);
+
+  Future<bool> toggleFollowArtist(String artistName) async {
+    final trimmed = artistName.trim();
+    if (trimmed.isEmpty) return false;
+    final key = trimmed.toLowerCase();
+    final next = List<String>.of(state.followedArtists);
+    final idx = next.indexWhere((a) => a.trim().toLowerCase() == key);
+    final bool nowFollowing;
+    if (idx >= 0) {
+      next.removeAt(idx);
+      nowFollowing = false;
+    } else {
+      next.insert(0, trimmed);
+      nowFollowing = true;
+    }
+    state = state.copyWith(followedArtists: next);
+    final p = await SharedPreferences.getInstance();
+    await p.setStringList('pref_followed_artists', next);
+    return nowFollowing;
   }
 
   Future<void> saveTheme() async {

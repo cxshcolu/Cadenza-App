@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../models/song.dart';
@@ -38,16 +39,40 @@ class ShellScreen extends ConsumerStatefulWidget {
 
 class _ShellScreenState extends ConsumerState<ShellScreen>
     with WidgetsBindingObserver {
+  final _shellNavKey = GlobalKey<NavigatorState>();
+  final _heroController = MaterialApp.createMaterialHeroController();
+  late final _ShellNavObserver _nestedNavObserver = _ShellNavObserver(_onNestedNavChanged);
   final _settingsKey = GlobalKey<SettingsScreenState>();
+  final _miniPillKey = GlobalKey();
+  final _remotePillKey = GlobalKey();
   final _scrollControllers = List<ScrollController>.generate(4, (_) => ScrollController());
+  final _tabNotifier = ValueNotifier<int>(0);
   int _tab = 0;
+  bool _hasNestedRoutes = false;
   final List<int> _tabHistory = [];
   bool _checkedUpdate = false;
   Timer? _cloudSyncTimer;
 
+  void _onNestedNavChanged(bool hasNested) {
+    if (_hasNestedRoutes == hasNested || !mounted) return;
+    if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _hasNestedRoutes != hasNested) {
+          setState(() => _hasNestedRoutes = hasNested);
+        }
+      });
+    } else {
+      setState(() => _hasNestedRoutes = hasNested);
+    }
+  }
+
   void _selectTab(int next) {
     if (next == 3) {
       unawaited(ref.read(libraryProvider.notifier).pullFromCloud());
+    }
+    if (_shellNavKey.currentState?.canPop() == true) {
+      _shellNavKey.currentState!.popUntil((r) => r.isFirst);
+      if (next == _tab) return;
     }
     if (next == _tab) {
       // Re-tapping the active tab: Settings returns to main Settings Hub; other tabs scroll smoothly to top!
@@ -67,20 +92,29 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
       if (_tabHistory.length > 10) _tabHistory.removeAt(0);
       _tab = next;
     });
+    _tabNotifier.value = next;
   }
 
   bool _handleBackTab() {
+    // 0. Pop nested Artist / Playlist / Album routes inside the shell first!
+    if (_shellNavKey.currentState?.canPop() == true) {
+      _shellNavKey.currentState!.pop();
+      return true;
+    }
     // 1. Inside Settings (including Audio Lab -> Equalizer -> Hub -> Settings Hub): step back inside Settings first!
     if (_tab == 4 && (_settingsKey.currentState?.handleBack() ?? false)) {
       return true;
     }
     // 2. Otherwise step back to previous tab in history (or Home)
     if (_tabHistory.isNotEmpty) {
-      setState(() => _tab = _tabHistory.removeLast());
+      final prev = _tabHistory.removeLast();
+      setState(() => _tab = prev);
+      _tabNotifier.value = prev;
       return true;
     }
     if (_tab != 0) {
       setState(() => _tab = 0);
+      _tabNotifier.value = 0;
       return true;
     }
     return false;
@@ -122,6 +156,7 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
   @override
   void dispose() {
     _cloudSyncTimer?.cancel();
+    _tabNotifier.dispose();
     for (final sc in _scrollControllers) {
       sc.dispose();
     }
@@ -170,12 +205,13 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
-      builder: (ctx) => Padding(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-        child: GlassSurface(
-          isModal: true,
-          borderRadius: 26,
-          padding: const EdgeInsets.fromLTRB(20, 20, 20, 18),
+      builder: (ctx) => RepaintBoundary(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+          child: GlassSurface(
+            isModal: true,
+            borderRadius: 26,
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 18),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -295,23 +331,147 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
             ],
           ),
         ),
+        ),
       ),
     );
   }
 
+  Rect? _rectForKey(GlobalKey key) {
+    final ctx = key.currentContext;
+    if (ctx == null) return null;
+    final box = ctx.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return null;
+    final topLeft = box.localToGlobal(Offset.zero);
+    return topLeft & box.size;
+  }
+
+  Rect _measurePillRect(BuildContext context) {
+    final measured = _rectForKey(_miniPillKey) ?? _rectForKey(_remotePillKey);
+    if (measured != null) return measured;
+    final mq = MediaQuery.of(context);
+    final safeBottom = mq.padding.bottom > mq.viewPadding.bottom
+        ? mq.padding.bottom
+        : mq.viewPadding.bottom;
+    final bottomPad = safeBottom >= 34.0
+        ? safeBottom + 10.0
+        : (safeBottom + 4.0).clamp(12.0, 40.0);
+    final top = mq.size.height -
+        bottomPad -
+        CadenzaMetrics.navHeight -
+        CadenzaMetrics.chromeGap -
+        CadenzaMetrics.miniHeight;
+    return Rect.fromLTWH(
+      CadenzaMetrics.chromeSide,
+      top,
+      (mq.size.width - CadenzaMetrics.chromeSide * 2).clamp(120.0, mq.size.width),
+      CadenzaMetrics.miniHeight,
+    );
+  }
+
   void _openFullPlayer() {
-    Navigator.of(context).push(
+    final sourceRect = _measurePillRect(context);
+    Navigator.of(context, rootNavigator: true).push(
       PageRouteBuilder<void>(
         opaque: false,
-        barrierColor: Colors.black.withValues(alpha: 0.25),
-        transitionDuration: const Duration(milliseconds: 320),
-        reverseTransitionDuration: const Duration(milliseconds: 250),
+        barrierColor: Colors.transparent,
+        transitionDuration: const Duration(milliseconds: 420),
+        reverseTransitionDuration: const Duration(milliseconds: 340),
         pageBuilder: (_, _, _) => const RepaintBoundary(child: FullPlayerScreen()),
-        transitionsBuilder: (_, anim, _, child) {
-          final curved = CurvedAnimation(parent: anim, curve: CadenzaCurves.ios);
-          return SlideTransition(
-            position: Tween<Offset>(begin: const Offset(0, 1), end: Offset.zero).animate(curved),
+        transitionsBuilder: (routeCtx, anim, _, child) {
+          return AnimatedBuilder(
+            animation: anim,
             child: child,
+            builder: (ctx, builtChild) {
+              final isReverse = anim.status == AnimationStatus.reverse;
+              final curved = (isReverse
+                      ? CadenzaCurves.ios.flipped.transform(anim.value)
+                      : CadenzaCurves.ios.transform(anim.value))
+                  .clamp(0.0, 1.0);
+              if (anim.status == AnimationStatus.completed && curved >= 0.999) {
+                return builtChild!;
+              }
+
+              final viewport = MediaQuery.sizeOf(ctx);
+              final fullRect = Offset.zero & viewport;
+              final rect = Rect.lerp(sourceRect, fullRect, curved) ?? fullRect;
+              final radius = 28.0 * (1.0 - curved);
+              final contentScale = 0.88 + 0.12 * curved;
+              final contentOpacity = ((curved - 0.06) / 0.54).clamp(0.0, 1.0);
+              final rimAlpha = (1.0 - curved) * 0.18;
+              final shellColor = Color.lerp(
+                CadenzaColors.surfaceElevated,
+                CadenzaColors.bg,
+                curved,
+              )!;
+
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: ColoredBox(
+                        color: Colors.black.withValues(alpha: 0.65 * curved),
+                      ),
+                    ),
+                  ),
+                  Positioned.fromRect(
+                    rect: rect,
+                    child: RepaintBoundary(
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(radius),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.45 * (1.0 - curved * 0.5)),
+                              blurRadius: 28.0 * (1.0 - curved * 0.4),
+                              offset: Offset(0, 10.0 * (1.0 - curved)),
+                            ),
+                          ],
+                        ),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(radius),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              ColoredBox(color: shellColor),
+                              IgnorePointer(
+                                child: OverflowBox(
+                                  minWidth: viewport.width,
+                                  maxWidth: viewport.width,
+                                  minHeight: viewport.height,
+                                  maxHeight: viewport.height,
+                                  alignment: Alignment.topCenter,
+                                  child: Transform.scale(
+                                    scale: contentScale,
+                                    alignment: Alignment.topCenter,
+                                    child: Opacity(
+                                      opacity: contentOpacity,
+                                      child: builtChild,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (rimAlpha > 0.005)
+                                IgnorePointer(
+                                  child: DecoratedBox(
+                                    decoration: BoxDecoration(
+                                      borderRadius: BorderRadius.circular(radius),
+                                      border: Border.all(
+                                        color: Colors.white.withValues(alpha: rimAlpha),
+                                        width: 1.0,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              );
+            },
           );
         },
       ),
@@ -464,7 +624,7 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
       },
     );
 
-    final canExitApp = _tab == 0 && _tabHistory.isEmpty;
+    final canExitApp = _tab == 0 && _tabHistory.isEmpty && !_hasNestedRoutes;
     return PopScope(
       canPop: canExitApp,
       onPopInvokedWithResult: (didPop, _) {
@@ -477,48 +637,57 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
       body: Stack(
         children: [
           // Workspace Wallpaper + Ambient Particles (Stardust / Embers / Aurora)
-          const Positioned.fill(child: WorkspaceBackdrop()),
+          const Positioned.fill(child: RepaintBoundary(child: WorkspaceBackdrop())),
 
-          // Preserve every tab's scroll position & state while keeping smooth CadenzaCurves.ios fade + scale
-          IndexedStack(
-            index: _tab,
-            children: [
-              _TabTransitionSlot(
-                active: _tab == 0,
-                child: PrimaryScrollController(
-                  controller: _scrollControllers[0],
-                  child: const HomeScreen(),
+          // Nested Navigator so pushed Artist / Playlist / Album screens keep the floating Mini Player & Bottom Navbar visible
+          Navigator(
+            key: _shellNavKey,
+            observers: [_heroController, _nestedNavObserver],
+            onGenerateRoute: (_) => MaterialPageRoute<void>(
+              builder: (_) => ValueListenableBuilder<int>(
+                valueListenable: _tabNotifier,
+                builder: (_, tab, _) => IndexedStack(
+                  index: tab,
+                  children: [
+                    _TabTransitionSlot(
+                      active: tab == 0,
+                      child: PrimaryScrollController(
+                        controller: _scrollControllers[0],
+                        child: const HomeScreen(),
+                      ),
+                    ),
+                    _TabTransitionSlot(
+                      active: tab == 1,
+                      child: PrimaryScrollController(
+                        controller: _scrollControllers[1],
+                        child: const SearchScreen(),
+                      ),
+                    ),
+                    _TabTransitionSlot(
+                      active: tab == 2,
+                      child: PrimaryScrollController(
+                        controller: _scrollControllers[2],
+                        child: const LibraryScreen(),
+                      ),
+                    ),
+                    _TabTransitionSlot(
+                      active: tab == 3,
+                      child: PrimaryScrollController(
+                        controller: _scrollControllers[3],
+                        child: const StatsScreen(),
+                      ),
+                    ),
+                    _TabTransitionSlot(
+                      active: tab == 4,
+                      child: SettingsScreen(key: _settingsKey, isActive: tab == 4),
+                    ),
+                  ],
                 ),
               ),
-              _TabTransitionSlot(
-                active: _tab == 1,
-                child: PrimaryScrollController(
-                  controller: _scrollControllers[1],
-                  child: const SearchScreen(),
-                ),
-              ),
-              _TabTransitionSlot(
-                active: _tab == 2,
-                child: PrimaryScrollController(
-                  controller: _scrollControllers[2],
-                  child: const LibraryScreen(),
-                ),
-              ),
-              _TabTransitionSlot(
-                active: _tab == 3,
-                child: PrimaryScrollController(
-                  controller: _scrollControllers[3],
-                  child: const StatsScreen(),
-                ),
-              ),
-              _TabTransitionSlot(
-                active: _tab == 4,
-                child: SettingsScreen(key: _settingsKey, isActive: _tab == 4),
-              ),
-            ],
+            ),
           ),
 
-          // Floating Liquid Glass Toast Pill above the mini player
+          // Floating Liquid Glass Toast & Badge Notification pinned at the top
           CadenzaToastOverlay(
             bottomOffset: bottomPad +
                 CadenzaMetrics.navHeight +
@@ -530,7 +699,8 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
             left: 0,
             right: 0,
             bottom: bottomPad,
-            child: Consumer(
+            child: RepaintBoundary(
+              child: Consumer(
               builder: (_, cRef, _) {
                 final connect = cRef.watch(connectProvider);
                 final accent = cRef.watch(themeSettingsProvider.select((t) => t.accent));
@@ -544,7 +714,9 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
                         child: SpringTap(
                           pressedScale: 0.985,
                           onTap: _openFullPlayer,
-                          child: GlassSurface(
+                          child: KeyedSubtree(
+                            key: _remotePillKey,
+                            child: GlassSurface(
                             borderRadius: 20,
                             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                             child: Row(
@@ -571,13 +743,13 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
                                     Text(
                                       'Playing on ${remote.activeDeviceName}',
                                       maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
+                                      overflow: TextOverflow.fade,
                                       style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: accent),
                                     ),
                                     Text(
                                       '${remote.song!.title} · ${remote.song!.artist}',
                                       maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
+                                      overflow: TextOverflow.fade,
                                       style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.white),
                                     ),
                                   ],
@@ -628,11 +800,13 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
                             ],
                           ),
                           ),
+                          ),
                         ),
                       ),
                       const SizedBox(height: CadenzaMetrics.chromeGap),
                     ] else if (currentSong != null) ...[
                       CadenzaMiniPlayer(
+                        pillKey: _miniPillKey,
                         song: currentSong,
                         playing: isPlaying,
                         liked: isLiked,
@@ -652,11 +826,43 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
                 );
               },
             ),
+            ),
           ),
         ],
       ),
     ),
     );
+  }
+}
+
+class _ShellNavObserver extends NavigatorObserver {
+  final ValueChanged<bool> onHasNestedRoutesChanged;
+  int _depth = 0;
+
+  _ShellNavObserver(this.onHasNestedRoutesChanged);
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (previousRoute != null) {
+      _depth++;
+      onHasNestedRoutesChanged(_depth > 0);
+    }
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (previousRoute != null && _depth > 0) {
+      _depth--;
+      onHasNestedRoutesChanged(_depth > 0);
+    }
+  }
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (previousRoute != null && _depth > 0) {
+      _depth--;
+      onHasNestedRoutesChanged(_depth > 0);
+    }
   }
 }
 
@@ -676,7 +882,7 @@ class _TabTransitionSlot extends StatelessWidget {
         scale: active ? 1.0 : 0.985,
         duration: const Duration(milliseconds: 220),
         curve: CadenzaCurves.ios,
-        child: child,
+        child: RepaintBoundary(child: child),
       ),
     );
   }

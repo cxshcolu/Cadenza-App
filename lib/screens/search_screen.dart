@@ -29,7 +29,10 @@ class SearchScreen extends ConsumerStatefulWidget {
 class _SearchScreenState extends ConsumerState<SearchScreen> {
   final _controller = TextEditingController();
   final _focusNode = FocusNode();
+  final ValueNotifier<bool> _focusNotifier = ValueNotifier<bool>(false);
+  final ValueNotifier<int> _coverVersion = ValueNotifier<int>(0);
   String? _filter;
+  String _activeQuery = '';
   bool _loading = false;
   String? _error;
   List<BrowseItem> _results = const [];
@@ -38,6 +41,13 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   Timer? _suggestDebounce;
   Timer? _searchDebounce;
   int _searchGen = 0;
+  int _suggestGen = 0;
+
+  // Cached browse home rankings so we don't re-sort on every rebuild
+  String? _moodsCacheKey;
+  List<(String, String, Color, Color)> _cachedMoods = const [];
+  String? _genresCacheKey;
+  List<(String, String, Color, Color)> _cachedGenres = const [];
 
   // Session-wide cached song covers for Mood & Genre cards
   static final Map<String, String> _cardCovers = {};
@@ -50,6 +60,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     ('Albums', 'albums'),
     ('Videos', 'videos'),
     ('Playlists', 'playlists'),
+    ('In My Library', 'library'),
   ];
 
   static const _moods = <(String, String, Color, Color)>[
@@ -77,11 +88,13 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   @override
   void initState() {
     super.initState();
-    _focusNode.addListener(() {
-      if (mounted) setState(() {});
-    });
+    _focusNode.addListener(_onFocusChanged);
     _loadRecent();
     _prefetchCardCovers();
+  }
+
+  void _onFocusChanged() {
+    _focusNotifier.value = _focusNode.hasFocus;
   }
 
   Future<void> _prefetchCardCovers() async {
@@ -105,7 +118,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
           }
         } catch (_) {}
       }));
-      if (mounted) setState(() {});
+      if (mounted) _coverVersion.value++;
     }
   }
 
@@ -296,9 +309,21 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     if (dismissKeyboard) _focusNode.unfocus();
 
     if (q.isEmpty) {
+      _searchGen++;
+      _suggestGen++;
       setState(() {
+        _activeQuery = '';
         _results = const [];
         _suggestions = const [];
+        _error = null;
+        _loading = false;
+      });
+      return;
+    }
+
+    if (_filter == 'library') {
+      setState(() {
+        _activeQuery = q;
         _error = null;
         _loading = false;
       });
@@ -347,6 +372,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     final gen = ++_searchGen;
     _saveRecent(q);
     setState(() {
+      _activeQuery = q;
       _loading = true;
       _error = null;
     });
@@ -374,6 +400,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         _results = ranked;
         _loading = false;
       });
+      // Silently pre-resolve the #1 search result stream so tapping Play starts near-0ms!
+      final topSong = ranked.where((b) => b.song != null).firstOrNull?.song;
+      if (topSong != null && cadenzaAudioHandler.streamResolver != null) {
+        unawaited(cadenzaAudioHandler.streamResolver!(topSong, forceRefresh: false).catchError((_) => null));
+      }
     } catch (_) {
       if (!mounted || gen != _searchGen) return;
       setState(() {
@@ -387,35 +418,43 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   void dispose() {
     _suggestDebounce?.cancel();
     _searchDebounce?.cancel();
+    _focusNode.removeListener(_onFocusChanged);
+    _focusNotifier.dispose();
+    _coverVersion.dispose();
     _controller.dispose();
     _focusNode.dispose();
     super.dispose();
   }
 
   void _onQueryChanged(String val) {
-    setState(() {});
     _suggestDebounce?.cancel();
     _searchDebounce?.cancel();
     final q = val.trim();
     if (q.isEmpty) {
-      setState(() {
-        _suggestions = const [];
-        _results = const [];
-        _error = null;
-        _loading = false;
-      });
+      _searchGen++;
+      _suggestGen++;
+      if (_activeQuery.isNotEmpty || _suggestions.isNotEmpty || _results.isNotEmpty || _loading || _error != null) {
+        setState(() {
+          _activeQuery = '';
+          _suggestions = const [];
+          _results = const [];
+          _error = null;
+          _loading = false;
+        });
+      }
       return;
     }
     if (InnerTubeService.parseYouTubeUrl(q) != null) return;
     if (q.length >= 2) {
-      _suggestDebounce = Timer(const Duration(milliseconds: 130), () async {
+      final sGen = ++_suggestGen;
+      _suggestDebounce = Timer(const Duration(milliseconds: 180), () async {
         final s = await ref.read(innerTubeProvider).fetchSearchSuggestions(q);
-        if (mounted && _controller.text.trim() == q) {
+        if (mounted && sGen == _suggestGen && _controller.text.trim() == q) {
           setState(() => _suggestions = s);
         }
       });
     }
-    _searchDebounce = Timer(const Duration(milliseconds: 340), () {
+    _searchDebounce = Timer(const Duration(milliseconds: 260), () {
       if (mounted && _controller.text.trim() == q) {
         _runSearch();
       }
@@ -424,13 +463,12 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = ref.watch(themeSettingsProvider);
-    final accent = theme.accent;
+    final accent = ref.watch(themeSettingsProvider.select((t) => t.accent));
     final playingId = ref.watch(playerProvider.select((p) => p.current?.id));
     final mq = MediaQuery.of(context);
     final top = math.max(mq.padding.top, mq.viewPadding.top);
-    final query = _controller.text.trim();
-    final showingResults = query.isNotEmpty && (_results.isNotEmpty || _loading || _error != null);
+    final query = _activeQuery;
+    final showingResults = query.isNotEmpty && (_filter == 'library' || _results.isNotEmpty || _loading || _error != null);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -464,86 +502,104 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
           ),
         ),
 
-        // Elevated Search Bar with focus accent rim
+        // Elevated Search Bar with focus accent rim (isolated ValueListenableBuilder -> zero page rebuilds on focus/typing)
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: CadenzaMetrics.gutter),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 200),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(18),
-              color: Colors.white.withValues(alpha: _focusNode.hasFocus ? 0.11 : 0.075),
-              border: Border.all(
-                color: _focusNode.hasFocus
-                    ? accent.withValues(alpha: 0.65)
-                    : Colors.white.withValues(alpha: 0.12),
-                width: _focusNode.hasFocus ? 1.25 : 0.9,
+          child: ValueListenableBuilder<bool>(
+            valueListenable: _focusNotifier,
+            builder: (_, hasFocus, child) => AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(18),
+                color: Colors.white.withValues(alpha: hasFocus ? 0.11 : 0.075),
+                border: Border.all(
+                  color: hasFocus
+                      ? accent.withValues(alpha: 0.65)
+                      : Colors.white.withValues(alpha: 0.12),
+                  width: hasFocus ? 1.25 : 0.9,
+                ),
+                boxShadow: hasFocus
+                    ? [
+                        BoxShadow(
+                          color: accent.withValues(alpha: 0.16),
+                          blurRadius: 18,
+                          offset: const Offset(0, 4),
+                        ),
+                      ]
+                    : null,
               ),
-              boxShadow: _focusNode.hasFocus
-                  ? [
-                      BoxShadow(
-                        color: accent.withValues(alpha: 0.16),
-                        blurRadius: 18,
-                        offset: const Offset(0, 4),
-                      ),
-                    ]
-                  : null,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.search_rounded,
+                    color: hasFocus ? accent : CadenzaColors.textSecondary,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 10),
+                  child!,
+                ],
+              ),
             ),
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
-            child: Row(
-              children: [
-                Icon(
-                  Icons.search_rounded,
-                  color: _focusNode.hasFocus ? accent : CadenzaColors.textSecondary,
-                  size: 20,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: TextField(
-                    controller: _controller,
-                    focusNode: _focusNode,
-                    style: const TextStyle(color: CadenzaColors.text, fontSize: 14.5, fontWeight: FontWeight.w500),
-                    textInputAction: TextInputAction.search,
-                    decoration: const InputDecoration(
-                      hintText: 'Songs, artists, albums, or YouTube link',
-                      hintStyle: TextStyle(color: CadenzaColors.textTertiary, fontSize: 13.5),
-                      border: InputBorder.none,
-                    ),
-                    onSubmitted: (_) => _runSearch(null, null, true),
-                    onChanged: _onQueryChanged,
-                  ),
-                ),
-                if (_controller.text.isNotEmpty)
-                  SpringTap(
-                    pressedScale: 0.86,
-                    onTap: () {
-                      _suggestDebounce?.cancel();
-                      _searchDebounce?.cancel();
-                      _controller.clear();
-                      setState(() {
-                        _filter = null;
-                        _suggestions = const [];
-                        _results = const [];
-                        _error = null;
-                        _loading = false;
-                      });
-                    },
-                    child: Container(
-                      width: 26,
-                      height: 26,
-                      decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.12),
-                        shape: BoxShape.circle,
+            child: Expanded(
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _controller,
+                      focusNode: _focusNode,
+                      style: const TextStyle(color: CadenzaColors.text, fontSize: 14.5, fontWeight: FontWeight.w500),
+                      textInputAction: TextInputAction.search,
+                      decoration: const InputDecoration(
+                        hintText: 'Songs, artists, albums, or YouTube link',
+                        hintStyle: TextStyle(color: CadenzaColors.textTertiary, fontSize: 13.5),
+                        border: InputBorder.none,
                       ),
-                      child: const Icon(Icons.close_rounded, size: 15, color: Colors.white),
+                      onSubmitted: (_) => _runSearch(null, null, true),
+                      onChanged: _onQueryChanged,
                     ),
                   ),
-              ],
+                  ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: _controller,
+                    builder: (_, val, _) {
+                      if (val.text.isEmpty) return const SizedBox.shrink();
+                      return SpringTap(
+                        pressedScale: 0.86,
+                        onTap: () {
+                          _suggestDebounce?.cancel();
+                          _searchDebounce?.cancel();
+                          _searchGen++;
+                          _suggestGen++;
+                          _controller.clear();
+                          setState(() {
+                            _activeQuery = '';
+                            _filter = null;
+                            _suggestions = const [];
+                            _results = const [];
+                            _error = null;
+                            _loading = false;
+                          });
+                        },
+                        child: Container(
+                          width: 26,
+                          height: 26,
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.12),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(Icons.close_rounded, size: 15, color: Colors.white),
+                        ),
+                      );
+                    },
+                  ),
+                ],
+              ),
             ),
           ),
         ),
 
         // Quick Search Suggestion Pills (FIXED: captures picked query before clearing list!)
-        if (query.isNotEmpty && _suggestions.isNotEmpty) ...[
+        if (_suggestions.isNotEmpty) ...[
           const SizedBox(height: 10),
           SizedBox(
             height: 34,
@@ -697,12 +753,84 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
               : _error != null
                   ? Center(child: Text(_error!, style: const TextStyle(color: CadenzaColors.textSecondary)))
                   : showingResults
-                      ? (_filter == null
-                          ? _buildGroupedSummary(query, accent, playingId)
-                          : _buildFlatResults(accent, playingId))
+                      ? (_filter == 'library'
+                          ? _buildLibrarySearchResults(query, accent, playingId)
+                          : _filter == null
+                              ? _buildGroupedSummary(query, accent, playingId)
+                              : _buildFlatResults(accent, playingId))
                       : _buildBrowseHome(accent),
         ),
       ],
+    );
+  }
+
+  Widget _buildLibrarySearchResults(String query, Color accent, String? playingId) {
+    final lib = ref.watch(libraryProvider);
+    final qLower = query.toLowerCase();
+    final seen = <String>{};
+    final matches = <SongItem>[];
+    for (final s in [
+      ...lib.likedSongs,
+      ...lib.downloads,
+      ...lib.playlists.expand((p) => p.songs),
+      ...lib.recent,
+    ]) {
+      if (s.id.isEmpty || !seen.add(s.id)) continue;
+      if (s.title.toLowerCase().contains(qLower) || s.artist.toLowerCase().contains(qLower)) {
+        matches.add(s);
+      }
+    }
+    if (matches.isEmpty) {
+      return Center(
+        child: Text(
+          'No matching tracks in your library for "$query".',
+          style: const TextStyle(color: CadenzaColors.textSecondary, fontSize: 13.5),
+        ),
+      );
+    }
+    return ListView.builder(
+      cacheExtent: 600,
+      padding: const EdgeInsets.fromLTRB(CadenzaMetrics.gutter, 4, CadenzaMetrics.gutter, 150),
+      itemCount: matches.length,
+      itemBuilder: (_, i) {
+        final s = matches[i];
+        final active = s.id == playingId;
+        return RepaintBoundary(
+          child: SpringTap(
+            pressedScale: 0.97,
+            onTap: () => ref.read(playerProvider.notifier).playList(matches, i),
+            child: ListTile(
+              contentPadding: const EdgeInsets.symmetric(vertical: 2),
+              leading: ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: s.thumbnail.isNotEmpty
+                    ? CachedNetworkImage(
+                        imageUrl: s.thumbnail,
+                        width: 46,
+                        height: 46,
+                        memCacheWidth: 144,
+                        memCacheHeight: 144,
+                        fit: BoxFit.cover,
+                      )
+                    : Container(width: 46, height: 46, color: CadenzaColors.surfaceElevated),
+              ),
+              title: Text(
+                s.title,
+                maxLines: 1,
+                overflow: TextOverflow.fade,
+                style: TextStyle(fontWeight: FontWeight.w700, color: active ? accent : CadenzaColors.text),
+              ),
+              subtitle: Text(
+                s.artist,
+                maxLines: 1,
+                overflow: TextOverflow.fade,
+                style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
+              ),
+              trailing: Icon(Icons.play_arrow_rounded, color: active ? accent : CadenzaColors.textSecondary),
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -731,6 +859,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     final playlists = rest.where((e) => e.kind == 'playlist').toList();
 
     return ListView(
+      cacheExtent: 600,
       padding: const EdgeInsets.fromLTRB(CadenzaMetrics.gutter, 4, CadenzaMetrics.gutter, 150),
       children: [
         if (topResult != null) ...[
@@ -817,10 +946,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     };
     final onAccent = accent.computeLuminance() > 0.65 ? const Color(0xFF0A0D14) : Colors.white;
 
-    return SpringTap(
-      pressedScale: 0.98,
-      onTap: () => _handleItemTap(item),
-      child: GlassSurface(
+    return RepaintBoundary(
+      child: SpringTap(
+        pressedScale: 0.98,
+        onTap: () => _handleItemTap(item),
+        child: GlassSurface(
         borderRadius: 22,
         child: Container(
           padding: const EdgeInsets.all(14),
@@ -842,7 +972,12 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                   width: 74,
                   height: 74,
                   child: item.thumbnail.isNotEmpty
-                      ? CachedNetworkImage(imageUrl: item.thumbnail, fit: BoxFit.cover)
+                      ? CachedNetworkImage(
+                          imageUrl: item.thumbnail,
+                          fit: BoxFit.cover,
+                          memCacheWidth: 192,
+                          memCacheHeight: 192,
+                        )
                       : Container(
                           color: CadenzaColors.surfaceElevated,
                           alignment: Alignment.center,
@@ -886,7 +1021,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                     Text(
                       item.title,
                       maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
+                      overflow: TextOverflow.fade,
                       style: const TextStyle(
                         fontSize: 18,
                         fontWeight: FontWeight.w800,
@@ -901,7 +1036,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                           ? '${item.song!.artist}${item.song!.formattedDuration.isNotEmpty ? ' · ${item.song!.formattedDuration}' : ''}'
                           : item.subtitle,
                       maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                      overflow: TextOverflow.fade,
                       style: const TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
                     ),
                   ],
@@ -931,6 +1066,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
             ],
           ),
         ),
+      ),
       ),
     );
   }
@@ -974,6 +1110,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   Widget _buildFlatResults(Color accent, String? playingId) {
     return ListView.builder(
+      cacheExtent: 600,
       padding: const EdgeInsets.fromLTRB(CadenzaMetrics.gutter, 4, CadenzaMetrics.gutter, 150),
       itemCount: _results.length,
       itemBuilder: (context, i) => _buildSongRow(_results[i], accent, playingId),
@@ -982,10 +1119,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   Widget _buildSongRow(BrowseItem item, Color accent, String? playingId) {
     final active = item.song != null && item.song!.id == playingId;
-    return SpringTap(
-      pressedScale: 0.985,
-      onTap: () => _handleItemTap(item),
-      child: Container(
+    return RepaintBoundary(
+      child: SpringTap(
+        pressedScale: 0.985,
+        onTap: () => _handleItemTap(item),
+        child: Container(
         margin: const EdgeInsets.only(bottom: 4),
         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
         decoration: BoxDecoration(
@@ -1001,7 +1139,12 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                 width: 50,
                 height: 50,
                 child: item.thumbnail.isNotEmpty
-                    ? CachedNetworkImage(imageUrl: item.thumbnail, fit: BoxFit.cover)
+                    ? CachedNetworkImage(
+                        imageUrl: item.thumbnail,
+                        fit: BoxFit.cover,
+                        memCacheWidth: 144,
+                        memCacheHeight: 144,
+                      )
                     : Container(
                         color: CadenzaColors.surfaceElevated,
                         alignment: Alignment.center,
@@ -1017,7 +1160,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                   Text(
                     item.title,
                     maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                    overflow: TextOverflow.fade,
                     style: TextStyle(
                       fontWeight: FontWeight.w700,
                       fontSize: 14.5,
@@ -1041,7 +1184,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                         child: Text(
                           item.song != null ? item.song!.artist : item.subtitle,
                           maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                          overflow: TextOverflow.fade,
                           style: const TextStyle(color: CadenzaColors.textSecondary, fontSize: 12.5),
                         ),
                       ),
@@ -1060,6 +1203,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
               Icon(Icons.chevron_right_rounded, color: Colors.white.withValues(alpha: 0.35), size: 20),
           ],
         ),
+      ),
       ),
     );
   }
@@ -1099,10 +1243,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     required String? coverUrl,
     required VoidCallback onTap,
   }) {
-    return SpringTap(
-      pressedScale: 0.96,
-      onTap: onTap,
-      child: ClipRRect(
+    return RepaintBoundary(
+      child: SpringTap(
+        pressedScale: 0.96,
+        onTap: onTap,
+        child: ClipRRect(
         borderRadius: BorderRadius.circular(18),
         child: Container(
           decoration: BoxDecoration(
@@ -1157,6 +1302,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                           ? CachedNetworkImage(
                               imageUrl: coverUrl,
                               fit: BoxFit.cover,
+                              memCacheWidth: 144,
+                              memCacheHeight: 144,
                               fadeInDuration: const Duration(milliseconds: 220),
                               placeholder: (_, _) => Container(
                                 color: Colors.black.withValues(alpha: 0.28),
@@ -1199,7 +1346,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                     Text(
                       label,
                       maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
+                      overflow: TextOverflow.fade,
                       style: const TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w800,
@@ -1215,11 +1362,14 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
           ),
         ),
       ),
+      ),
     );
   }
 
   List<(String, String, Color, Color)> _orderedMoods(LibraryState lib) {
     final now = DateTime.now();
+    final cacheKey = '${now.year}-${now.month}-${now.day}-${now.hour}-${lib.recent.length}-${lib.likedSongs.length}';
+    if (_moodsCacheKey == cacheKey && _cachedMoods.isNotEmpty) return _cachedMoods;
     final hour = now.hour;
     final daySeed = now.year * 366 + now.month * 31 + now.day;
     final corpus = [
@@ -1258,11 +1408,15 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       scored.add((i, score, m));
     }
     scored.sort((a, b) => b.$2.compareTo(a.$2));
-    return scored.map((e) => e.$3).toList();
+    _moodsCacheKey = cacheKey;
+    _cachedMoods = scored.map((e) => e.$3).toList();
+    return _cachedMoods;
   }
 
   List<(String, String, Color, Color)> _orderedGenres(LibraryState lib, AppPrefs prefs) {
     final now = DateTime.now();
+    final cacheKey = '${now.year}-${now.month}-${now.day}-${lib.recent.length}-${lib.likedSongs.length}-${prefs.tasteGenres.length}';
+    if (_genresCacheKey == cacheKey && _cachedGenres.isNotEmpty) return _cachedGenres;
     final daySeed = now.year * 366 + now.month * 31 + now.day;
     final prefLower = prefs.tasteGenres.map((g) => g.toLowerCase()).toSet();
     final corpus = [
@@ -1295,7 +1449,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       scored.add((i, score, g));
     }
     scored.sort((a, b) => b.$2.compareTo(a.$2));
-    return scored.map((e) => e.$3).toList();
+    _genresCacheKey = cacheKey;
+    _cachedGenres = scored.map((e) => e.$3).toList();
+    return _cachedGenres;
   }
 
   String? _tasteCoverFor(String label, LibraryState lib) {
@@ -1317,6 +1473,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     final genres = _orderedGenres(lib, prefs);
 
     return ListView(
+      cacheExtent: 600,
       padding: const EdgeInsets.fromLTRB(CadenzaMetrics.gutter, 4, CadenzaMetrics.gutter, 150),
       children: [
         if (_recent.isNotEmpty) ...[
@@ -1383,58 +1540,65 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
           style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: CadenzaColors.text, letterSpacing: -0.3),
         ),
         const SizedBox(height: 10),
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          padding: EdgeInsets.zero,
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 2,
-            mainAxisSpacing: 11,
-            crossAxisSpacing: 11,
-            mainAxisExtent: 92,
+        ValueListenableBuilder<int>(
+          valueListenable: _coverVersion,
+          builder: (_, _, _) => Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                padding: EdgeInsets.zero,
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  mainAxisSpacing: 11,
+                  crossAxisSpacing: 11,
+                  mainAxisExtent: 92,
+                ),
+                itemCount: moods.length,
+                itemBuilder: (_, i) {
+                  final (label, seedQ, c1, c2) = moods[i];
+                  return _buildDiscoverCard(
+                    label: label,
+                    tag: 'Mood',
+                    c1: c1,
+                    c2: c2,
+                    coverUrl: _tasteCoverFor(label, lib),
+                    onTap: () => _runSearch(seedQ, 'songs', true),
+                  );
+                },
+              ),
+              const SizedBox(height: 24),
+              const Text(
+                'Explore Genres',
+                style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: CadenzaColors.text, letterSpacing: -0.3),
+              ),
+              const SizedBox(height: 10),
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                padding: EdgeInsets.zero,
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  mainAxisSpacing: 11,
+                  crossAxisSpacing: 11,
+                  mainAxisExtent: 92,
+                ),
+                itemCount: genres.length,
+                itemBuilder: (_, i) {
+                  final (label, seedQ, c1, c2) = genres[i];
+                  return _buildDiscoverCard(
+                    label: label,
+                    tag: 'Genre',
+                    c1: c1,
+                    c2: c2,
+                    coverUrl: _tasteCoverFor(label, lib),
+                    onTap: () => _runSearch(label, 'songs', true),
+                  );
+                },
+              ),
+            ],
           ),
-          itemCount: moods.length,
-          itemBuilder: (_, i) {
-            final (label, seedQ, c1, c2) = moods[i];
-            return _buildDiscoverCard(
-              label: label,
-              tag: 'Mood',
-              c1: c1,
-              c2: c2,
-              coverUrl: _tasteCoverFor(label, lib),
-              onTap: () => _runSearch(seedQ, 'songs', true),
-            );
-          },
-        ),
-        const SizedBox(height: 24),
-
-        const Text(
-          'Explore Genres',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: CadenzaColors.text, letterSpacing: -0.3),
-        ),
-        const SizedBox(height: 10),
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          padding: EdgeInsets.zero,
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 2,
-            mainAxisSpacing: 11,
-            crossAxisSpacing: 11,
-            mainAxisExtent: 92,
-          ),
-          itemCount: genres.length,
-          itemBuilder: (_, i) {
-            final (label, seedQ, c1, c2) = genres[i];
-            return _buildDiscoverCard(
-              label: label,
-              tag: 'Genre',
-              c1: c1,
-              c2: c2,
-              coverUrl: _tasteCoverFor(label, lib),
-              onTap: () => _runSearch(label, 'songs', true),
-            );
-          },
         ),
       ],
     );
