@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/song.dart';
+import '../providers/library_provider.dart';
 import '../providers/music_provider.dart';
 import '../providers/player_provider.dart';
 import '../providers/prefs_provider.dart';
@@ -995,6 +996,36 @@ class _ArtistScreenState extends ConsumerState<ArtistScreen> {
     );
   }
 
+  Future<void> _saveAlbumToPlaylists(BrowseItem item) async {
+    final lib = ref.read(libraryProvider);
+    final already = lib.playlists.any(
+      (p) => p.name.trim().toLowerCase() == item.title.trim().toLowerCase(),
+    );
+    if (already) {
+      ref.read(toastProvider.notifier).show('"${item.title}" is already in your Playlists');
+      return;
+    }
+    HapticFeedback.selectionClick();
+    ref.read(toastProvider.notifier).show('Saving "${item.title}" to Playlists...');
+    try {
+      final col = await ref.read(innerTubeProvider).fetchCollection(item.id);
+      if (!mounted) return;
+      if (col.songs.isEmpty) {
+        ref.read(toastProvider.notifier).show('Could not load tracks for "${item.title}"');
+        return;
+      }
+      final title = col.title.isNotEmpty ? col.title : item.title;
+      await ref.read(libraryProvider.notifier).saveQueueAsPlaylist(title, col.songs);
+      if (mounted) {
+        ref.read(toastProvider.notifier).show('Saved "$title" (${col.songs.length} tracks) to Playlists');
+      }
+    } catch (_) {
+      if (mounted) {
+        ref.read(toastProvider.notifier).show('Could not save "${item.title}" right now');
+      }
+    }
+  }
+
   Widget _buildShelfCarousel({
     required BuildContext context,
     required HomeSection shelf,
@@ -1180,42 +1211,86 @@ class _ArtistScreenState extends ConsumerState<ArtistScreen> {
                 crossAxisAlignment:
                     roundArt ? CrossAxisAlignment.center : CrossAxisAlignment.start,
                 children: [
-                  Hero(
-                    tag: heroTag,
-                    child: Container(
-                      width: cardSize,
-                      height: cardSize,
-                      decoration: BoxDecoration(
-                        shape: roundArt ? BoxShape.circle : BoxShape.rectangle,
-                        borderRadius: roundArt ? null : BorderRadius.circular(14),
-                        border: Border.all(
-                          color: Colors.white.withValues(alpha: 0.10),
-                          width: 0.9,
-                        ),
-                        boxShadow: [
-                          BoxShadow(
-                            color: Colors.black.withValues(alpha: 0.36),
-                            blurRadius: 16,
-                            offset: const Offset(0, 7),
-                          ),
-                        ],
-                      ),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(roundArt ? cardSize / 2 : 13.5),
-                        child: it.thumbnail.isNotEmpty
-                            ? CachedNetworkImage(
-                                imageUrl: it.thumbnail,
-                                fit: BoxFit.cover,
-                                memCacheWidth: 320,
-                                memCacheHeight: 320,
-                              )
-                            : Container(
-                                color: CadenzaColors.surfaceElevated,
-                                alignment: Alignment.center,
-                                child: CadenzaMark(size: 30, arcColor: accent),
+                  Stack(
+                    children: [
+                      Hero(
+                        tag: heroTag,
+                        child: Container(
+                          width: cardSize,
+                          height: cardSize,
+                          decoration: BoxDecoration(
+                            shape: roundArt ? BoxShape.circle : BoxShape.rectangle,
+                            borderRadius: roundArt ? null : BorderRadius.circular(14),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.10),
+                              width: 0.9,
+                            ),
+                            boxShadow: [
+                              BoxShadow(
+                                color: Colors.black.withValues(alpha: 0.36),
+                                blurRadius: 16,
+                                offset: const Offset(0, 7),
                               ),
+                            ],
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(roundArt ? cardSize / 2 : 13.5),
+                            child: it.thumbnail.isNotEmpty
+                                ? CachedNetworkImage(
+                                    imageUrl: it.thumbnail,
+                                    fit: BoxFit.cover,
+                                    memCacheWidth: 320,
+                                    memCacheHeight: 320,
+                                  )
+                                : Container(
+                                    color: CadenzaColors.surfaceElevated,
+                                    alignment: Alignment.center,
+                                    child: CadenzaMark(size: 30, arcColor: accent),
+                                  ),
+                          ),
+                        ),
                       ),
-                    ),
+                      if (!roundArt && it.song == null)
+                        Positioned(
+                          right: 7,
+                          bottom: 7,
+                          child: Consumer(
+                            builder: (_, cRef, _) {
+                              final saved = cRef.watch(libraryProvider.select(
+                                (l) => l.playlists.any(
+                                  (p) => p.name.trim().toLowerCase() == it.title.trim().toLowerCase(),
+                                ),
+                              ));
+                              return GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () => _saveAlbumToPlaylists(it),
+                                child: Container(
+                                  width: 30,
+                                  height: 30,
+                                  decoration: BoxDecoration(
+                                    color: saved
+                                        ? accent
+                                        : Colors.black.withValues(alpha: 0.68),
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: saved
+                                          ? accent
+                                          : Colors.white.withValues(alpha: 0.24),
+                                      width: 0.9,
+                                    ),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Icon(
+                                    saved ? Icons.bookmark_rounded : Icons.bookmark_add_outlined,
+                                    size: 16,
+                                    color: saved ? Colors.black : Colors.white,
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                    ],
                   ),
                   const SizedBox(height: 10),
                   Text(

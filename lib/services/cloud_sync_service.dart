@@ -278,24 +278,27 @@ class CloudSyncService {
     required String userid,
     required SongItem song,
     required int playedAtMs,
+    int? listenedSecs,
     String? customUrl,
     String? customAnonKey,
   }) async {
     final url = _url(customUrl);
     final key = _key(customAnonKey);
     if (url.isEmpty || key.isEmpty || !userid.startsWith('CD-')) return;
+    final secs = (listenedSecs ?? 0).clamp(0, 86400);
+    if (secs <= 0) return;
     try {
       final row = {
         'userid': userid,
         'song_id': song.id,
         'song_json': _toDesktopCompatibleSongJson(song),
-        'duration_secs': song.durationSecs ?? 180,
+        'duration_secs': secs,
         'played_at': playedAtMs,
       };
       await _http
           .post(
             Uri.parse('$url/rest/v1/user_listening_history?on_conflict=userid,song_id,played_at'),
-            headers: _headers(key, json: true, prefer: 'resolution=ignore-duplicates,return=minimal'),
+            headers: _headers(key, json: true, prefer: 'resolution=merge-duplicates,return=minimal'),
             body: jsonEncode(row),
           )
           .timeout(const Duration(seconds: 10));

@@ -15,6 +15,7 @@ import '../services/track_quality_filter.dart';
 import '../theme/cadenza_theme.dart';
 import '../widgets/cadenza_mark.dart';
 import '../widgets/cadenza_motion.dart';
+import '../widgets/cadenza_visuals.dart';
 import '../widgets/glass_surface.dart';
 import 'artist_screen.dart';
 import 'collection_screen.dart';
@@ -749,7 +750,22 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
         Expanded(
           child: _loading
-              ? Center(child: CircularProgressIndicator(color: accent, strokeWidth: 2.5))
+              ? ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
+                  children: const [
+                    ShimmerSkeleton(height: 112, borderRadius: 18),
+                    SizedBox(height: 18),
+                    ShimmerSkeleton(width: 110, height: 16, borderRadius: 6),
+                    SizedBox(height: 10),
+                    ShimmerSkeleton(height: 58, borderRadius: 14),
+                    SizedBox(height: 8),
+                    ShimmerSkeleton(height: 58, borderRadius: 14),
+                    SizedBox(height: 8),
+                    ShimmerSkeleton(height: 58, borderRadius: 14),
+                    SizedBox(height: 8),
+                    ShimmerSkeleton(height: 58, borderRadius: 14),
+                  ],
+                )
               : _error != null
                   ? Center(child: Text(_error!, style: const TextStyle(color: CadenzaColors.textSecondary)))
                   : showingResults

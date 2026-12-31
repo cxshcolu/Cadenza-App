@@ -417,7 +417,6 @@ class SmoothKaraokeLine extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final fullText = line.text;
-    final spans = effectiveWordSpans(line, lineEnd);
     final baseStyle = TextStyle(
       fontFamily: fontFamily,
       fontSize: fontSize,
@@ -427,7 +426,28 @@ class SmoothKaraokeLine extends StatelessWidget {
       color: Colors.white,
     );
 
-    if (spans.isEmpty || fullText.isEmpty) {
+    // Line-synced lyrics (without real per-word timestamps): render crisp illuminated text with NO fill-up sweep animation
+    if (!line.hasWordSync || fullText.isEmpty) {
+      return Text(
+        fullText,
+        textAlign: textAlign,
+        maxLines: maxLines,
+        overflow: maxLines != null ? TextOverflow.fade : null,
+        style: baseStyle.copyWith(
+          shadows: bloom
+              ? [
+                  Shadow(
+                    color: Colors.white.withValues(alpha: 0.28),
+                    blurRadius: 14,
+                  ),
+                ]
+              : null,
+        ),
+      );
+    }
+
+    final spans = effectiveWordSpans(line, lineEnd);
+    if (spans.isEmpty) {
       return Text(
         fullText,
         textAlign: textAlign,
@@ -678,13 +698,19 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !widget.lyrics.synced) return;
-      final offsetMs = ref.read(themeSettingsProvider).lyricsOffsetMs;
+      final offsetMs = _currentOffsetMs();
       final active = _activeIndex(offsetMs);
       if (active >= 0) {
         _lastActive = active;
         _scrollToLine(active, instant: true);
       }
     });
+  }
+
+  int _currentOffsetMs() {
+    final pbOffset = ref.read(playbackPrefsProvider).effectiveLyricsOffsetMs(widget.song?.id);
+    final themeOffset = ref.read(themeSettingsProvider).lyricsOffsetMs;
+    return pbOffset + themeOffset;
   }
 
   /// Critically-damped spring step matching Desktop `damped_step(x, v, target, smooth_time, dt)`.
@@ -739,7 +765,7 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     final elapsedUs = now.difference(_anchorTime).inMicroseconds;
     final next = _anchorPos + Duration(microseconds: (elapsedUs * widget.speed).round());
     if ((next - _smoothPos).inMilliseconds.abs() >= 16 || staggerMoved) {
-      final offsetMs = ref.read(themeSettingsProvider).lyricsOffsetMs;
+      final offsetMs = _currentOffsetMs();
       final active = _activeIndexFor(next, offsetMs);
       final lineChanged = widget.lyrics.synced && active != _lastActive && active >= 0;
       setState(() {
@@ -801,7 +827,7 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
       _ticker.stop();
     }
 
-    final offsetMs = ref.read(themeSettingsProvider).lyricsOffsetMs;
+    final offsetMs = _currentOffsetMs();
     final active = _activeIndex(offsetMs);
     if (widget.lyrics.synced && active != _lastActive && active >= 0) {
       _prevActive = _lastActive;
@@ -874,12 +900,19 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
   Widget build(BuildContext context) {
     final romanizeOn = ref.watch(playbackPrefsProvider.select((s) => s.romanizeLyrics));
     final translateOn = ref.watch(playbackPrefsProvider.select((s) => s.lyricsTranslateEnabled));
-    final translatedLines = (translateOn && widget.song != null)
+    final subMode = ref.watch(playbackPrefsProvider.select((s) => s.lyricsSubMode));
+    final pbOffsetMs = ref.watch(
+      playbackPrefsProvider.select((s) => s.effectiveLyricsOffsetMs(widget.song?.id)),
+    );
+    final wantTranslate =
+        subMode == 'translation' || (subMode == 'auto' && translateOn);
+    final translatedLines = (wantTranslate && widget.song != null)
         ? (ref.watch(songLyricsTranslationProvider((widget.song!, widget.lyrics))).asData?.value ?? const <String>[])
         : const <String>[];
     final theme = ref.watch(themeSettingsProvider);
-    final pos = _adjustedPos(theme.lyricsOffsetMs);
-    final activeIdx = _activeIndex(theme.lyricsOffsetMs);
+    final effectiveOffsetMs = pbOffsetMs + theme.lyricsOffsetMs;
+    final pos = _adjustedPos(effectiveOffsetMs);
+    final activeIdx = _activeIndex(effectiveOffsetMs);
     final showIntroDots = widget.lyrics.synced &&
         widget.lyrics.lines.isNotEmpty &&
         activeIdx == -1 &&
@@ -949,6 +982,7 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
                       pos,
                       theme,
                       romanizeOn,
+                      subMode,
                       i < translatedLines.length ? translatedLines[i] : null,
                       translatedLines,
                       distinctAgents,
@@ -1021,6 +1055,7 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
     Duration pos,
     ThemeSettings theme,
     bool romanizeOn,
+    String subMode,
     String? translatedLine,
     List<String> allTranslatedLines,
     List<String> distinctAgents,
@@ -1127,19 +1162,37 @@ class _SyncedLyricsViewState extends ConsumerState<SyncedLyricsView>
           );
 
     // Prefer Apple Music's official embedded translation/sub-line (matching Desktop!),
-    // falling back to local romanization only when no embedded sub-line exists.
+    // controlled by 1-tap lyricsSubMode ('auto' | 'translation' | 'romanize' | 'off').
     final embeddedSub = (line.subText != null &&
             line.subText!.trim().isNotEmpty &&
             line.subText!.trim().toLowerCase() != line.text.trim().toLowerCase())
         ? line.subText!.trim()
         : null;
-    final roman = romanizeOn ? (embeddedSub ?? romanizeIfNonLatin(line.text)) : embeddedSub;
-    final cleanTrans = (translatedLine != null &&
-            translatedLine.trim().isNotEmpty &&
-            translatedLine.trim().toLowerCase() != line.text.trim().toLowerCase() &&
-            translatedLine.trim().toLowerCase() != (roman ?? '').toLowerCase())
-        ? translatedLine.trim()
-        : null;
+    final String? roman;
+    final String? cleanTrans;
+    if (subMode == 'off') {
+      roman = null;
+      cleanTrans = null;
+    } else if (subMode == 'romanize') {
+      roman = romanizeIfNonLatin(line.text) ?? embeddedSub;
+      cleanTrans = null;
+    } else if (subMode == 'translation') {
+      roman = embeddedSub;
+      cleanTrans = (translatedLine != null &&
+              translatedLine.trim().isNotEmpty &&
+              translatedLine.trim().toLowerCase() != line.text.trim().toLowerCase() &&
+              translatedLine.trim().toLowerCase() != (roman ?? '').toLowerCase())
+          ? translatedLine.trim()
+          : null;
+    } else {
+      roman = romanizeOn ? (embeddedSub ?? romanizeIfNonLatin(line.text)) : embeddedSub;
+      cleanTrans = (translatedLine != null &&
+              translatedLine.trim().isNotEmpty &&
+              translatedLine.trim().toLowerCase() != line.text.trim().toLowerCase() &&
+              translatedLine.trim().toLowerCase() != (roman ?? '').toLowerCase())
+          ? translatedLine.trim()
+          : null;
+    }
     final Widget bodyWithRoman = (roman == null && cleanTrans == null)
         ? textWidget
         : Column(

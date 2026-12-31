@@ -9,6 +9,7 @@ import '../services/lyrics_service.dart';
 import 'account_provider.dart';
 import 'music_provider.dart';
 import 'playback_prefs_provider.dart';
+import 'prefs_provider.dart';
 
 final libraryDbProvider = Provider<LibraryDb>((ref) => LibraryDb());
 final lyricsServiceProvider = Provider<LyricsService>((ref) => LyricsService());
@@ -160,6 +161,7 @@ class LibraryController extends Notifier<LibraryState> {
         cloud.fetchCloudLikedState(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey),
         cloud.fetchCloudPlaylistsState(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey),
         cloud.fetchCloudHistory(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey),
+        cloud.fetchSyncState(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey),
       ]);
 
       final cloudLikedState = results[0] as ({List<SongItem> active, Set<String> unlikedIds});
@@ -169,7 +171,56 @@ class LibraryController extends Notifier<LibraryState> {
       final cloudPlaylists = cloudPlState.active;
       final deletedPlaylistIds = cloudPlState.deletedIds;
       final cloudHistory = results[2] as List<({SongItem song, int playedAt, int durationSecs})>;
+      final syncState = results[3] as Map<String, dynamic>?;
       final allCloudIds = <String>{...cloudPlaylists.map((p) => p.id), ...deletedPlaylistIds};
+
+      // Sync followed artists & permanently unlocked badges from Supabase `user_sync_state.prefs_json`
+      final prefsMap = syncState?['prefs_json'];
+      final prefsNotifier = ref.read(appPrefsProvider.notifier);
+      if (prefsMap is Map && prefsMap['followedArtists'] is List) {
+        final remoteFollowed = (prefsMap['followedArtists'] as List)
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList();
+        await prefsNotifier.applyCloudFollowedArtists(remoteFollowed);
+      } else {
+        final localFollowed = ref.read(appPrefsProvider).followedArtists;
+        if (localFollowed.isNotEmpty) {
+          final mergedPrefs = Map<String, dynamic>.from(
+            prefsMap is Map ? prefsMap : const <String, dynamic>{},
+          );
+          mergedPrefs['followedArtists'] = localFollowed;
+          unawaited(cloud.upsertSyncState(
+            userid: cid,
+            prefsJson: mergedPrefs,
+            customUrl: acc.supabaseUrl,
+            customAnonKey: acc.supabaseAnonKey,
+          ));
+        }
+      }
+      final remoteBadges = <String>[
+        if (prefsMap is Map && prefsMap['unlockedBadges'] is List)
+          ...(prefsMap['unlockedBadges'] as List)
+              .map((e) => e.toString().trim())
+              .where((e) => e.isNotEmpty),
+      ];
+      if (remoteBadges.isNotEmpty) {
+        await prefsNotifier.mergeUnlockedBadges(remoteBadges, pushToCloud: false);
+      }
+      final localBadges = ref.read(appPrefsProvider).syncedUnlockedBadges;
+      if (localBadges.any((id) => !remoteBadges.contains(id))) {
+        final union = <String>{...remoteBadges, ...localBadges}.toList()..sort();
+        final mergedPrefs = Map<String, dynamic>.from(
+          prefsMap is Map ? prefsMap : const <String, dynamic>{},
+        );
+        mergedPrefs['unlockedBadges'] = union;
+        unawaited(cloud.upsertSyncState(
+          userid: cid,
+          prefsJson: mergedPrefs,
+          customUrl: acc.supabaseUrl,
+          customAnonKey: acc.supabaseAnonKey,
+        ));
+      }
 
       // Remove any songs unliked on another device so they stay unliked
       for (final unlikedId in unlikedIds) {

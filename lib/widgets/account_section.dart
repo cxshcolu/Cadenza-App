@@ -4,13 +4,17 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/account_provider.dart';
+import '../providers/audio_lab_provider.dart';
+import '../providers/library_provider.dart';
 import '../providers/prefs_provider.dart';
 import '../providers/toast_provider.dart';
 import '../services/discord_rpc_service.dart';
 import '../theme/cadenza_theme.dart';
+import 'cadenza_badges.dart';
 import 'cadenza_icon.dart';
 import 'cadenza_motion.dart';
 import 'glass_surface.dart';
+import 'gmail_logo.dart';
 
 enum _AccountConfirm { signOut, unbindDiscord, unbindGoogle }
 
@@ -71,9 +75,19 @@ class _AccountSectionState extends ConsumerState<AccountSection> {
     final gBound = acc.googleBound;
     final signedIn = dcBound || gBound;
 
-    final displayName = prefs.profileName.isNotEmpty
-        ? prefs.profileName
-        : (acc.discordDisplayName ?? discord.displayName ?? acc.googleName ?? 'Cadenza Listener');
+    final rawProfile = prefs.profileName.trim();
+    final hasCustomName = rawProfile.isNotEmpty &&
+        rawProfile.toLowerCase() != 'listener' &&
+        rawProfile.toLowerCase() != 'cadenza listener';
+    final displayName = hasCustomName
+        ? rawProfile
+        : (acc.discordDisplayName ??
+            discord.displayName ??
+            acc.googleName ??
+            acc.discordUsername ??
+            discord.username ??
+            acc.googleEmail?.split('@').first ??
+            'Cadenza Listener');
     final handle = signedIn ? (acc.discordUsername ?? discord.username ?? acc.googleEmail) : null;
     final subtitleLine = (handle != null && handle.isNotEmpty)
         ? '${handle.contains('@') ? handle : '@$handle'} · Member since ${acc.memberSince}'
@@ -294,6 +308,59 @@ class _AccountSectionState extends ConsumerState<AccountSection> {
                             ),
                           ],
                         ),
+                        // Top 3 Unlocked Trophy Badges pinned directly on the Profile Identity Card
+                        Builder(
+                          builder: (_) {
+                            final lib = ref.watch(libraryProvider);
+                            final audioQuality = ref.watch(audioLabProvider.select((a) => a.audioQuality));
+                            final badges = evaluateCadenzaBadges(
+                              stats: lib.stats,
+                              likedCount: lib.likedSongs.length,
+                              playlistCount: lib.playlists.length,
+                              hasAccount: signedIn,
+                              hasDiscordOrConnect: dcBound,
+                              usesLossless: audioQuality == 'lossless',
+                              followedArtistsCount: prefs.followedArtists.length,
+                              downloadsCount: lib.downloads.length,
+                              syncedUnlockedIds: prefs.syncedUnlockedBadges.toSet(),
+                            );
+                            final topUnlocked = badges.where((b) => b.unlocked).take(3).toList();
+                            if (topUnlocked.isEmpty) return const SizedBox.shrink();
+                            return Padding(
+                              padding: const EdgeInsets.only(top: 10),
+                              child: Wrap(
+                                spacing: 7,
+                                runSpacing: 7,
+                                children: [
+                                  for (final b in topUnlocked)
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                                      decoration: BoxDecoration(
+                                        color: b.tint.withValues(alpha: 0.14),
+                                        borderRadius: BorderRadius.circular(9),
+                                        border: Border.all(color: b.tint.withValues(alpha: 0.38)),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(b.icon, size: 12.5, color: b.tint),
+                                          const SizedBox(width: 5),
+                                          Text(
+                                            b.title,
+                                            style: const TextStyle(
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w700,
+                                              color: Colors.white,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
                       ],
                     ),
                   ),
@@ -446,7 +513,7 @@ class _AccountSectionState extends ConsumerState<AccountSection> {
                   border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
                 ),
                 alignment: Alignment.center,
-                child: const CadenzaIcon(CadenzaIcons.google, size: 19, color: Colors.white),
+                child: const GmailLogo(size: 21),
               ),
               const SizedBox(width: 13),
               Expanded(
@@ -583,6 +650,7 @@ class _AccountSectionState extends ConsumerState<AccountSection> {
     final selected = Set<String>.from(current);
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       backgroundColor: Colors.transparent,
       builder: (_) => StatefulBuilder(
         builder: (ctx, setSheetState) => Padding(

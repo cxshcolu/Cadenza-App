@@ -209,6 +209,14 @@ class SoundCloudService {
       if (wantDur != null && durSecs != null && wantDur >= 60.0 && durSecs <= 35.0) {
         continue;
       }
+      // Hard-reject sped-up, slowed, nightcore, remix, cover, karaoke, 8D uploads unless explicitly requested
+      if (_hasUnwantedVariant(song.title, candTitle)) {
+        continue;
+      }
+      // Reject wild duration mismatches (e.g. sped-up / slowed edits are typically 20-45s shorter/longer)
+      if (wantDur != null && durSecs != null && wantDur >= 60.0 && (durSecs - wantDur).abs() > 22.0) {
+        continue;
+      }
 
       final ct = _normalize(candTitle);
       final ca = _normalize(candArtist);
@@ -278,6 +286,20 @@ class SoundCloudService {
     }
 
     return best;
+  }
+
+  bool _hasUnwantedVariant(String wantTitle, String candTitle) {
+    final w = wantTitle.toLowerCase();
+    final c = candTitle.toLowerCase();
+    const tags = [
+      'sped up', 'speed up', 'speedup', 'nightcore', 'slowed', 'reverb',
+      '8d', 'pitched', 'tiktok', 'remix', 'mashup', 'cover', 'karaoke',
+      'instrumental', 'chipmunk', 'bass boosted', 'lo-fi', 'lofi',
+    ];
+    for (final tag in tags) {
+      if (c.contains(tag) && !w.contains(tag)) return true;
+    }
+    return false;
   }
 
   String _stripNoiseTags(String s) {

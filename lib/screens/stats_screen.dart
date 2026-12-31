@@ -9,9 +9,11 @@ import '../providers/account_provider.dart';
 import '../providers/audio_lab_provider.dart';
 import '../providers/library_provider.dart';
 import '../providers/player_provider.dart';
+import '../providers/prefs_provider.dart';
 import '../services/connect_service.dart';
 import '../services/discord_rpc_service.dart';
 import '../services/library_db.dart';
+import '../services/wrapped_soundtrack_player.dart';
 import '../theme/cadenza_theme.dart';
 import '../widgets/cadenza_badges.dart';
 import '../widgets/cadenza_motion.dart';
@@ -31,6 +33,7 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
   ListeningStats? _monthStats;
   bool _loadingMonth = false;
   bool _badgesExpanded = false;
+  ({DateTime date, int count})? _selectedHeatDay;
 
   static const _shortMonths = [
     'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
@@ -66,10 +69,22 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
     final stats = (_selectedMonth != null && _monthStats != null) ? _monthStats! : allStats;
     final top = MediaQuery.of(context).padding.top;
 
-    final hours = stats.totalMinutes ~/ 60;
+    final totalSecs = stats.totalSeconds;
+    final days = stats.totalMinutes ~/ 1440;
+    final hours = (stats.totalMinutes % 1440) ~/ 60;
     final remMins = stats.totalMinutes % 60;
-    final timeLabel = hours > 0 ? '${hours}h ${remMins}m' : '${remMins}m';
-    final avgMins = stats.totalPlays > 0 ? (stats.totalSeconds / 60.0 / stats.totalPlays) : 0.0;
+    final remSecs = totalSecs % 60;
+    final timeLabel = days > 0
+        ? '${days}d ${hours}h ${remMins}m'
+        : hours > 0
+            ? '${hours}h ${remMins}m'
+            : remMins > 0
+                ? '${remMins}m ${remSecs}s'
+                : '${remSecs}s';
+    final avgMins = stats.totalPlays > 0 ? (totalSecs / 60.0 / stats.totalPlays) : 0.0;
+    final timeSub = days > 0
+        ? '${(stats.totalMinutes / 60.0).toStringAsFixed(1)}h · Active playback'
+        : '${stats.totalMinutes} min · Active playback';
     final likedCount = lib.likedSongs.length;
     final maxArtistPlays = stats.topArtists.isNotEmpty ? stats.topArtists.first.plays : 1;
     final now = DateTime.now();
@@ -84,6 +99,7 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
     final dc = ref.watch(discordRpcProvider);
     final connect = ref.watch(connectProvider);
     final audioQuality = ref.watch(audioLabProvider.select((a) => a.audioQuality));
+    final appPrefs = ref.watch(appPrefsProvider);
     final badges = evaluateCadenzaBadges(
       stats: allStats,
       likedCount: likedCount,
@@ -91,9 +107,20 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
       hasAccount: acc.isSignedIn,
       hasDiscordOrConnect: dc.isConnected || connect.devices.length > 1,
       usesLossless: audioQuality == 'lossless',
+      followedArtistsCount: appPrefs.followedArtists.length,
+      downloadsCount: lib.downloads.length,
+      syncedUnlockedIds: appPrefs.syncedUnlockedBadges.toSet(),
     );
     final unlockedNow = isPastMonth || isMonthlyWrappedUnlocked();
-    final daysLeft = daysRemainingInMonth();
+    if (unlockedNow) {
+      final topWrapped = (stats.monthTopTracks.isNotEmpty ? stats.monthTopTracks : stats.topTracks)
+          .take(4)
+          .map((e) => SongItem(id: e.id, title: e.title, artist: e.subtitle, thumbnail: e.thumbnail))
+          .toList();
+      if (topWrapped.isNotEmpty) {
+        WrappedSoundtrackPlayer.warmUpSongs(topWrapped);
+      }
+    }
     final wrappedMonth = _selectedMonth != null
         ? currentWrappedMonthName(DateTime(_selectedMonth!.year, _selectedMonth!.month, 1))
         : currentWrappedMonthName();
@@ -238,7 +265,7 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
         ],
         const SizedBox(height: 14),
 
-        // Monthly Wrapped Banner (unlocks last 7 days of each month; long-press countdown to preview anytime)
+        // Monthly Wrapped Banner (only visible during the last 3 days of the month or when viewing a past month)
         if (unlockedNow)
           _AnimatedWrappedBannerCard(
             wrappedMonth: wrappedMonth,
@@ -248,31 +275,6 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
                 if (t.thumbnail.isNotEmpty) t.thumbnail,
             ],
             onTap: openWrapped,
-          )
-        else
-          GestureDetector(
-            onLongPress: openWrapped,
-            child: Container(
-              margin: const EdgeInsets.only(bottom: 16),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.045),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: Colors.white.withValues(alpha: 0.09)),
-              ),
-              child: Row(
-                children: [
-                  Icon(Icons.auto_awesome_rounded, size: 16, color: accent),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      '$wrappedMonth Wrapped unlocks in ${(daysLeft - 7).clamp(1, 30)} days',
-                      style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: CadenzaColors.textSecondary),
-                    ),
-                  ),
-                ],
-              ),
-            ),
           ),
 
         // 2x2 Liquid Glass KPI Grid
@@ -286,14 +288,20 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
           childAspectRatio: 1.32,
           children: [
             _kpiCard('TOTAL PLAYS', '${stats.totalPlays}', monthStr, Icons.play_arrow_rounded),
-            _kpiCard('TIME LISTENED', timeLabel, 'Active playback', Icons.schedule_rounded),
+            _kpiCard('TIME LISTENED', timeLabel, timeSub, Icons.schedule_rounded),
             _kpiCard('AVG PER TRACK', '${avgMins.toStringAsFixed(1)}m', 'Session pace', Icons.bar_chart_rounded),
             _kpiCard('LIKED SONGS', '$likedCount', 'Saved favorites', Icons.favorite_rounded),
           ],
         ),
         const SizedBox(height: 18),
         _badgesDropdownCard(context, badges, accent),
-        const SizedBox(height: 18),
+        const SizedBox(height: 16),
+        _listeningHeatmapCard(allStats.dailyPlays, accent),
+        if (stats.topArtists.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          _artistMilestonesStrip(stats, accent),
+        ],
+        const SizedBox(height: 16),
 
         // Top Artists Card with rank badges & horizontal bars
         GlassSurface(
@@ -614,25 +622,36 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
                       child: Row(
                         children: [
                           const Flexible(
-                            child: Text(
-                              'Cadenza Badges',
-                              maxLines: 1,
-                              softWrap: false,
-                              overflow: TextOverflow.fade,
-                              style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800, color: CadenzaColors.text),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                'Cadenza Badges',
+                                maxLines: 1,
+                                softWrap: false,
+                                style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800, color: CadenzaColors.text),
+                              ),
                             ),
                           ),
                           const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: accent.withValues(alpha: 0.16),
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(color: accent.withValues(alpha: 0.42)),
-                            ),
-                            child: Text(
-                              '${unlocked.length} / $total Unlocked',
-                              style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: accent),
+                          Flexible(
+                            flex: 0,
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: accent.withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: accent.withValues(alpha: 0.42)),
+                              ),
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  '${unlocked.length} / $total Unlocked',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: accent),
+                                ),
+                              ),
                             ),
                           ),
                         ],
@@ -756,6 +775,303 @@ class _StatsScreenState extends ConsumerState<StatsScreen> {
             crossFadeState: _badgesExpanded ? CrossFadeState.showSecond : CrossFadeState.showFirst,
             duration: const Duration(milliseconds: 240),
             sizeCurve: Curves.easeOutCubic,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _listeningHeatmapCard(Map<String, int> dailyPlays, Color accent) {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final startDay = today.subtract(const Duration(days: 83));
+
+    var activeDays = 0;
+    var peakPlays = 0;
+    DateTime? peakDate;
+    final grid = List.generate(12, (week) {
+      return List.generate(7, (day) {
+        final dt = startDay.add(Duration(days: week * 7 + day));
+        final iso =
+            '${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+        final count = dailyPlays[iso] ?? 0;
+        if (count > 0) activeDays++;
+        if (count > peakPlays) {
+          peakPlays = count;
+          peakDate = dt;
+        }
+        return (date: dt, count: count);
+      });
+    });
+
+    Color cellColor(int count) {
+      if (count <= 0) return Colors.white.withValues(alpha: 0.06);
+      final maxVal = math.max(1, peakPlays);
+      final ratio = count / maxVal;
+      if (ratio <= 0.25) return accent.withValues(alpha: 0.26);
+      if (ratio <= 0.55) return accent.withValues(alpha: 0.52);
+      if (ratio <= 0.80) return accent.withValues(alpha: 0.78);
+      return accent;
+    }
+
+    final peakSummary = peakDate != null && peakPlays > 0
+        ? 'Peak: ${_shortMonths[peakDate!.month - 1]} ${peakDate!.day} ($peakPlays)'
+        : 'No peak yet';
+
+    return GlassSurface(
+      borderRadius: 20,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Row(
+                  children: [
+                    Icon(Icons.calendar_view_month_rounded, size: 17, color: accent),
+                    const SizedBox(width: 7),
+                    const Flexible(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          'Listening Activity',
+                          maxLines: 1,
+                          softWrap: false,
+                          style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800, color: CadenzaColors.text),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                decoration: BoxDecoration(
+                  color: _selectedHeatDay != null
+                      ? accent.withValues(alpha: 0.16)
+                      : Colors.white.withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: _selectedHeatDay != null
+                        ? accent.withValues(alpha: 0.45)
+                        : Colors.white.withValues(alpha: 0.12),
+                  ),
+                ),
+                child: Text(
+                  _selectedHeatDay != null
+                      ? '${_shortMonths[_selectedHeatDay!.date.month - 1]} ${_selectedHeatDay!.date.day} · ${_selectedHeatDay!.count} ${_selectedHeatDay!.count == 1 ? 'play' : 'plays'}'
+                      : '12 Weeks',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    color: _selectedHeatDay != null ? accent : CadenzaColors.textSecondary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              const cols = 12;
+              const gap = 4.0;
+              final cellSize = ((constraints.maxWidth - gap * (cols - 1)) / cols).clamp(10.0, 22.0);
+              return Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  for (var w = 0; w < cols; w++)
+                    Column(
+                      children: [
+                        for (var d = 0; d < 7; d++) ...[
+                          if (d > 0) const SizedBox(height: gap),
+                          GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () {
+                              HapticFeedback.selectionClick();
+                              final cell = grid[w][d];
+                              setState(() {
+                                if (_selectedHeatDay != null &&
+                                    _selectedHeatDay!.date.year == cell.date.year &&
+                                    _selectedHeatDay!.date.month == cell.date.month &&
+                                    _selectedHeatDay!.date.day == cell.date.day) {
+                                  _selectedHeatDay = null;
+                                } else {
+                                  _selectedHeatDay = cell;
+                                }
+                              });
+                            },
+                            child: Container(
+                              width: cellSize,
+                              height: cellSize,
+                              decoration: BoxDecoration(
+                                color: cellColor(grid[w][d].count),
+                                borderRadius: BorderRadius.circular(4),
+                                border: Border.all(
+                                  color: (_selectedHeatDay != null &&
+                                          _selectedHeatDay!.date.year == grid[w][d].date.year &&
+                                          _selectedHeatDay!.date.month == grid[w][d].date.month &&
+                                          _selectedHeatDay!.date.day == grid[w][d].date.day)
+                                      ? Colors.white
+                                      : (grid[w][d].count > 0 && grid[w][d].count == peakPlays
+                                          ? Colors.white.withValues(alpha: 0.45)
+                                          : Colors.white.withValues(alpha: 0.05)),
+                                  width: (_selectedHeatDay != null &&
+                                          _selectedHeatDay!.date.year == grid[w][d].date.year &&
+                                          _selectedHeatDay!.date.month == grid[w][d].date.month &&
+                                          _selectedHeatDay!.date.day == grid[w][d].date.day)
+                                      ? 1.4
+                                      : 0.8,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                ],
+              );
+            },
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '$activeDays active ${activeDays == 1 ? 'day' : 'days'} · $peakSummary',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.fade,
+                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: CadenzaColors.textSecondary),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('Less', style: TextStyle(fontSize: 9.5, color: CadenzaColors.textSecondary)),
+                  const SizedBox(width: 4),
+                  for (final levelColor in [
+                    Colors.white.withValues(alpha: 0.06),
+                    accent.withValues(alpha: 0.26),
+                    accent.withValues(alpha: 0.52),
+                    accent.withValues(alpha: 0.78),
+                    accent,
+                  ]) ...[
+                    Container(
+                      width: 9,
+                      height: 9,
+                      margin: const EdgeInsets.symmetric(horizontal: 1.5),
+                      decoration: BoxDecoration(
+                        color: levelColor,
+                        borderRadius: BorderRadius.circular(2.5),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 4),
+                  const Text('More', style: TextStyle(fontSize: 9.5, color: CadenzaColors.textSecondary)),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _artistMilestonesStrip(ListeningStats stats, Color accent) {
+    final topArtist = stats.topArtists.first;
+    final sharePct = stats.totalPlays > 0
+        ? ((topArtist.plays / stats.totalPlays) * 100).round().clamp(1, 100)
+        : 0;
+    final tierLabel = topArtist.plays >= 100
+        ? 'Superfan'
+        : topArtist.plays >= 25
+            ? 'Top Listener'
+            : 'Rising Fan';
+
+    return GlassSurface(
+      borderRadius: 18,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      child: Row(
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              border: Border.all(color: accent.withValues(alpha: 0.7), width: 1.6),
+            ),
+            child: ClipOval(
+              child: topArtist.thumbnail.isNotEmpty
+                  ? CachedNetworkImage(
+                      imageUrl: topArtist.thumbnail,
+                      memCacheWidth: 96,
+                      memCacheHeight: 96,
+                      fit: BoxFit.cover,
+                      errorWidget: (_, _, _) => Container(
+                        color: CadenzaColors.surfaceElevated,
+                        alignment: Alignment.center,
+                        child: Text(
+                          topArtist.title.isNotEmpty ? topArtist.title[0].toUpperCase() : '♪',
+                          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    )
+                  : Container(
+                      color: CadenzaColors.surfaceElevated,
+                      alignment: Alignment.center,
+                      child: Text(
+                        topArtist.title.isNotEmpty ? topArtist.title[0].toUpperCase() : '♪',
+                        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800),
+                      ),
+                    ),
+            ),
+          ),
+          const SizedBox(width: 11),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '#1 Artist · ${topArtist.title}',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.fade,
+                  style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: CadenzaColors.text),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '$sharePct% of your listening · ${topArtist.plays} plays',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.fade,
+                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: CadenzaColors.textSecondary),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.18),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: accent.withValues(alpha: 0.52)),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.workspace_premium_rounded, size: 13, color: accent),
+                const SizedBox(width: 4),
+                Text(
+                  tierLabel,
+                  style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: accent),
+                ),
+              ],
+            ),
           ),
         ],
       ),

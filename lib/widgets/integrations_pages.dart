@@ -695,6 +695,7 @@ class _LastFmIntegrationPageState extends ConsumerState<LastFmIntegrationPage> {
     final keyCtrl = TextEditingController(text: integ.lastFmSessionKey);
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (ctx) => Padding(

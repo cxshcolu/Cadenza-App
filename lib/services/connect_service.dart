@@ -76,8 +76,6 @@ class ConnectState {
   final LiveSessionState? remoteSession;
   final int remoteReceivedAtMs;
   final bool tableAvailable;
-  final String? jamCode;
-  final bool isJamHost;
 
   const ConnectState({
     this.myDeviceId = '',
@@ -86,11 +84,7 @@ class ConnectState {
     this.remoteSession,
     this.remoteReceivedAtMs = 0,
     this.tableAvailable = true,
-    this.jamCode,
-    this.isJamHost = false,
   });
-
-  bool get inJam => jamCode != null && jamCode!.isNotEmpty;
 
   bool get isPlayingRemotely {
     final s = remoteSession;
@@ -111,9 +105,6 @@ class ConnectState {
     int? remoteReceivedAtMs,
     bool clearRemote = false,
     bool? tableAvailable,
-    String? jamCode,
-    bool clearJam = false,
-    bool? isJamHost,
   }) =>
       ConnectState(
         myDeviceId: myDeviceId ?? this.myDeviceId,
@@ -125,8 +116,6 @@ class ConnectState {
             : (remoteReceivedAtMs ??
                 (remoteSession != null ? DateTime.now().millisecondsSinceEpoch : this.remoteReceivedAtMs)),
         tableAvailable: tableAvailable ?? this.tableAvailable,
-        jamCode: clearJam ? null : (jamCode ?? this.jamCode),
-        isJamHost: clearJam ? false : (isJamHost ?? this.isJamHost),
       );
 }
 
@@ -213,32 +202,21 @@ class ConnectController extends Notifier<ConnectState> {
     }
   }
 
-  /// Starts a shareable Jam Session (Listen Together) and returns the 6-char room code (`JAM-XXXXXX`).
-  String startJamSession() {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    final rng = math.Random.secure();
-    final suffix = List.generate(6, (_) => chars[rng.nextInt(chars.length)]).join();
-    final code = 'JAM-$suffix';
-    state = state.copyWith(jamCode: code, isJamHost: true);
-    _scheduleLocalPush();
-    return code;
-  }
-
-  /// Joins an existing Jam Session by room code.
-  void joinJamSession(String rawCode) {
-    final clean = rawCode.trim().toUpperCase();
-    if (clean.isEmpty) return;
-    final code = clean.startsWith('JAM-') ? clean : 'JAM-$clean';
-    state = state.copyWith(jamCode: code, isJamHost: false);
-  }
-
-  /// Leaves or ends the current Jam Session.
-  void leaveJamSession() {
-    state = state.copyWith(clearJam: true);
-  }
-
   @override
   ConnectState build() {
+    ref.listen<AccountState>(accountProvider, (prev, next) {
+      final prevId = prev?.isSignedIn == true ? prev!.activeCadenzaId : '';
+      final nextId = next.isSignedIn ? next.activeCadenzaId : '';
+      if (prevId != nextId) {
+        _disconnectConnect();
+        if (nextId.startsWith('CD-')) {
+          unawaited(_calibrateClock());
+          unawaited(_ensureRealtimeWs());
+          unawaited(_heartbeat());
+          unawaited(_pollTick());
+        }
+      }
+    });
     ref.listen<CadenzaPlayerState>(playerProvider, (prev, next) {
       if (state.isPlayingRemotely || state.myDeviceId.isEmpty) return;
       if (serverNowMs < _transferLockUntilMs) return;
@@ -385,12 +363,42 @@ class ConnectController extends Notifier<ConnectState> {
     } catch (_) {}
   }
 
+  /// Tears down Realtime WebSocket and clears any remote Connect session (e.g. on sign-out or account switch).
+  void _disconnectConnect() {
+    _wsHeartbeatTimer?.cancel();
+    _wsHeartbeatTimer = null;
+    _localPushDebounce?.cancel();
+    _localPushDebounce = null;
+    final sock = _ws;
+    _ws = null;
+    _wsTopic = null;
+    if (sock != null) {
+      unawaited(sock.close());
+    }
+    _anchorSongId = '';
+    _anchorPlaying = false;
+    _anchorPosMs = 0.0;
+    _anchorLocalMs = 0;
+    _lastAppliedUpdatedAt = 0;
+    _lastWsStateLocalMs = 0;
+    _transferLockUntilMs = 0;
+    _optimisticUntilMs = 0;
+    _localClaimUntilMs = 0;
+    _hydratedLastPlayed = false;
+    if (state.remoteSession != null || state.devices.isNotEmpty) {
+      state = state.copyWith(clearRemote: true, devices: const []);
+    }
+  }
+
   /// Connects to Supabase Realtime WebSocket channel `cadenza-connect:<userid>` for sub-150ms instant sync.
   Future<void> _ensureRealtimeWs() async {
     if (_wsConnecting) return;
-    if (!_inForeground && !cadenzaAudioHandler.player.playing && !state.isPlayingRemotely) return;
     final c = _creds();
-    if (c == null) return;
+    if (c == null) {
+      _disconnectConnect();
+      return;
+    }
+    if (!_inForeground && !cadenzaAudioHandler.player.playing && !state.isPlayingRemotely) return;
     final (cid, url, key) = c;
     final topic = 'realtime:cadenza-connect:$cid';
     if (_ws != null && _ws!.readyState == WebSocket.open && _wsTopic == topic) return;
@@ -460,6 +468,10 @@ class ConnectController extends Notifier<ConnectState> {
   }
 
   void _handleWsFrame(dynamic raw) {
+    if (_creds() == null) {
+      _disconnectConnect();
+      return;
+    }
     try {
       final msg = jsonDecode(raw.toString());
       if (msg is! Map<String, dynamic>) return;
@@ -513,13 +525,14 @@ class ConnectController extends Notifier<ConnectState> {
 
   (String, String, String)? _creds() {
     final acc = ref.read(accountProvider);
+    if (!acc.isSignedIn) return null;
     final cid = acc.activeCadenzaId;
     if (!cid.startsWith('CD-')) return null;
-    final url = (acc.supabaseUrl != null && acc.supabaseUrl!.trim().isNotEmpty)
-        ? acc.supabaseUrl!.trim().replaceAll(RegExp(r'/+$'), '')
+    final url = acc.supabaseUrl.trim().isNotEmpty
+        ? acc.supabaseUrl.trim().replaceAll(RegExp(r'/+$'), '')
         : AccountService.defaultSupabaseUrl;
-    final key = (acc.supabaseAnonKey != null && acc.supabaseAnonKey!.trim().isNotEmpty)
-        ? acc.supabaseAnonKey!.trim()
+    final key = acc.supabaseAnonKey.trim().isNotEmpty
+        ? acc.supabaseAnonKey.trim()
         : AccountService.defaultSupabaseKey;
     if (url.isEmpty || key.isEmpty) return null;
     return (cid, url, key);
@@ -538,11 +551,11 @@ class ConnectController extends Notifier<ConnectState> {
     final rawCid = acc.activeCadenzaId.trim();
     final uid = rawCid.isNotEmpty ? rawCid : state.myDeviceId;
     if (uid.isEmpty) return null;
-    final url = (acc.supabaseUrl != null && acc.supabaseUrl!.trim().isNotEmpty)
-        ? acc.supabaseUrl!.trim().replaceAll(RegExp(r'/+$'), '')
+    final url = acc.supabaseUrl.trim().isNotEmpty
+        ? acc.supabaseUrl.trim().replaceAll(RegExp(r'/+$'), '')
         : AccountService.defaultSupabaseUrl;
-    final key = (acc.supabaseAnonKey != null && acc.supabaseAnonKey!.trim().isNotEmpty)
-        ? acc.supabaseAnonKey!.trim()
+    final key = acc.supabaseAnonKey.trim().isNotEmpty
+        ? acc.supabaseAnonKey.trim()
         : AccountService.defaultSupabaseKey;
     if (url.isEmpty || key.isEmpty) return null;
     return (uid, url, key);
@@ -627,7 +640,12 @@ class ConnectController extends Notifier<ConnectState> {
   Future<void> _pollTick() async {
     if (_busy || state.myDeviceId.isEmpty || !state.tableAvailable) return;
     final c = _creds();
-    if (c == null) return;
+    if (c == null) {
+      if (state.remoteSession != null || state.devices.isNotEmpty || _ws != null) {
+        _disconnectConnect();
+      }
+      return;
+    }
     _busy = true;
     final (cid, url, key) = c;
     try {

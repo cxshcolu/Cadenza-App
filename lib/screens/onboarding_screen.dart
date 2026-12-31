@@ -17,6 +17,7 @@ import '../services/innertube_service.dart';
 import '../theme/cadenza_theme.dart';
 import '../widgets/cadenza_mark.dart';
 import '../widgets/cadenza_motion.dart';
+import '../widgets/gmail_logo.dart';
 
 class OnboardingScreen extends ConsumerStatefulWidget {
   const OnboardingScreen({super.key});
@@ -341,9 +342,13 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
     final acc = ref.read(accountProvider);
     final theme = ref.read(themeSettingsProvider);
 
-    final chosenName = _nameCtrl.text.trim().isNotEmpty
-        ? _nameCtrl.text.trim()
-        : (acc.discordDisplayName ?? discord.displayName ?? acc.googleName ?? 'Listener');
+    final rawTyped = _nameCtrl.text.trim();
+    final isTypedPlaceholder = rawTyped.isEmpty ||
+        rawTyped.toLowerCase() == 'listener' ||
+        rawTyped.toLowerCase() == 'cadenza listener';
+    final chosenName = !isTypedPlaceholder
+        ? rawTyped
+        : (acc.discordDisplayName ?? discord.displayName ?? acc.googleName ?? '');
 
     await ref.read(audioLabProvider.notifier).setAudioQuality(_selectedQuality);
     final prefsCtrl = ref.read(appPrefsProvider.notifier);
@@ -800,6 +805,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
                         : 'Cloud backup for playlists, likes & stats'),
                 brandColor: const Color(0xFFEA4335),
                 icon: Icons.g_mobiledata_rounded,
+                customIcon: const GmailLogo(size: 24),
                 connected: acc.googleBound,
                 loading: acc.googleWaiting,
                 avatarUrl: acc.googleAvatarUrl,
@@ -998,6 +1004,7 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
     required String subtitle,
     required Color brandColor,
     required IconData icon,
+    Widget? customIcon,
     required bool connected,
     required bool loading,
     required String? avatarUrl,
@@ -1044,7 +1051,9 @@ class _OnboardingScreenState extends ConsumerState<OnboardingScreen>
               clipBehavior: Clip.antiAlias,
               child: (connected && avatarUrl != null && avatarUrl.isNotEmpty)
                   ? CachedNetworkImage(imageUrl: avatarUrl, fit: BoxFit.cover)
-                  : Icon(icon, size: 26, color: Colors.white),
+                  : Center(
+                      child: customIcon ?? Icon(icon, size: 26, color: Colors.white),
+                    ),
             ),
             const SizedBox(width: 14),
             Expanded(

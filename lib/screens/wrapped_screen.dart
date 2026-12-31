@@ -22,14 +22,14 @@ import '../widgets/cadenza_mark.dart';
 import '../widgets/cadenza_motion.dart';
 import '../widgets/wrapped_art.dart';
 
-/// Returns days left in the current calendar month (0 on last day, 6 a week before).
+/// Returns days left in the current calendar month (0 on last day, 2 three days before).
 int daysRemainingInMonth([DateTime? now]) {
   final dt = now ?? DateTime.now();
   final lastDay = DateTime(dt.year, dt.month + 1, 0).day;
   return (lastDay - dt.day).clamp(0, 31);
 }
 
-bool isMonthlyWrappedUnlocked([DateTime? now]) => daysRemainingInMonth(now) <= 7;
+bool isMonthlyWrappedUnlocked([DateTime? now]) => daysRemainingInMonth(now) <= 3;
 
 String currentWrappedMonthName([DateTime? now]) {
   final dt = now ?? DateTime.now();
@@ -146,7 +146,20 @@ class _WrappedScreenState extends ConsumerState<WrappedScreen>
     _loadTopLyricQuote();
     _loadTopArtistPhoto();
     _extractCoverAccent();
-    _startSlide(0);
+
+    // Initialize slide 0 directly without calling setState() inside initState()
+    _playingSong = _soundtrackForSlide(0);
+    _slideAnimCtrl.forward(from: 0.0);
+    final ms0 = _slideDurationsMs[0];
+    if (ms0 > 0) {
+      _progressCtrl.duration = Duration(milliseconds: ms0);
+      _progressCtrl.forward(from: 0.0);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _syncSoundtrackForSlide(0);
+      }
+    });
   }
 
   Future<void> _loadTopArtistPhoto() async {
@@ -332,7 +345,7 @@ class _WrappedScreenState extends ConsumerState<WrappedScreen>
     if (url.isEmpty) return;
     try {
       final scheme = await ColorScheme.fromImageProvider(
-        provider: NetworkImage(url),
+        provider: ResizeImage(NetworkImage(url), width: 96),
         brightness: Brightness.dark,
       );
       if (!mounted) return;

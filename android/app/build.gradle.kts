@@ -34,8 +34,8 @@ android {
         applicationId = "com.cxshcolu.cadenza"
         minSdk = 26
         targetSdk = flutter.targetSdkVersion
-        versionCode = 16842757
-        versionName = "1.2.0"
+        versionCode = 16842759
+        versionName = "2.1.0"
 
         externalNativeBuild {
             cmake {

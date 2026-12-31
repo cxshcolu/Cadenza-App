@@ -3,18 +3,25 @@ import 'dart:ui';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/song.dart';
 import '../providers/library_provider.dart';
 import '../providers/music_provider.dart';
 import '../providers/player_provider.dart';
+import '../providers/prefs_provider.dart';
 import '../providers/toast_provider.dart';
 import '../services/innertube_service.dart';
 import '../services/library_db.dart';
+import '../services/local_music_service.dart';
+import '../services/playlist_import_service.dart';
+import '../services/playlist_share_service.dart';
 import '../theme/cadenza_theme.dart';
 import '../widgets/cadenza_mark.dart';
 import '../widgets/cadenza_motion.dart';
+import '../widgets/cadenza_visuals.dart';
 import '../widgets/glass_surface.dart';
+import 'artist_screen.dart';
 import 'collection_screen.dart';
 
 class LibraryScreen extends ConsumerStatefulWidget {
@@ -25,12 +32,14 @@ class LibraryScreen extends ConsumerStatefulWidget {
 }
 
 class _LibraryScreenState extends ConsumerState<LibraryScreen> {
-  int _tab = 0; // 0: Playlists, 1: Liked, 2: History
+  int _tab = 0; // 0: Playlists, 1: Followed, 2: Liked, 3: History
   UserPlaylist? _openPlaylist;
   bool _openDownloads = false;
   bool _addingSongs = false;
   final TextEditingController _addQueryCtrl = TextEditingController();
   List<BrowseItem> _addSearchHits = const [];
+  final Map<String, ({String? browseId, String thumb})> _artistMetaCache = {};
+  final Set<String> _artistMetaLoading = {};
 
   @override
   void dispose() {
@@ -38,11 +47,12 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     super.dispose();
   }
 
-  static const _tabs = ['Playlists', 'Liked', 'History'];
+  static const _tabs = ['Playlists', 'Followed', 'Liked', 'History'];
 
   @override
   Widget build(BuildContext context) {
     final lib = ref.watch(libraryProvider);
+    final localTracks = ref.watch(localMusicProvider);
     final accent = ref.watch(themeSettingsProvider.select((t) => t.accent));
     final rounding = ref.watch(themeSettingsProvider.select((t) => t.coverRounding));
     final playingId = ref.watch(playerProvider.select((p) => p.current?.id));
@@ -53,16 +63,14 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     String viewKey;
     if (_openDownloads) {
       viewKey = 'downloads';
-      activeView = _detailHeader(
-        title: 'Offline downloads',
-        songs: lib.downloads,
-        empty: 'No offline downloads yet',
+      activeView = _localAndOfflineView(
+        downloads: lib.downloads,
+        localTracks: localTracks,
         accent: accent,
         playingId: playingId,
         ctrl: ctrl,
         top: top,
         onBack: () => setState(() => _openDownloads = false),
-        showDeleteDownload: true,
       );
     } else if (_openPlaylist != null) {
       final live = lib.playlists.where((p) => p.id == _openPlaylist!.id).firstOrNull;
@@ -128,47 +136,25 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
               ),
               const SizedBox(height: 2),
               Text(
-                '${lib.playlists.length} playlists · ${lib.likedSongs.length} liked songs',
+                '${lib.playlists.length} playlists · ${ref.watch(appPrefsProvider.select((p) => p.followedArtists.length))} followed · ${lib.likedSongs.length} liked',
                 style: const TextStyle(fontSize: 13, color: CadenzaColors.textSecondary),
               ),
               const SizedBox(height: 14),
-              // Segmented glass pill bar (Playlists | Liked | History)
-              GlassSurface(
-                borderRadius: 16,
-                padding: const EdgeInsets.all(4),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    for (var i = 0; i < _tabs.length; i++)
-                      GestureDetector(
-                        onTap: () => setState(() => _tab = i),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
-                          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
-                          decoration: BoxDecoration(
-                            color: _tab == i ? Colors.white : Colors.transparent,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Text(
-                            _tabs[i],
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                              color: _tab == i ? Colors.black : CadenzaColors.text,
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
+              // Sliding spring glass segmented bar (Playlists | Followed | Liked | History)
+              SlidingSegmentedBar(
+                labels: _tabs,
+                selectedIndex: _tab,
+                accent: accent,
+                onChanged: (i) => setState(() => _tab = i),
               ),
             ],
           ),
         ),
         Expanded(
           child: switch (_tab) {
-            0 => _buildPlaylistsGrid(lib, accent, rounding),
-            1 => _songListView(lib.likedSongs, 'No liked songs yet', playingId, accent, ctrl),
+            0 => _buildPlaylistsGrid(lib, localTracks, accent, rounding),
+            1 => _buildFollowedArtistsTab(accent),
+            2 => _songListView(lib.likedSongs, 'No liked songs yet', playingId, accent, ctrl),
             _ => _songListView(lib.recent, 'Songs you play will appear here', playingId, accent, ctrl),
           },
         ),
@@ -200,34 +186,103 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
   Future<void> _openImportPlaylistDialog(BuildContext context, Color accent) async {
     final urlCtrl = TextEditingController();
     bool importing = false;
+    String progressStatus = '';
+    int progressCurrent = 0;
+    int progressTotal = 0;
+    String? detectedSource;
+
     await showDialog<void>(
       context: context,
+      barrierDismissible: false,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlgState) => AlertDialog(
           backgroundColor: const Color(0xFF141824),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-          title: const Text('Import Playlist', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+          title: Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Import Playlist',
+                  maxLines: 1,
+                  overflow: TextOverflow.fade,
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                ),
+              ),
+              if (detectedSource != null)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: accent.withValues(alpha: 0.48)),
+                  ),
+                  child: Text(
+                    detectedSource!,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w800,
+                      color: accent,
+                    ),
+                  ),
+                ),
+            ],
+          ),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'Paste a YouTube / YouTube Music playlist URL or a shared Cadenza playlist link.',
-                style: TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary),
+                'Paste a Spotify, Apple Music, YouTube Music, or Cadenza playlist link.',
+                style: TextStyle(fontSize: 12.5, color: CadenzaColors.textSecondary, height: 1.35),
               ),
               const SizedBox(height: 12),
               TextField(
                 controller: urlCtrl,
                 autofocus: true,
+                enabled: !importing,
+                onChanged: (v) {
+                  final next = PlaylistImportService.detectSource(v);
+                  if (next != detectedSource) {
+                    setDlgState(() => detectedSource = next);
+                  }
+                },
                 style: const TextStyle(color: Colors.white, fontSize: 13.5),
                 decoration: InputDecoration(
-                  hintText: 'https://music.youtube.com/playlist?list=...',
+                  hintText: 'https://open.spotify.com/playlist/...',
                   hintStyle: const TextStyle(color: CadenzaColors.textTertiary, fontSize: 12.5),
                   filled: true,
                   fillColor: Colors.white.withValues(alpha: 0.07),
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide.none,
+                  ),
                 ),
               ),
+              if (importing) ...[
+                const SizedBox(height: 14),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: LinearProgressIndicator(
+                    minHeight: 5,
+                    backgroundColor: Colors.white.withValues(alpha: 0.10),
+                    valueColor: AlwaysStoppedAnimation<Color>(accent),
+                    value: progressTotal > 0
+                        ? (progressCurrent / progressTotal).clamp(0.0, 1.0)
+                        : null,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  progressStatus.isNotEmpty ? progressStatus : 'Starting import...',
+                  maxLines: 1,
+                  overflow: TextOverflow.fade,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: CadenzaColors.textSecondary,
+                  ),
+                ),
+              ],
             ],
           ),
           actions: [
@@ -242,39 +297,50 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                   : () async {
                       final raw = urlCtrl.text.trim();
                       if (raw.isEmpty) return;
-                      setDlgState(() => importing = true);
+                      setDlgState(() {
+                        importing = true;
+                        progressStatus = 'Inspecting playlist link...';
+                        progressCurrent = 0;
+                        progressTotal = 0;
+                      });
                       try {
-                        final uri = Uri.tryParse(raw);
                         final libCtrl = ref.read(libraryProvider.notifier);
                         final yt = ref.read(innerTubeProvider);
-                        if (uri != null && uri.queryParameters.containsKey('list')) {
-                          final listId = uri.queryParameters['list']!;
-                          final browseId = listId.startsWith('VL') ? listId : 'VL$listId';
-                          final col = await yt.fetchCollection(browseId);
-                          if (col.songs.isEmpty) {
-                            ref.read(toastProvider.notifier).show('No playable tracks found in that playlist.');
-                          } else {
-                            final name = col.title.isNotEmpty ? col.title : 'Imported YT Playlist';
-                            await libCtrl.saveQueueAsPlaylist(name, col.songs);
-                            ref.read(toastProvider.notifier).show('Imported "$name" (${col.songs.length} tracks)');
-                          }
-                        } else if (uri != null && uri.queryParameters.containsKey('ids')) {
-                          final name = (uri.queryParameters['pl'] ?? 'Shared Playlist').replaceAll('+', ' ');
-                          final ids = uri.queryParameters['ids']!.split(',').where((s) => s.trim().isNotEmpty).take(50).toList();
-                          final songs = <SongItem>[];
-                          for (final id in ids) {
-                            songs.add(SongItem(id: id.trim(), title: 'Track ${songs.length + 1}', artist: 'Shared Track', thumbnail: 'https://i.ytimg.com/vi/${id.trim()}/hqdefault.jpg'));
-                          }
-                          if (songs.isNotEmpty) {
-                            await libCtrl.saveQueueAsPlaylist(name, songs);
-                            ref.read(toastProvider.notifier).show('Imported shared playlist "$name" (${songs.length} tracks)');
-                          }
+                        final result = await PlaylistImportService.importFromUrl(
+                          raw,
+                          yt,
+                          onProgress: (status, current, total) {
+                            if (ctx.mounted) {
+                              setDlgState(() {
+                                progressStatus = status;
+                                progressCurrent = current;
+                                progressTotal = total;
+                              });
+                            }
+                          },
+                        );
+                        if (result == null) {
+                          ref.read(toastProvider.notifier).show(
+                                'Unsupported link. Paste a Spotify, Apple Music, YouTube, or Cadenza playlist URL.',
+                              );
+                          if (ctx.mounted) setDlgState(() => importing = false);
+                          return;
+                        }
+                        if (result.songs.isEmpty) {
+                          ref.read(toastProvider.notifier).show(
+                                'No playable tracks found in that ${result.source} playlist.',
+                              );
                         } else {
-                          ref.read(toastProvider.notifier).show('Unsupported link. Paste a YouTube playlist or Cadenza link.');
+                          await libCtrl.saveQueueAsPlaylist(result.name, result.songs);
+                          ref.read(toastProvider.notifier).show(
+                                'Imported "${result.name}" (${result.songs.length} tracks)',
+                              );
                         }
                         if (ctx.mounted) Navigator.of(ctx).pop();
                       } catch (_) {
-                        ref.read(toastProvider.notifier).show('Could not import playlist. Make sure it is public.');
+                        ref.read(toastProvider.notifier).show(
+                              'Could not import playlist. Make sure it is public.',
+                            );
                         if (ctx.mounted) setDlgState(() => importing = false);
                       }
                     },
@@ -287,14 +353,26 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     urlCtrl.dispose();
   }
 
-  Widget _buildPlaylistsGrid(LibraryState lib, Color accent, double rounding) {
+  Widget _buildPlaylistsGrid(LibraryState lib, List<SongItem> localTracks, Color accent, double rounding) {
+    final topSongs = lib.stats.topTracks
+        .map((e) => SongItem(id: e.id, title: e.title, artist: e.subtitle, thumbnail: e.thumbnail))
+        .toList();
+    final recentAddedSongs = <SongItem>[];
+    final seenRecentIds = <String>{};
+    for (final s in [...lib.likedSongs, ...lib.recent]) {
+      if (s.id.isNotEmpty && seenRecentIds.add(s.id)) {
+        recentAddedSongs.add(s);
+        if (recentAddedSongs.length >= 30) break;
+      }
+    }
+
     final cards = <Widget>[
       // 1. Liked songs (warm amber gradient card with white heart outline)
       _squareCard(
         rounding: rounding,
         title: 'Liked songs',
         subtitle: '${lib.likedSongs.length} songs',
-        onTap: () => setState(() => _tab = 1),
+        onTap: () => setState(() => _tab = 2),
         art: Container(
           decoration: const BoxDecoration(
             gradient: LinearGradient(
@@ -307,11 +385,73 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           child: const Icon(Icons.favorite_border_rounded, size: 52, color: Colors.white),
         ),
       ),
-      // 2. Offline downloads / Local files
+      // 2. Smart Auto-Playlist: Most Played (amber-gold gradient + chart icon)
+      _squareCard(
+        rounding: rounding,
+        title: 'Most Played',
+        subtitle: topSongs.isEmpty ? 'Smart playlist' : '${topSongs.length} top cuts',
+        onTap: () {
+          Navigator.of(context).push(
+            cadenzaCollectionRoute<void>(
+              (routeAnim) => CollectionScreen(
+                browseId: 'smart-most-played',
+                initialTitle: 'Most Played',
+                initialSubtitle: 'Smart playlist · Updated automatically from your listening stats',
+                initialThumb: topSongs.isNotEmpty ? topSongs.first.thumbnail : '',
+                preloadedSongs: topSongs,
+                routeAnimation: routeAnim,
+              ),
+            ),
+          );
+        },
+        art: Container(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFFF59E0B), Color(0xFFB45309), Color(0xFF451A03)],
+            ),
+          ),
+          alignment: Alignment.center,
+          child: const Icon(Icons.bar_chart_rounded, size: 54, color: Colors.white),
+        ),
+      ),
+      // 3. Smart Auto-Playlist: Recently Added (sky-blue gradient + clock icon)
+      _squareCard(
+        rounding: rounding,
+        title: 'Recently Added',
+        subtitle: recentAddedSongs.isEmpty ? 'Smart playlist' : '${recentAddedSongs.length} latest tracks',
+        onTap: () {
+          Navigator.of(context).push(
+            cadenzaCollectionRoute<void>(
+              (routeAnim) => CollectionScreen(
+                browseId: 'smart-recently-added',
+                initialTitle: 'Recently Added',
+                initialSubtitle: 'Smart playlist · Your newest saved & recently played tracks',
+                initialThumb: recentAddedSongs.isNotEmpty ? recentAddedSongs.first.thumbnail : '',
+                preloadedSongs: recentAddedSongs,
+                routeAnimation: routeAnim,
+              ),
+            ),
+          );
+        },
+        art: Container(
+          decoration: const BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFF38BDF8), Color(0xFF0284C7), Color(0xFF0C4A6E)],
+            ),
+          ),
+          alignment: Alignment.center,
+          child: const Icon(Icons.schedule_rounded, size: 50, color: Colors.white),
+        ),
+      ),
+      // 4. Offline downloads / Local audio files
       _squareCard(
         rounding: rounding,
         title: 'Local & offline',
-        subtitle: '${lib.downloads.length} on this device',
+        subtitle: '${lib.downloads.length + localTracks.length} on this device',
         onTap: () => setState(() => _openDownloads = true),
         art: Container(
           decoration: const BoxDecoration(
@@ -333,74 +473,6 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           ),
         ),
       ),
-      // 2b. Smart Auto-Playlist: Most Played
-      if (lib.stats.topTracks.isNotEmpty)
-        _squareCard(
-          rounding: rounding,
-          title: 'Most played',
-          subtitle: '${lib.stats.topTracks.length} top cuts',
-          onTap: () {
-            final topSongs = lib.stats.topTracks
-                .map((e) => SongItem(id: e.id, title: e.title, artist: e.subtitle, thumbnail: e.thumbnail))
-                .toList();
-            Navigator.of(context).push(
-              cadenzaCollectionRoute<void>(
-                (routeAnim) => CollectionScreen(
-                  browseId: 'smart-most-played',
-                  initialTitle: 'Most Played',
-                  initialSubtitle: 'Smart playlist · Updated automatically from your listening stats',
-                  initialThumb: topSongs.first.thumbnail,
-                  preloadedSongs: topSongs,
-                  routeAnimation: routeAnim,
-                ),
-              ),
-            );
-          },
-          art: Container(
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [Color(0xFF7C3AED), Color(0xFF1E1B4B)],
-              ),
-            ),
-            alignment: Alignment.center,
-            child: const Icon(Icons.local_fire_department_rounded, size: 50, color: Colors.white),
-          ),
-        ),
-      // 2c. Smart Auto-Playlist: Recently Added
-      if (lib.likedSongs.isNotEmpty)
-        _squareCard(
-          rounding: rounding,
-          title: 'Recently added',
-          subtitle: 'Latest ${lib.likedSongs.take(25).length} likes',
-          onTap: () {
-            final latest = lib.likedSongs.take(25).toList();
-            Navigator.of(context).push(
-              cadenzaCollectionRoute<void>(
-                (routeAnim) => CollectionScreen(
-                  browseId: 'smart-recently-added',
-                  initialTitle: 'Recently Added',
-                  initialSubtitle: 'Smart playlist · Your latest saved tracks',
-                  initialThumb: latest.first.thumbnail,
-                  preloadedSongs: latest,
-                  routeAnimation: routeAnim,
-                ),
-              ),
-            );
-          },
-          art: Container(
-            decoration: const BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [Color(0xFF0F766E), Color(0xFF134E4A)],
-              ),
-            ),
-            alignment: Alignment.center,
-            child: const Icon(Icons.auto_awesome_rounded, size: 48, color: Colors.white),
-          ),
-        ),
       // 3. User playlists (with Hero cover flight -> top-middle cover just like Daily Mix!)
       for (final pl in lib.playlists)
         _squareCard(
@@ -428,66 +500,131 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           },
           art: Hero(
             tag: 'collection-art-pl-${pl.id}',
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-              if (pl.coverPath != null && pl.coverPath!.isNotEmpty && File(pl.coverPath!).existsSync())
-                Image.file(File(pl.coverPath!), fit: BoxFit.cover, cacheWidth: 360)
-              else if (pl.coverPath != null && pl.coverPath!.startsWith('http'))
-                CachedNetworkImage(
-                  imageUrl: pl.coverPath!,
-                  fit: BoxFit.cover,
-                  memCacheWidth: 360,
-                  memCacheHeight: 360,
-                )
-              else if (pl.songs.isNotEmpty && pl.songs.first.thumbnail.isNotEmpty)
-                ImageFiltered(
-                  imageFilter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                  child: CachedNetworkImage(
-                    imageUrl: pl.songs.first.thumbnail,
-                    fit: BoxFit.cover,
-                    memCacheWidth: 240,
-                    memCacheHeight: 240,
-                    color: Colors.black.withValues(alpha: 0.35),
-                    colorBlendMode: BlendMode.darken,
-                  ),
-                )
-              else
-                Container(
-                  decoration: const BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topLeft,
-                      end: Alignment.bottomRight,
-                      colors: [Color(0xFF3C2E66), Color(0xFF1A1726)],
-                    ),
-                  ),
-                ),
-              if (pl.isPinned)
-                Positioned(
-                  top: 8,
-                  right: 8,
-                  child: Container(
-                    padding: const EdgeInsets.all(5),
-                    decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.50),
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(Icons.push_pin_rounded, size: 13, color: Colors.white),
-                  ),
-                ),
-              Positioned(
-                left: 12,
-                right: 12,
-                bottom: 12,
-                child: Text(
-                  pl.name,
-                  maxLines: 2,
-                  overflow: TextOverflow.fade,
-                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: Colors.white),
-                ),
-              ),
-            ],
-          ),
+            child: Builder(
+              builder: (_) {
+                final hasLocalCover = pl.coverPath != null &&
+                    pl.coverPath!.isNotEmpty &&
+                    File(pl.coverPath!).existsSync();
+                final hasHttpCover = pl.coverPath != null && pl.coverPath!.startsWith('http');
+                final collageThumbs = <String>[];
+                if (!hasLocalCover && !hasHttpCover) {
+                  final seen = <String>{};
+                  for (final s in pl.songs) {
+                    if (s.thumbnail.isNotEmpty && seen.add(s.thumbnail)) {
+                      collageThumbs.add(s.thumbnail);
+                      if (collageThumbs.length >= 4) break;
+                    }
+                  }
+                }
+                final hasSongThumb = pl.songs.isNotEmpty && pl.songs.first.thumbnail.isNotEmpty;
+                final hasCoverImage = hasLocalCover || hasHttpCover || hasSongThumb;
+                return Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (hasLocalCover)
+                      Image.file(File(pl.coverPath!), fit: BoxFit.cover, cacheWidth: 360)
+                    else if (hasHttpCover)
+                      CachedNetworkImage(
+                        imageUrl: pl.coverPath!,
+                        fit: BoxFit.cover,
+                        memCacheWidth: 360,
+                        memCacheHeight: 360,
+                      )
+                    else if (collageThumbs.length >= 4)
+                      Column(
+                        children: [
+                          Expanded(
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: CachedNetworkImage(
+                                    imageUrl: collageThumbs[0],
+                                    fit: BoxFit.cover,
+                                    memCacheWidth: 200,
+                                    memCacheHeight: 200,
+                                  ),
+                                ),
+                                Expanded(
+                                  child: CachedNetworkImage(
+                                    imageUrl: collageThumbs[1],
+                                    fit: BoxFit.cover,
+                                    memCacheWidth: 200,
+                                    memCacheHeight: 200,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Expanded(
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: CachedNetworkImage(
+                                    imageUrl: collageThumbs[2],
+                                    fit: BoxFit.cover,
+                                    memCacheWidth: 200,
+                                    memCacheHeight: 200,
+                                  ),
+                                ),
+                                Expanded(
+                                  child: CachedNetworkImage(
+                                    imageUrl: collageThumbs[3],
+                                    fit: BoxFit.cover,
+                                    memCacheWidth: 200,
+                                    memCacheHeight: 200,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      )
+                    else if (hasSongThumb)
+                      CachedNetworkImage(
+                        imageUrl: pl.songs.first.thumbnail,
+                        fit: BoxFit.cover,
+                        memCacheWidth: 360,
+                        memCacheHeight: 360,
+                      )
+                    else
+                      Container(
+                        decoration: const BoxDecoration(
+                          gradient: LinearGradient(
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                            colors: [Color(0xFF3C2E66), Color(0xFF1A1726)],
+                          ),
+                        ),
+                      ),
+                    if (pl.isPinned)
+                      Positioned(
+                        top: 8,
+                        right: 8,
+                        child: Container(
+                          padding: const EdgeInsets.all(5),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.50),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(Icons.push_pin_rounded, size: 13, color: Colors.white),
+                        ),
+                      ),
+                    if (!hasCoverImage)
+                      Positioned(
+                        left: 12,
+                        right: 12,
+                        bottom: 12,
+                        child: Text(
+                          pl.name,
+                          maxLines: 2,
+                          overflow: TextOverflow.fade,
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: Colors.white),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
           ),
         ),
       // 4. New playlist +
@@ -567,17 +704,29 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
     );
   }
 
-  Widget _detailHeader({
-    required String title,
-    required List<SongItem> songs,
-    required String empty,
+  Future<void> _importLocalAudioFiles() async {
+    try {
+      final added = await ref.read(localMusicProvider.notifier).pickAudioFiles();
+      if (added > 0) {
+        ref.read(toastProvider.notifier).show(
+              'Added $added local audio ${added == 1 ? 'file' : 'files'}',
+            );
+      }
+    } catch (_) {
+      ref.read(toastProvider.notifier).show('Could not import local audio files');
+    }
+  }
+
+  Widget _localAndOfflineView({
+    required List<SongItem> downloads,
+    required List<SongItem> localTracks,
     required Color accent,
     required String? playingId,
     required PlayerController ctrl,
     required double top,
     required VoidCallback onBack,
-    bool showDeleteDownload = false,
   }) {
+    final allSongs = [...localTracks, ...downloads];
     return Column(
       children: [
         Padding(
@@ -588,17 +737,17 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                 onPressed: onBack,
                 icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 20),
               ),
-              Expanded(
+              const Expanded(
                 child: Text(
-                  title,
+                  'Local & offline',
                   maxLines: 1,
                   overflow: TextOverflow.fade,
-                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
                 ),
               ),
-              if (songs.isNotEmpty)
+              if (allSongs.isNotEmpty)
                 FilledButton.icon(
-                  onPressed: () => ctrl.playList(songs, 0),
+                  onPressed: () => ctrl.playList(allSongs, 0),
                   style: FilledButton.styleFrom(backgroundColor: Colors.white, foregroundColor: Colors.black),
                   icon: const Icon(Icons.play_arrow_rounded, size: 18),
                   label: const Text('Play', style: TextStyle(fontWeight: FontWeight.w800)),
@@ -606,10 +755,231 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
             ],
           ),
         ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+          child: SpringTap(
+            pressedScale: 0.97,
+            onTap: _importLocalAudioFiles,
+            child: GlassSurface(
+              borderRadius: 16,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              child: Row(
+                children: [
+                  Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(11),
+                      border: Border.all(color: accent.withValues(alpha: 0.35)),
+                    ),
+                    child: Icon(Icons.audio_file_rounded, color: accent, size: 20),
+                  ),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Local audio files',
+                          maxLines: 1,
+                          overflow: TextOverflow.fade,
+                          style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w700, color: CadenzaColors.text),
+                        ),
+                        SizedBox(height: 2),
+                        Text(
+                          'Import MP3, FLAC, M4A, WAV, OGG or OPUS from device',
+                          maxLines: 1,
+                          overflow: TextOverflow.fade,
+                          style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.10),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Text(
+                      'Browse',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: Colors.white),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
         Expanded(
-          child: _songListView(songs, empty, playingId, accent, ctrl, showDeleteDownload: showDeleteDownload),
+          child: allSongs.isEmpty
+              ? const Center(
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 32),
+                    child: Text(
+                      'No offline downloads or local audio files yet',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: CadenzaColors.textSecondary),
+                    ),
+                  ),
+                )
+              : ListView(
+                  cacheExtent: 450,
+                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 150),
+                  children: [
+                    if (localTracks.isNotEmpty) ...[
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+                        child: Text(
+                          'LOCAL AUDIO FILES · ${localTracks.length}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 1.0,
+                            color: CadenzaColors.textSecondary,
+                          ),
+                        ),
+                      ),
+                      for (var i = 0; i < localTracks.length; i++)
+                        _localTrackTile(localTracks[i], localTracks, i, playingId, accent, ctrl),
+                    ],
+                    if (downloads.isNotEmpty) ...[
+                      Padding(
+                        padding: EdgeInsets.fromLTRB(10, localTracks.isNotEmpty ? 14 : 6, 10, 6),
+                        child: Text(
+                          'OFFLINE DOWNLOADS · ${downloads.length}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 1.0,
+                            color: CadenzaColors.textSecondary,
+                          ),
+                        ),
+                      ),
+                      for (var i = 0; i < downloads.length; i++)
+                        _offlineDownloadTile(downloads[i], downloads, i, playingId, accent, ctrl),
+                    ],
+                  ],
+                ),
         ),
       ],
+    );
+  }
+
+  Widget _localTrackTile(
+    SongItem s,
+    List<SongItem> queue,
+    int index,
+    String? playingId,
+    Color accent,
+    PlayerController ctrl,
+  ) {
+    final active = s.id == playingId;
+    return ListTile(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      leading: ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          width: 46,
+          height: 46,
+          color: accent.withValues(alpha: 0.14),
+          alignment: Alignment.center,
+          child: Icon(Icons.music_note_rounded, size: 22, color: accent),
+        ),
+      ),
+      title: Row(
+        children: [
+          Expanded(
+            child: Text(
+              s.title,
+              maxLines: 1,
+              overflow: TextOverflow.fade,
+              style: TextStyle(fontWeight: FontWeight.w600, color: active ? accent : CadenzaColors.text),
+            ),
+          ),
+          Container(
+            margin: const EdgeInsets.only(left: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.16),
+              borderRadius: BorderRadius.circular(5),
+              border: Border.all(color: accent.withValues(alpha: 0.35), width: 0.6),
+            ),
+            child: Text(
+              'LOCAL',
+              style: TextStyle(fontSize: 8.5, fontWeight: FontWeight.w800, letterSpacing: 0.4, color: accent),
+            ),
+          ),
+        ],
+      ),
+      subtitle: Text(
+        s.artist,
+        maxLines: 1,
+        overflow: TextOverflow.fade,
+        style: const TextStyle(color: CadenzaColors.textSecondary, fontSize: 12.5),
+      ),
+      trailing: IconButton(
+        icon: const Icon(Icons.delete_outline_rounded, size: 20, color: CadenzaColors.textTertiary),
+        onPressed: () {
+          if (s.localPath != null) {
+            ref.read(localMusicProvider.notifier).removeTrack(s.localPath!);
+            ref.read(toastProvider.notifier).show('Removed "${s.title}"');
+          }
+        },
+      ),
+      onTap: () => ctrl.playList(queue, index),
+    );
+  }
+
+  Widget _offlineDownloadTile(
+    SongItem s,
+    List<SongItem> queue,
+    int index,
+    String? playingId,
+    Color accent,
+    PlayerController ctrl,
+  ) {
+    final active = s.id == playingId;
+    return ListTile(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      leading: ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: SizedBox(
+          width: 46,
+          height: 46,
+          child: s.thumbnail.isNotEmpty
+              ? CachedNetworkImage(
+                  imageUrl: s.thumbnail,
+                  fit: BoxFit.cover,
+                  memCacheWidth: 144,
+                  memCacheHeight: 144,
+                )
+              : Container(
+                  color: CadenzaColors.surfaceElevated,
+                  alignment: Alignment.center,
+                  child: CadenzaMark(size: 18, arcColor: accent),
+                ),
+        ),
+      ),
+      title: Text(
+        s.title,
+        maxLines: 1,
+        overflow: TextOverflow.fade,
+        style: TextStyle(fontWeight: FontWeight.w600, color: active ? accent : CadenzaColors.text),
+      ),
+      subtitle: Text(
+        s.artist,
+        maxLines: 1,
+        overflow: TextOverflow.fade,
+        style: const TextStyle(color: CadenzaColors.textSecondary, fontSize: 12.5),
+      ),
+      trailing: IconButton(
+        icon: const Icon(Icons.delete_outline_rounded, size: 20, color: CadenzaColors.textTertiary),
+        onPressed: () => ref.read(libraryProvider.notifier).toggleDownload(s),
+      ),
+      onTap: () => ctrl.playList(queue, index),
     );
   }
 
@@ -767,6 +1137,23 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
             ),
             const SizedBox(width: 8),
             GestureDetector(
+              onTap: playlist.songs.isEmpty
+                  ? null
+                  : () => PlaylistShareService.showShareSheet(
+                        context,
+                        name: playlist.name,
+                        songs: playlist.songs,
+                        accent: accent,
+                        onToast: (m) => ref.read(toastProvider.notifier).show(m),
+                      ),
+              child: GlassSurface(
+                borderRadius: 13,
+                padding: const EdgeInsets.all(11),
+                child: const Icon(Icons.ios_share_rounded, size: 19, color: Colors.white),
+              ),
+            ),
+            const SizedBox(width: 8),
+            GestureDetector(
               onTap: () => setState(() => _addingSongs = !_addingSongs),
               child: GlassSurface(
                 borderRadius: 13,
@@ -907,6 +1294,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
   void _openPlaylistMenu(BuildContext context, UserPlaylist pl, LibraryController libCtrl) {
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       backgroundColor: Colors.transparent,
       builder: (ctx) => RepaintBoundary(
         child: Padding(
@@ -1016,28 +1404,91 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
       itemBuilder: (_, i) {
         final s = songs[i];
         final active = s.id == playingId;
-        return ListTile(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-          leading: ClipRRect(
-            borderRadius: BorderRadius.circular(10),
-            child: SizedBox(
-              width: 46,
-              height: 46,
-              child: s.thumbnail.isNotEmpty
-                  ? CachedNetworkImage(
-                      imageUrl: s.thumbnail,
-                      fit: BoxFit.cover,
-                      memCacheWidth: 144,
-                      memCacheHeight: 144,
-                    )
-                  : Container(
-                      color: CadenzaColors.surfaceElevated,
-                      alignment: Alignment.center,
-                      child: CadenzaMark(size: 18, arcColor: accent),
-                    ),
+        final isPlaying = ref.watch(playerProvider.select((p) => p.playing));
+        final libCtrl = ref.read(libraryProvider.notifier);
+        return Dismissible(
+          key: ValueKey('lib-song-${s.id}-$i'),
+          confirmDismiss: (dir) async {
+            HapticFeedback.selectionClick();
+            if (dir == DismissDirection.startToEnd) {
+              ctrl.playNext(s);
+              ref.read(toastProvider.notifier).show('Playing "${s.title}" next');
+            } else {
+              libCtrl.toggleLike(s);
+              final wasLiked = ref.read(libraryProvider).likedIds.contains(s.id);
+              ref.read(toastProvider.notifier).show(
+                    wasLiked ? 'Added to Liked songs' : 'Removed from Liked songs',
+                  );
+            }
+            return false;
+          },
+          background: Container(
+            margin: const EdgeInsets.symmetric(vertical: 2),
+            padding: const EdgeInsets.only(left: 18),
+            alignment: Alignment.centerLeft,
+            decoration: BoxDecoration(
+              color: CadenzaColors.emerald.withValues(alpha: 0.20),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: const Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.playlist_play_rounded, color: CadenzaColors.emerald, size: 20),
+                SizedBox(width: 6),
+                Text('Play Next', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: CadenzaColors.emerald)),
+              ],
             ),
           ),
-          title: Text(
+          secondaryBackground: Container(
+            margin: const EdgeInsets.symmetric(vertical: 2),
+            padding: const EdgeInsets.only(right: 18),
+            alignment: Alignment.centerRight,
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.20),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('Like', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: accent)),
+                const SizedBox(width: 6),
+                Icon(Icons.favorite_rounded, color: accent, size: 18),
+              ],
+            ),
+          ),
+          child: ListTile(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+            leading: ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: SizedBox(
+                width: 46,
+                height: 46,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    s.thumbnail.isNotEmpty
+                        ? CachedNetworkImage(
+                            imageUrl: s.thumbnail,
+                            fit: BoxFit.cover,
+                            memCacheWidth: 144,
+                            memCacheHeight: 144,
+                          )
+                        : Container(
+                            color: CadenzaColors.surfaceElevated,
+                            alignment: Alignment.center,
+                            child: CadenzaMark(size: 18, arcColor: accent),
+                          ),
+                    if (active)
+                      Container(
+                        color: Colors.black.withValues(alpha: 0.48),
+                        alignment: Alignment.center,
+                        child: LiveEqualizerBars(playing: isPlaying, color: accent, size: 15),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            title: Text(
             s.title,
             maxLines: 1,
             overflow: TextOverflow.fade,
@@ -1071,8 +1522,16 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
                   icon: const Icon(Icons.delete_outline_rounded, size: 20, color: CadenzaColors.textTertiary),
                   onPressed: () => ref.read(libraryProvider.notifier).toggleDownload(s),
                 )
-              : Text(s.formattedDuration, style: const TextStyle(color: CadenzaColors.textTertiary, fontSize: 12)),
-          onTap: () => ctrl.playList(songs, i),
+              : Text(
+                  s.formattedDuration,
+                  style: const TextStyle(
+                    color: CadenzaColors.textTertiary,
+                    fontSize: 12,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+            onTap: () => ctrl.playList(songs, i),
+          ),
         );
       },
     );
@@ -1085,6 +1544,7 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
 
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (ctx) => StatefulBuilder(
@@ -1390,6 +1850,194 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen> {
           );
         },
       ),
+    );
+  }
+
+  void _ensureArtistMeta(String artistName) {
+    final key = artistName.trim().toLowerCase();
+    if (key.isEmpty || _artistMetaCache.containsKey(key) || _artistMetaLoading.contains(key)) return;
+    _artistMetaLoading.add(key);
+    ref.read(innerTubeProvider).search(artistName, filter: 'artists').then((hits) {
+      final exact = hits
+          .where((h) => h.kind == 'artist' && h.title.trim().toLowerCase() == key)
+          .firstOrNull;
+      final pick = exact ?? hits.where((h) => h.kind == 'artist').firstOrNull;
+      if (!mounted) return;
+      setState(() {
+        _artistMetaCache[key] = (
+          browseId: pick?.id,
+          thumb: pick?.thumbnail ?? '',
+        );
+      });
+    }).catchError((_) {});
+  }
+
+  Future<void> _openFollowedArtist(String artistName) async {
+    final key = artistName.trim().toLowerCase();
+    var meta = _artistMetaCache[key];
+    if (meta == null || meta.browseId == null || meta.browseId!.isEmpty) {
+      try {
+        final hits = await ref.read(innerTubeProvider).search(artistName, filter: 'artists');
+        final exact = hits
+            .where((h) => h.kind == 'artist' && h.title.trim().toLowerCase() == key)
+            .firstOrNull;
+        final pick = exact ?? hits.where((h) => h.kind == 'artist').firstOrNull;
+        if (pick != null) {
+          meta = (browseId: pick.id, thumb: pick.thumbnail);
+          if (mounted) setState(() => _artistMetaCache[key] = meta!);
+        }
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    if (meta?.browseId != null && meta!.browseId!.isNotEmpty) {
+      Navigator.of(context).push(
+        cadenzaPageRoute<void>(
+          ArtistScreen(
+            browseId: meta.browseId!,
+            initialName: artistName,
+            initialThumb: meta.thumb,
+          ),
+        ),
+      );
+    } else {
+      ref.read(toastProvider.notifier).show('Could not open "$artistName" right now');
+    }
+  }
+
+  Widget _buildFollowedArtistsTab(Color accent) {
+    final followed = ref.watch(appPrefsProvider.select((p) => p.followedArtists));
+    if (followed.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.person_add_alt_1_rounded, size: 42, color: accent.withValues(alpha: 0.55)),
+              const SizedBox(height: 12),
+              const Text(
+                'No followed artists yet',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: CadenzaColors.text),
+              ),
+              const SizedBox(height: 6),
+              const Text(
+                'Follow your favorite artists from their profile page to see them here and tune your Home feed.',
+                textAlign: TextAlign.center,
+                style: TextStyle(fontSize: 13, color: CadenzaColors.textSecondary, height: 1.4),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return GridView.builder(
+      padding: const EdgeInsets.fromLTRB(CadenzaMetrics.gutter, 4, CadenzaMetrics.gutter, 150),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 2,
+        crossAxisSpacing: 12,
+        mainAxisSpacing: 14,
+        childAspectRatio: 0.78,
+      ),
+      itemCount: followed.length,
+      itemBuilder: (_, idx) {
+        final name = followed[idx];
+        final key = name.trim().toLowerCase();
+        _ensureArtistMeta(name);
+        final meta = _artistMetaCache[key];
+        final thumb = meta?.thumb ?? '';
+        final initial = name.trim().isNotEmpty ? name.trim().substring(0, 1).toUpperCase() : '?';
+
+        return RepaintBoundary(
+          child: SpringTap(
+            pressedScale: 0.96,
+            onTap: () => _openFollowedArtist(name),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                AspectRatio(
+                  aspectRatio: 1,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(18),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        if (thumb.isNotEmpty)
+                          CachedNetworkImage(
+                            imageUrl: thumb,
+                            fit: BoxFit.cover,
+                            memCacheWidth: 360,
+                            memCacheHeight: 360,
+                          )
+                        else
+                          Container(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topLeft,
+                                end: Alignment.bottomRight,
+                                colors: [
+                                  accent.withValues(alpha: 0.28),
+                                  CadenzaColors.surfaceElevated,
+                                ],
+                              ),
+                            ),
+                            alignment: Alignment.center,
+                            child: Text(
+                              initial,
+                              style: TextStyle(
+                                fontFamily: 'Outfit',
+                                fontSize: 42,
+                                fontWeight: FontWeight.w900,
+                                color: accent,
+                              ),
+                            ),
+                          ),
+                        Positioned(
+                          top: 8,
+                          right: 8,
+                          child: GestureDetector(
+                            onTap: () async {
+                              await ref.read(appPrefsProvider.notifier).toggleFollowArtist(name);
+                              ref.read(toastProvider.notifier).show('Unfollowed $name');
+                            },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.62),
+                                borderRadius: BorderRadius.circular(9),
+                                border: Border.all(color: Colors.white.withValues(alpha: 0.20)),
+                              ),
+                              child: const Text(
+                                'Following',
+                                style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: Colors.white),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  name,
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.fade,
+                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: CadenzaColors.text),
+                ),
+                const Text(
+                  'Artist · Following',
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.fade,
+                  style: TextStyle(fontSize: 11.5, color: CadenzaColors.textSecondary),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

@@ -246,6 +246,19 @@ class LosslessService {
       if (studioOnly && (t.contains('live') || t.contains('remix') || t.contains('karaoke'))) {
         continue;
       }
+      // Hard-reject sped-up / slowed / nightcore / 8D / reverb variants unless requested in original title
+      const variantTags = [
+        'sped up', 'speed up', 'speedup', 'nightcore', 'slowed', 'reverb',
+        '8d', 'pitched', 'tiktok', 'chipmunk', 'bass boosted', 'karaoke', 'instrumental',
+      ];
+      var badVariant = false;
+      for (final tag in variantTags) {
+        if (t.contains(tag) && !wantT.contains(tag)) {
+          badVariant = true;
+          break;
+        }
+      }
+      if (badVariant) continue;
       var a = '';
       if (it['artistNames'] is List) {
         a = (it['artistNames'] as List).join(', ').toLowerCase();

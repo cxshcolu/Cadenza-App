@@ -1,7 +1,7 @@
 name: cadenza_mobile
 description: "Cadenza Mobile — native Flutter music player for Android & iOS with Studio Slate & Liquid Glass UI."
 publish_to: 'none'
-version: 2.0.0+16842758
+version: 2.1.0+16842759
 
 environment:
   sdk: ^3.14.4

@@ -19,6 +19,7 @@ import '../providers/prefs_provider.dart';
 import '../providers/toast_provider.dart';
 import '../services/cadenza_link_service.dart';
 import '../services/discord_rpc_service.dart';
+import '../services/jam_service.dart';
 import '../services/local_music_service.dart';
 import '../services/scrobble_service.dart';
 import '../services/update_service.dart';
@@ -30,6 +31,7 @@ import '../widgets/cadenza_mark.dart';
 import '../widgets/cadenza_motion.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/integrations_pages.dart';
+import '../widgets/jam_sheet.dart';
 
 class SettingsScreen extends ConsumerStatefulWidget {
   final bool isActive;
@@ -424,9 +426,19 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
 
   Widget _buildMobileSettingsHub(ThemeSettings theme, AppPrefs prefs, DiscordState discord, double top) {
     final acc = ref.watch(accountProvider);
-    final name = prefs.profileName.isNotEmpty
-        ? prefs.profileName
-        : (acc.discordDisplayName ?? discord.displayName ?? acc.googleName ?? 'Cadenza Listener');
+    final rawName = prefs.profileName.trim();
+    final hasCustomName = rawName.isNotEmpty &&
+        rawName.toLowerCase() != 'listener' &&
+        rawName.toLowerCase() != 'cadenza listener';
+    final name = hasCustomName
+        ? rawName
+        : (acc.discordDisplayName ??
+            discord.displayName ??
+            acc.googleName ??
+            acc.discordUsername ??
+            discord.username ??
+            acc.googleEmail?.split('@').first ??
+            'Cadenza Listener');
     final initial = name.isNotEmpty ? name[0].toUpperCase() : 'C';
     final hasCustomAvatar = acc.customAvatarPath != null && File(acc.customAvatarPath!).existsSync();
     final remoteAvatar = acc.discordAvatarUrl ?? discord.avatarUrl ?? acc.googleAvatarUrl;
@@ -665,6 +677,22 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
           borderRadius: 18,
           child: Column(
             children: [
+              Builder(
+                builder: (context) {
+                  final jam = ref.watch(jamProvider);
+                  final subtitle = jam.isActive
+                      ? (jam.isHost ? 'Hosting · ${jam.roomCode}' : 'Listening · ${jam.roomCode}')
+                      : 'Host or join a live listening room';
+                  return _hubItem(
+                    Icons.group_rounded,
+                    'Listen Together (Jam · Beta)',
+                    subtitle,
+                    () => showJamSheet(context, ref),
+                    tint: jam.isActive ? CadenzaColors.emerald : theme.accent,
+                  );
+                },
+              ),
+              _hubDivider(),
               _hubItem(Icons.hub_outlined, 'Integrations', discord.hubSubtitle, () => _openSub(0, 1), tint: const Color(0xFF818CF8)),
               _hubDivider(),
               _hubItem(Icons.folder_open_rounded, 'Local music', '${ref.watch(localMusicProvider).length} device tracks', () => _openSub(3, 0), tint: CadenzaColors.emerald),
@@ -775,7 +803,8 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
       (Icons.auto_awesome_rounded, 'Customisation', 'Theme, Liquid Glass, Wallpaper, Particles', () => _openSub(1, 0)),
       (Icons.chat_bubble_outline_rounded, 'Now playing', 'Edge to edge, Lyrics blur, Bloom', () => _openSub(1, 1)),
       (Icons.volume_up_rounded, 'Sound Deck', 'Equalizer, Reverb, 8D Audio, Peak Limiter, Quality, Speed & Vibe, Transition', () => _openSub(2, 0)),
-      (Icons.play_arrow_rounded, 'Playback', 'Autoplay radio, Smooth Fade, Gapless', () => _openSub(2, 1)),
+      (Icons.play_arrow_rounded, 'Playback', 'Autoplay radio, Crossfade, Smooth Fade, Gapless', () => _openSub(2, 1)),
+      (Icons.group_rounded, 'Listen Together (Jam Mode)', 'Host or join a live synced listening room', () => showJamSheet(context, ref)),
       (Icons.hub_outlined, 'Integrations', 'Discord RPC, Spotify Import, Last.fm, ListenBrainz', () => _openSub(0, 1)),
       (Icons.tune_rounded, 'App behaviour', 'Explicit filter, Setup Cadenza', () => _openSub(0, 2)),
       (Icons.folder_open_rounded, 'Local music', 'Scan MP3, FLAC, M4A files on device', () => _openSub(3, 0)),
@@ -1573,6 +1602,7 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
   }) {
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
       builder: (ctx) => Padding(
@@ -3099,6 +3129,18 @@ class SettingsScreenState extends ConsumerState<SettingsScreen> {
               subtitle: const Text('Automatically keep your Liked & Top 25 tracks cached on Wi-Fi', style: TextStyle(fontSize: 12, color: CadenzaColors.textSecondary)),
               value: pb.smartOfflineCache,
               onChanged: pbCtrl.setSmartOfflineCache,
+            ),
+            const Divider(height: 1, color: Color(0x18FFFFFF)),
+            Padding(
+              padding: const EdgeInsets.only(top: 10, bottom: 4),
+              child: _sliderRow(
+                'Crossfade',
+                pb.crossfadeSecs == 0 ? 'Off' : '${pb.crossfadeSecs}s',
+                pb.crossfadeSecs.toDouble(),
+                0,
+                12,
+                (v) => pbCtrl.setCrossfadeSecs(v.round()),
+              ),
             ),
           ],
         ),

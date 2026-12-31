@@ -5,6 +5,7 @@ import 'package:just_audio/just_audio.dart';
 import '../models/song.dart';
 import '../providers/player_provider.dart';
 import 'innertube_service.dart';
+import 'media_cache_service.dart';
 
 /// Isolated dual-deck audio engine for Monthly Wrapped.
 ///
@@ -38,6 +39,44 @@ class WrappedSoundtrackPlayer {
   String? _currentSongId;
   SongItem? _currentSong;
   final Map<String, ResolvedStream> _resolvedCache = {};
+
+  /// Global pre-warm cache shared with StatsScreen so Wrapped music starts immediately on open.
+  static final Map<String, ResolvedStream> _globalPrewarmCache = {};
+  static final Set<String> _globalPrewarming = {};
+
+  /// Pre-warms stream URLs & local audio cache for upcoming Wrapped chapters before the user opens Wrapped.
+  static void warmUpSongs(List<SongItem> songs) {
+    final resolver = cadenzaAudioHandler.streamResolver;
+    if (resolver == null) return;
+    for (final s in songs.take(4)) {
+      if (s.id.isEmpty || _globalPrewarmCache.containsKey(s.id) || !_globalPrewarming.add(s.id)) {
+        continue;
+      }
+      unawaited(() async {
+        try {
+          final diskPath = await MediaCacheService.instance.existingCachedAudio(s.id);
+          if (diskPath != null && diskPath.isNotEmpty) {
+            _globalPrewarmCache[s.id] = ResolvedStream(
+              url: diskPath,
+              userAgent: '',
+              isLocalFile: true,
+            );
+            return;
+          }
+          final res = await resolver(s, forceRefresh: false);
+          if (res != null && res.url.isNotEmpty) {
+            _globalPrewarmCache[s.id] = res;
+            if (!res.isLocalFile) {
+              MediaCacheService.instance.cacheStreamInBackground(s.id, res);
+            }
+          }
+        } catch (_) {
+        } finally {
+          _globalPrewarming.remove(s.id);
+        }
+      }());
+    }
+  }
 
   AudioPlayer get _activeDeck => _usingA ? _deckA : _deckB;
   AudioPlayer get _inactiveDeck => _usingA ? _deckB : _deckA;
@@ -226,12 +265,24 @@ class WrappedSoundtrackPlayer {
       await deck.setFilePath(song.localPath!);
       return true;
     }
+    // Check local disk cache FIRST for <25ms instant playback!
+    final diskPath = await MediaCacheService.instance.existingCachedAudio(song.id);
+    if (diskPath != null && diskPath.isNotEmpty) {
+      await deck.setFilePath(diskPath);
+      return true;
+    }
     final resolver = cadenzaAudioHandler.streamResolver;
     if (resolver == null) return false;
 
-    final resolved = _resolvedCache[song.id] ?? await resolver(song, forceRefresh: false);
+    final resolved = _resolvedCache[song.id] ??
+        _globalPrewarmCache[song.id] ??
+        await resolver(song, forceRefresh: false);
     if (resolved == null || resolved.url.isEmpty) return false;
     _resolvedCache[song.id] = resolved;
+    _globalPrewarmCache[song.id] = resolved;
+    if (!resolved.isLocalFile) {
+      MediaCacheService.instance.cacheStreamInBackground(song.id, resolved);
+    }
 
     final isHls = resolved.url.contains('.m3u8') || resolved.url.contains('/hls/');
     if (resolved.isLocalFile) {

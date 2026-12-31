@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/innertube_service.dart';
@@ -16,6 +17,7 @@ class PlaybackPrefsState {
   final bool soundcloudFallback;
   final String recommendationVibe; // 'mainstream' | 'balanced' | 'deep_cuts'
   final bool smartOfflineCache;
+  final int crossfadeSecs; // 0..12
 
   // App behaviour
   final bool hideExplicit;
@@ -31,6 +33,9 @@ class PlaybackPrefsState {
   final List<String> lyricsProviderOrder;
   final bool lyricsTranslateEnabled;
   final String lyricsTranslateLang; // 'en' | 'ko' | 'ja' | 'es' | 'fr' | 'tl'
+  final int lyricsOffsetMs; // -5000..+5000
+  final Map<String, int> trackLyricsOffsets; // per-track timing offset memory
+  final String lyricsSubMode; // 'auto' | 'translation' | 'romanize' | 'off'
 
   // Recommendation Tuning (TD-SA-DR)
   final int recDecayDays; // 1..90
@@ -55,6 +60,7 @@ class PlaybackPrefsState {
     this.soundcloudFallback = true,
     this.recommendationVibe = 'mainstream',
     this.smartOfflineCache = false,
+    this.crossfadeSecs = 0,
     this.hideExplicit = false,
     this.dataSaver = false,
     this.language = 'system',
@@ -66,6 +72,9 @@ class PlaybackPrefsState {
     this.lyricsProviderOrder = kLyricsProviderOrder,
     this.lyricsTranslateEnabled = false,
     this.lyricsTranslateLang = 'en',
+    this.lyricsOffsetMs = 0,
+    this.trackLyricsOffsets = const {},
+    this.lyricsSubMode = 'auto',
     this.recDecayDays = 14,
     this.recLikeBoost = 1.5,
     this.recMaxPerArtist = 2,
@@ -87,6 +96,7 @@ class PlaybackPrefsState {
     bool? soundcloudFallback,
     String? recommendationVibe,
     bool? smartOfflineCache,
+    int? crossfadeSecs,
     bool? hideExplicit,
     bool? dataSaver,
     String? language,
@@ -98,6 +108,9 @@ class PlaybackPrefsState {
     List<String>? lyricsProviderOrder,
     bool? lyricsTranslateEnabled,
     String? lyricsTranslateLang,
+    int? lyricsOffsetMs,
+    Map<String, int>? trackLyricsOffsets,
+    String? lyricsSubMode,
     int? recDecayDays,
     double? recLikeBoost,
     int? recMaxPerArtist,
@@ -118,6 +131,7 @@ class PlaybackPrefsState {
         soundcloudFallback: soundcloudFallback ?? this.soundcloudFallback,
         recommendationVibe: recommendationVibe ?? this.recommendationVibe,
         smartOfflineCache: smartOfflineCache ?? this.smartOfflineCache,
+        crossfadeSecs: crossfadeSecs ?? this.crossfadeSecs,
         hideExplicit: hideExplicit ?? this.hideExplicit,
         dataSaver: dataSaver ?? this.dataSaver,
         language: language ?? this.language,
@@ -129,6 +143,9 @@ class PlaybackPrefsState {
         lyricsProviderOrder: lyricsProviderOrder ?? this.lyricsProviderOrder,
         lyricsTranslateEnabled: lyricsTranslateEnabled ?? this.lyricsTranslateEnabled,
         lyricsTranslateLang: lyricsTranslateLang ?? this.lyricsTranslateLang,
+        lyricsOffsetMs: lyricsOffsetMs ?? this.lyricsOffsetMs,
+        trackLyricsOffsets: trackLyricsOffsets ?? this.trackLyricsOffsets,
+        lyricsSubMode: lyricsSubMode ?? this.lyricsSubMode,
         recDecayDays: recDecayDays ?? this.recDecayDays,
         recLikeBoost: recLikeBoost ?? this.recLikeBoost,
         recMaxPerArtist: recMaxPerArtist ?? this.recMaxPerArtist,
@@ -139,6 +156,15 @@ class PlaybackPrefsState {
         telemetrySyncSkips: telemetrySyncSkips ?? this.telemetrySyncSkips,
         telemetrySyncMetadata: telemetrySyncMetadata ?? this.telemetrySyncMetadata,
       );
+
+  /// Returns the saved per-track lyrics timing offset if available, otherwise the global offset.
+  int effectiveLyricsOffsetMs(String? songId) {
+    if (songId != null && songId.isNotEmpty) {
+      final saved = trackLyricsOffsets[songId];
+      if (saved != null) return saved;
+    }
+    return lyricsOffsetMs;
+  }
 }
 
 class PlaybackPrefsController extends Notifier<PlaybackPrefsState> {
@@ -158,6 +184,21 @@ class PlaybackPrefsController extends Notifier<PlaybackPrefsState> {
       if (!order.contains(prov)) order.add(prov);
     }
 
+    final trackOffsets = <String, int>{};
+    final rawOffsets = p.getString('pb_track_lyrics_offsets');
+    if (rawOffsets != null && rawOffsets.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(rawOffsets);
+        if (decoded is Map) {
+          decoded.forEach((k, v) {
+            if (k is String && v is num) {
+              trackOffsets[k] = v.round().clamp(-5000, 5000);
+            }
+          });
+        }
+      } catch (_) {}
+    }
+
     final next = PlaybackPrefsState(
       autoplayRadio: p.getBool('pb_autoplay') ?? true,
       evenOutSongs: p.getBool('pb_even_out') ?? false,
@@ -168,6 +209,7 @@ class PlaybackPrefsController extends Notifier<PlaybackPrefsState> {
       soundcloudFallback: p.getBool('pb_sc_fallback') ?? true,
       recommendationVibe: p.getString('pb_rec_vibe') ?? 'mainstream',
       smartOfflineCache: p.getBool('pb_smart_offline') ?? false,
+      crossfadeSecs: (p.getInt('pb_crossfade_secs') ?? 0).clamp(0, 12),
       hideExplicit: p.getBool('pb_hide_explicit') ?? false,
       dataSaver: p.getBool('pb_data_saver') ?? false,
       language: p.getString('pb_lang') ?? 'system',
@@ -179,6 +221,9 @@ class PlaybackPrefsController extends Notifier<PlaybackPrefsState> {
       lyricsProviderOrder: order,
       lyricsTranslateEnabled: p.getBool('pb_tr_on') ?? false,
       lyricsTranslateLang: p.getString('pb_tr_lang') ?? 'en',
+      lyricsOffsetMs: (p.getInt('pb_lyrics_offset_ms') ?? 0).clamp(-5000, 5000),
+      trackLyricsOffsets: trackOffsets,
+      lyricsSubMode: p.getString('pb_lyrics_sub_mode') ?? 'auto',
       recDecayDays: p.getInt('pb_rec_decay') ?? 14,
       recLikeBoost: p.getDouble('pb_rec_like') ?? 1.5,
       recMaxPerArtist: p.getInt('pb_rec_max_artist') ?? 2,
@@ -199,6 +244,7 @@ class PlaybackPrefsController extends Notifier<PlaybackPrefsState> {
       keepShuffleOn: next.keepShuffleOn,
       skipSilence: next.skipSilence,
     );
+    cadenzaAudioHandler.crossfadeSecs = next.crossfadeSecs;
   }
 
   Future<void> _setBool(String key, bool v) async {
@@ -254,6 +300,14 @@ class PlaybackPrefsController extends Notifier<PlaybackPrefsState> {
   Future<void> setSmartOfflineCache(bool v) async {
     state = state.copyWith(smartOfflineCache: v);
     await _setBool('pb_smart_offline', v);
+  }
+
+  Future<void> setCrossfadeSecs(int secs) async {
+    final clamped = secs.clamp(0, 12);
+    state = state.copyWith(crossfadeSecs: clamped);
+    cadenzaAudioHandler.crossfadeSecs = clamped;
+    final p = await SharedPreferences.getInstance();
+    await p.setInt('pb_crossfade_secs', clamped);
   }
 
   Future<void> setHideExplicit(bool v) async {
@@ -318,6 +372,35 @@ class PlaybackPrefsController extends Notifier<PlaybackPrefsState> {
     state = state.copyWith(lyricsTranslateLang: lang);
     final p = await SharedPreferences.getInstance();
     await p.setString('pb_tr_lang', lang);
+  }
+
+  Future<void> setLyricsOffsetMs(int ms, {String? songId}) async {
+    final clamped = ms.clamp(-5000, 5000);
+    final p = await SharedPreferences.getInstance();
+    if (songId != null && songId.isNotEmpty) {
+      final updated = Map<String, int>.from(state.trackLyricsOffsets);
+      if (clamped == 0 && state.lyricsOffsetMs == 0) {
+        updated.remove(songId);
+      } else {
+        updated[songId] = clamped;
+        if (updated.length > 200) {
+          updated.remove(updated.keys.first);
+        }
+      }
+      state = state.copyWith(trackLyricsOffsets: updated);
+      await p.setString('pb_track_lyrics_offsets', jsonEncode(updated));
+    } else {
+      state = state.copyWith(lyricsOffsetMs: clamped);
+      await p.setInt('pb_lyrics_offset_ms', clamped);
+    }
+  }
+
+  Future<void> setLyricsSubMode(String mode) async {
+    const allowed = {'auto', 'translation', 'romanize', 'off'};
+    final safe = allowed.contains(mode) ? mode : 'auto';
+    state = state.copyWith(lyricsSubMode: safe);
+    final p = await SharedPreferences.getInstance();
+    await p.setString('pb_lyrics_sub_mode', safe);
   }
 
   Future<void> setRecDecayDays(int d) async {

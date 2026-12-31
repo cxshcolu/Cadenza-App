@@ -54,6 +54,7 @@ class ListeningStats {
   final int currentStreakDays;
   final int longestStreakDays;
   final List<({int year, int month})> availableMonths;
+  final Map<String, int> dailyPlays;
 
   const ListeningStats({
     this.totalPlays = 0,
@@ -70,6 +71,7 @@ class ListeningStats {
     this.currentStreakDays = 0,
     this.longestStreakDays = 0,
     this.availableMonths = const [],
+    this.dailyPlays = const {},
   });
 
   int get totalMinutes => (totalSeconds / 60).round();
@@ -384,25 +386,45 @@ class LibraryDb {
 
   // --- Listening History & Stats ---
 
-  Future<int> recordPlay(SongItem song, {int? playedAtMs}) async {
+  Future<int> recordPlay(SongItem song, {int? playedAtMs, int? listenedSecs}) async {
     final db = await _open();
     final ts = playedAtMs ?? DateTime.now().millisecondsSinceEpoch;
+    final secs = (listenedSecs ?? 0).clamp(0, 86400);
     // Prevent accidental double-counting within 25s (e.g. rapid replay or Connect handoff)
     final dup = await db.rawQuery(
-      'SELECT id FROM listen_history WHERE song_id = ? AND ABS(played_at - ?) <= 25000 LIMIT 1',
+      'SELECT id, duration_secs FROM listen_history WHERE song_id = ? AND ABS(played_at - ?) <= 25000 LIMIT 1',
       [song.id, ts],
     );
-    if (dup.isNotEmpty) return ts;
+    if (dup.isNotEmpty) {
+      final rowId = (dup.first['id'] as num?)?.toInt();
+      final prevSecs = (dup.first['duration_secs'] as num?)?.toInt() ?? 0;
+      if (rowId != null && secs > prevSecs) {
+        await db.update('listen_history', {'duration_secs': secs}, where: 'id = ?', whereArgs: [rowId]);
+      }
+      return ts;
+    }
     await db.insert('listen_history', {
       'song_id': song.id,
       'title': song.title,
       'artist': song.artist,
       'thumbnail': song.thumbnail,
-      'duration_secs': song.durationSecs ?? 180,
+      'duration_secs': secs,
       'song_json': jsonEncode(song.toJson()),
       'played_at': ts,
     });
     return ts;
+  }
+
+  /// Updates the active listening duration (seconds) for an already-recorded play event.
+  Future<void> updatePlayDuration(int playedAtMs, int listenedSecs) async {
+    if (listenedSecs <= 0) return;
+    final db = await _open();
+    await db.update(
+      'listen_history',
+      {'duration_secs': listenedSecs.clamp(0, 86400)},
+      where: 'played_at = ?',
+      whereArgs: [playedAtMs],
+    );
   }
 
   Future<void> mergeCloudHistory(
@@ -600,12 +622,15 @@ class LibraryDb {
     );
     final hourBuckets = List<int>.filled(24, 0);
     var nightPlays = 0;
+    final dailyPlays = <String, int>{};
     for (final r in tsRows) {
       final raw = (r['played_at'] as num?)?.toInt() ?? 0;
       if (raw <= 0) continue;
       final dt = DateTime.fromMillisecondsSinceEpoch(raw < 100000000000 ? raw * 1000 : raw);
       hourBuckets[dt.hour]++;
       if (dt.hour >= 23 || dt.hour < 4) nightPlays++;
+      final iso = _isoDate(dt);
+      dailyPlays[iso] = (dailyPlays[iso] ?? 0) + 1;
     }
     var peakHour = 21;
     var bestBucket = 0;
@@ -628,8 +653,12 @@ class LibraryDb {
       monthSeconds: secs,
       monthTopTracks: topTracks,
       monthTopArtists: topArtists,
+      dailyPlays: dailyPlays,
     );
   }
+
+  static String _isoDate(DateTime dt) =>
+      '${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
 
   Future<ListeningStats> getStats() async {
     final db = await _open();
@@ -664,13 +693,18 @@ class LibraryDb {
     ''');
     final (topArtists, uniqueArtists) = _aggregateSplitArtists(artistRows);
 
-    // Peak hour, late-night plays, active days (for streaks), and available archive months
+    // Peak hour, late-night plays, active days (for streaks), 84-day heatmap, and available archive months
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final heatmapCutoff = today.subtract(const Duration(days: 83));
+
     final tsRows = await db.rawQuery(
       'SELECT played_at FROM listen_history ORDER BY played_at DESC LIMIT 4000',
     );
     final hourBuckets = List<int>.filled(24, 0);
     var nightPlays = 0;
     final activeDays = <DateTime>{};
+    final dailyPlays = <String, int>{};
     final monthSet = <String, ({int year, int month})>{};
     for (final r in tsRows) {
       final raw = (r['played_at'] as num?)?.toInt() ?? 0;
@@ -678,7 +712,12 @@ class LibraryDb {
       final dt = DateTime.fromMillisecondsSinceEpoch(raw < 100000000000 ? raw * 1000 : raw);
       hourBuckets[dt.hour]++;
       if (dt.hour >= 23 || dt.hour < 4) nightPlays++;
-      activeDays.add(DateTime(dt.year, dt.month, dt.day));
+      final dayOnly = DateTime(dt.year, dt.month, dt.day);
+      activeDays.add(dayOnly);
+      if (!dayOnly.isBefore(heatmapCutoff) && !dayOnly.isAfter(today)) {
+        final iso = _isoDate(dayOnly);
+        dailyPlays[iso] = (dailyPlays[iso] ?? 0) + 1;
+      }
       monthSet['${dt.year}-${dt.month.toString().padLeft(2, '0')}'] = (year: dt.year, month: dt.month);
     }
     var peakHour = 21;
@@ -704,8 +743,6 @@ class LibraryDb {
       if (run > longestStreak) longestStreak = run;
       prevDay = d;
     }
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
     var currentStreak = 0;
     var cursor = activeDays.contains(today)
         ? today
@@ -768,6 +805,7 @@ class LibraryDb {
       currentStreakDays: currentStreak,
       longestStreakDays: longestStreak,
       availableMonths: availableMonths,
+      dailyPlays: dailyPlays,
     );
   }
 

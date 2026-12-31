@@ -1,30 +1,21 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_ui/material_ui.dart';
-
-import 'package:cadenza_mobile/main.dart';
+import 'package:cadenza_mobile/services/jam_service.dart';
+import 'package:cadenza_mobile/screens/wrapped_screen.dart';
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  test('JamService normalizes plain codes, prefixed codes, and invite URLs', () {
+    expect(JamService.normalizeCode('k7p9q2'), 'K7P9Q2');
+    expect(JamService.normalizeCode(' JAM-a1b2c3 '), 'A1B2C3');
+    expect(
+      JamService.normalizeCode('https://cxshcolu.me/cadenza?jam=JAM-X9Y8Z7'),
+      'X9Y8Z7',
+    );
+  });
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
-
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
-
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+  test('Monthly Wrapped unlocks only in the last 3 days of the month', () {
+    expect(isMonthlyWrappedUnlocked(DateTime(2027, 1, 10)), isFalse);
+    expect(isMonthlyWrappedUnlocked(DateTime(2027, 1, 27)), isFalse);
+    expect(isMonthlyWrappedUnlocked(DateTime(2027, 1, 28)), isTrue);
+    expect(isMonthlyWrappedUnlocked(DateTime(2027, 1, 31)), isTrue);
   });
 }

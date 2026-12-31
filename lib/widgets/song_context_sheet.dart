@@ -29,6 +29,7 @@ Future<void> showSongContextSheet(
 
   await showModalBottomSheet<void>(
     context: context,
+      useRootNavigator: true,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
     builder: (ctx) => RepaintBoundary(
@@ -82,47 +83,66 @@ Future<void> showSongContextSheet(
                 ),
               ],
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 14),
+            // 4-Button Frosted Quick-Action Icon Strip (Like · Play Next · Playlist · Share)
             Row(
               children: [
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () {
-                      libCtrl.toggleLike(song);
-                      ref.read(toastProvider.notifier).show(
-                            liked ? 'Removed from Liked songs' : 'Added to Liked songs',
-                          );
-                      Navigator.of(ctx).pop();
-                    },
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: liked ? accent : Colors.white,
-                      side: BorderSide(color: Colors.white.withValues(alpha: 0.16)),
-                      padding: const EdgeInsets.symmetric(vertical: 11),
-                    ),
-                    icon: Icon(liked ? Icons.favorite_rounded : Icons.favorite_border_rounded, size: 17),
-                    label: Text(liked ? 'Liked' : 'Like', style: const TextStyle(fontWeight: FontWeight.w700)),
-                  ),
+                _quickActionTile(
+                  icon: liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                  label: liked ? 'Liked' : 'Like',
+                  color: liked ? accent : Colors.white,
+                  active: liked,
+                  accent: accent,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    libCtrl.toggleLike(song);
+                    ref.read(toastProvider.notifier).show(
+                          liked ? 'Removed from Liked songs' : 'Added to Liked songs',
+                        );
+                    Navigator.of(ctx).pop();
+                  },
                 ),
                 const SizedBox(width: 8),
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () {
-                      playerCtrl.playNext(song);
-                      ref.read(toastProvider.notifier).show('Playing "${song.title}" next');
-                      Navigator.of(ctx).pop();
-                    },
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: Colors.white,
-                      side: BorderSide(color: Colors.white.withValues(alpha: 0.16)),
-                      padding: const EdgeInsets.symmetric(vertical: 11),
-                    ),
-                    icon: const Icon(Icons.playlist_play_rounded, size: 18),
-                    label: const Text('Play next', style: TextStyle(fontWeight: FontWeight.w700)),
-                  ),
+                _quickActionTile(
+                  icon: Icons.playlist_play_rounded,
+                  label: 'Next',
+                  color: Colors.white,
+                  accent: accent,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    playerCtrl.playNext(song);
+                    ref.read(toastProvider.notifier).show('Playing "${song.title}" next');
+                    Navigator.of(ctx).pop();
+                  },
+                ),
+                const SizedBox(width: 8),
+                _quickActionTile(
+                  icon: Icons.playlist_add_rounded,
+                  label: 'Playlist',
+                  color: Colors.white,
+                  accent: accent,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    Navigator.of(ctx).pop();
+                    _showAddToPlaylistSheet(context, ref, song);
+                  },
+                ),
+                const SizedBox(width: 8),
+                _quickActionTile(
+                  icon: Icons.ios_share_rounded,
+                  label: 'Share',
+                  color: Colors.white,
+                  accent: accent,
+                  onTap: () {
+                    HapticFeedback.selectionClick();
+                    Clipboard.setData(ClipboardData(text: 'https://cxshcolu.me/cadenza?track=${song.id}'));
+                    ref.read(toastProvider.notifier).show('Copied link to "${song.title}"');
+                    Navigator.of(ctx).pop();
+                  },
                 ),
               ],
             ),
-            const SizedBox(height: 6),
+            const SizedBox(height: 8),
             ListTile(
               dense: true,
               leading: const CadenzaIcon(CadenzaIcons.queue, size: 18),
@@ -131,15 +151,6 @@ Future<void> showSongContextSheet(
                 playerCtrl.addToQueue(song);
                 ref.read(toastProvider.notifier).show('Added "${song.title}" to queue');
                 Navigator.of(ctx).pop();
-              },
-            ),
-            ListTile(
-              dense: true,
-              leading: const Icon(Icons.playlist_add_rounded, size: 21),
-              title: const Text('Add to playlist'),
-              onTap: () {
-                Navigator.of(ctx).pop();
-                _showAddToPlaylistSheet(context, ref, song);
               },
             ),
             ListTile(
@@ -251,6 +262,7 @@ Future<void> _showAddToPlaylistSheet(
 
   await showModalBottomSheet<void>(
     context: context,
+      useRootNavigator: true,
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
     builder: (ctx) => StatefulBuilder(
@@ -385,4 +397,47 @@ Future<void> _showAddToPlaylistSheet(
     ),
   );
   nameCtrl.dispose();
+}
+
+Widget _quickActionTile({
+  required IconData icon,
+  required String label,
+  required Color color,
+  required Color accent,
+  required VoidCallback onTap,
+  bool active = false,
+}) {
+  return Expanded(
+    child: GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 10),
+        decoration: BoxDecoration(
+          color: active ? accent.withValues(alpha: 0.18) : Colors.white.withValues(alpha: 0.06),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: active ? accent.withValues(alpha: 0.50) : Colors.white.withValues(alpha: 0.11),
+          ),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 19, color: color),
+            const SizedBox(height: 4),
+            Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.fade,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: active ? accent : Colors.white.withValues(alpha: 0.88),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
 }

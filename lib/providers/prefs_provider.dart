@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'account_provider.dart';
+import 'library_provider.dart';
 import '../theme/cadenza_theme.dart';
 
 class AppPrefs {
@@ -13,6 +15,7 @@ class AppPrefs {
   final List<String> tasteGenres;
   final List<String> tasteArtists;
   final List<String> followedArtists;
+  final List<String> syncedUnlockedBadges;
 
   const AppPrefs({
     this.loaded = false,
@@ -24,6 +27,7 @@ class AppPrefs {
     this.tasteGenres = const [],
     this.tasteArtists = const [],
     this.followedArtists = const [],
+    this.syncedUnlockedBadges = const [],
   });
 
   bool isFollowingArtist(String artistName) {
@@ -42,6 +46,7 @@ class AppPrefs {
     List<String>? tasteGenres,
     List<String>? tasteArtists,
     List<String>? followedArtists,
+    List<String>? syncedUnlockedBadges,
   }) =>
       AppPrefs(
         loaded: loaded ?? this.loaded,
@@ -53,6 +58,7 @@ class AppPrefs {
         tasteGenres: tasteGenres ?? this.tasteGenres,
         tasteArtists: tasteArtists ?? this.tasteArtists,
         followedArtists: followedArtists ?? this.followedArtists,
+        syncedUnlockedBadges: syncedUnlockedBadges ?? this.syncedUnlockedBadges,
       );
 }
 
@@ -83,6 +89,7 @@ class AppPrefsController extends Notifier<AppPrefs> {
       tasteGenres: p.getStringList('pref_taste_genres') ?? const [],
       tasteArtists: p.getStringList('pref_taste_artists') ?? const [],
       followedArtists: p.getStringList('pref_followed_artists') ?? const [],
+      syncedUnlockedBadges: p.getStringList('pref_synced_unlocked_badges') ?? const [],
     );
   }
 
@@ -168,7 +175,84 @@ class AppPrefsController extends Notifier<AppPrefs> {
     state = state.copyWith(followedArtists: next);
     final p = await SharedPreferences.getInstance();
     await p.setStringList('pref_followed_artists', next);
+    // Push updated followed artists to Supabase (`user_sync_state.prefs_json`)
+    final acc = ref.read(accountProvider);
+    final cid = acc.activeCadenzaId;
+    if (cid.startsWith('CD-')) {
+      final cloud = ref.read(cloudSyncProvider);
+      cloud.fetchSyncState(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey).then((existing) {
+        final mergedPrefs = Map<String, dynamic>.from(
+          existing?['prefs_json'] is Map ? (existing!['prefs_json'] as Map) : const <String, dynamic>{},
+        );
+        mergedPrefs['followedArtists'] = next;
+        cloud.upsertSyncState(
+          userid: cid,
+          prefsJson: mergedPrefs,
+          customUrl: acc.supabaseUrl,
+          customAnonKey: acc.supabaseAnonKey,
+        );
+      }).catchError((_) {});
+    }
     return nowFollowing;
+  }
+
+  /// Applies followed artists fetched from Supabase cloud sync so Mobile & Desktop stay in sync.
+  Future<void> applyCloudFollowedArtists(List<String> remote) async {
+    final clean = <String>[];
+    final seen = <String>{};
+    for (final a in remote) {
+      final t = a.trim();
+      if (t.isNotEmpty && seen.add(t.toLowerCase())) {
+        clean.add(t);
+      }
+    }
+    if (clean.length == state.followedArtists.length &&
+        clean.every((a) => state.followedArtists.any((b) => b.toLowerCase() == a.toLowerCase()))) {
+      return;
+    }
+    state = state.copyWith(followedArtists: clean);
+    final p = await SharedPreferences.getInstance();
+    await p.setStringList('pref_followed_artists', clean);
+  }
+
+  /// Monotonically merges unlocked badge IDs so any badge earned on Mobile or Desktop stays unlocked everywhere.
+  Future<void> mergeUnlockedBadges(Iterable<String> ids, {bool pushToCloud = true}) async {
+    final merged = <String>{...state.syncedUnlockedBadges};
+    final before = merged.length;
+    for (final id in ids) {
+      final t = id.trim();
+      if (t.isNotEmpty) merged.add(t);
+    }
+    if (merged.length == before) return;
+    final sorted = merged.toList()..sort();
+    state = state.copyWith(syncedUnlockedBadges: sorted);
+    final p = await SharedPreferences.getInstance();
+    await p.setStringList('pref_synced_unlocked_badges', sorted);
+    if (!pushToCloud) return;
+    final acc = ref.read(accountProvider);
+    final cid = acc.activeCadenzaId;
+    if (cid.startsWith('CD-')) {
+      final cloud = ref.read(cloudSyncProvider);
+      cloud.fetchSyncState(userid: cid, customUrl: acc.supabaseUrl, customAnonKey: acc.supabaseAnonKey).then((existing) {
+        final mergedPrefs = Map<String, dynamic>.from(
+          existing?['prefs_json'] is Map ? (existing!['prefs_json'] as Map) : const <String, dynamic>{},
+        );
+        final remoteSet = <String>{...sorted};
+        if (mergedPrefs['unlockedBadges'] is List) {
+          for (final e in mergedPrefs['unlockedBadges'] as List) {
+            final s = e.toString().trim();
+            if (s.isNotEmpty) remoteSet.add(s);
+          }
+        }
+        mergedPrefs['unlockedBadges'] = remoteSet.toList()..sort();
+        cloud.upsertSyncState(
+          userid: cid,
+          prefsJson: mergedPrefs,
+          customUrl: acc.supabaseUrl,
+          customAnonKey: acc.supabaseAnonKey,
+        );
+      }).catchError((_) {});
+    }
   }
 
   Future<void> saveTheme() async {

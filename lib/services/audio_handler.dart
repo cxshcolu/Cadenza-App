@@ -49,10 +49,16 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   double _speed = 1.0;
   double _pitch = 1.0;
 
-  // Transition / Smooth Fade
+  // Transition / Smooth Fade / Crossfade (0..12s)
   String _transitionMode = 'Smooth Fade'; // 'Gapless' | 'Smooth Fade'
   int _fadeSeconds = 3;
+  int crossfadeSecs = 0;
   Timer? _fadeTimer;
+
+  int get _effectiveFadeSecs {
+    if (crossfadeSecs > 0) return crossfadeSecs.clamp(0, 12);
+    return _transitionMode != 'Gapless' ? _fadeSeconds.clamp(0, 12) : 0;
+  }
 
   // Cached DSP settings re-applied automatically whenever Android creates/switches audio session
   bool _eqEnabled = false;
@@ -260,6 +266,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
       _saveLastState = p.getBool('pb_save_last') ?? true;
       _keepShuffleOn = p.getBool('pb_keep_shuffle') ?? false;
       _skipSilence = p.getBool('pb_skip_silence') ?? false;
+      crossfadeSecs = (p.getInt('pb_crossfade_secs') ?? 0).clamp(0, 12);
       autoResumeAfterInterruption = p.getBool('pb_auto_resume_focus') ?? true;
       if (_skipSilence) await setSkipSilence(true);
       if (!_saveLastState) return;
@@ -505,6 +512,7 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     _preloadNextTimer?.cancel();
     _disposeActiveStandby();
     _outroFadeTriggered = false;
+    _inOutroFade = false;
     _currentCodec = null;
     if (forceFreshStart) {
       _warmStreamCache.remove(song.id);
@@ -690,9 +698,13 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
           final effective = (resolved != null && resolved.url.isNotEmpty) ? resolved : lastResolved;
           if (effective == null || effective.url.isEmpty) {
             if (attempt < 2) continue;
+            _notifyRateLimitIfNeeded();
             return;
           }
           lastResolved = effective;
+          if (!effective.isLocalFile) {
+            MediaCacheService.instance.cacheStreamInBackground(song.id, effective);
+          }
           _currentCodec = _codecFromStream(
                 mime: effective.mimeType,
                 path: effective.isLocalFile ? effective.url : null,
@@ -727,11 +739,12 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
         if (gen != _loadGeneration) return;
         _reapplyAllAndroidFx();
 
-        if (_transitionMode != 'Gapless' && _fadeSeconds > 0) {
-          await _player.setVolume(0.05);
+        final fadeSecs = _effectiveFadeSecs;
+        if (fadeSecs > 0) {
+          await _player.setVolume(0.0);
           if (gen != _loadGeneration) return;
           unawaited(_player.play().catchError((_) {}));
-          _runFadeIn();
+          _runFadeIn(fadeSecs: fadeSecs);
         } else {
           await _player.setVolume(1.0);
           if (gen != _loadGeneration) return;
@@ -1051,41 +1064,63 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
   }
 
   bool _outroFadeTriggered = false;
+  bool _inOutroFade = false;
 
   void _checkAutoFadeOut(Duration pos) {
-    if (_transitionMode == 'Gapless' || _fadeSeconds <= 0) return;
-    if (!_player.playing || _repeat == RepeatKind.one) return;
-    if (_index < 0 || _index + 1 >= _songs.length) return;
-    final dur = _player.duration;
-    if (dur == null || dur.inSeconds < _fadeSeconds + 4) return;
-    final remMs = dur.inMilliseconds - pos.inMilliseconds;
-    final fadeMs = _fadeSeconds * 1000;
-    if (remMs > fadeMs) {
-      _outroFadeTriggered = false;
+    final fadeSecs = _effectiveFadeSecs;
+    if (fadeSecs <= 0) {
+      if (_inOutroFade) {
+        _inOutroFade = false;
+        unawaited(_player.setVolume(1.0).catchError((_) {}));
+      }
       return;
     }
-    if (remMs > 350) {
-      final vol = (remMs / fadeMs).clamp(0.08, 1.0);
-      _player.setVolume(vol);
+    if (!_player.playing || _repeat == RepeatKind.one) return;
+    final hasNext = _index >= 0 &&
+        (_index + 1 < _songs.length ||
+            _repeat == RepeatKind.all ||
+            (_shuffle && _songs.length > 1));
+    if (!hasNext) return;
+    final dur = _player.duration;
+    if (dur == null || dur.inSeconds < fadeSecs + 4) return;
+    final remMs = dur.inMilliseconds - pos.inMilliseconds;
+    final fadeMs = fadeSecs * 1000;
+    if (remMs > fadeMs) {
+      _outroFadeTriggered = false;
+      if (_inOutroFade) {
+        _inOutroFade = false;
+        unawaited(_player.setVolume(1.0).catchError((_) {}));
+      }
+      return;
+    }
+    if (remMs > 300) {
+      _inOutroFade = true;
+      final progress = (1.0 - (remMs / fadeMs)).clamp(0.0, 1.0);
+      // Equal-power cosine curve for silky musical fade-out
+      final vol = math.cos(progress * math.pi * 0.5).clamp(0.02, 1.0);
+      unawaited(_player.setVolume(vol).catchError((_) {}));
     } else if (!_outroFadeTriggered) {
       _outroFadeTriggered = true;
+      _inOutroFade = false;
       unawaited(skipToNext());
     }
   }
 
-  void _runFadeIn() {
+  void _runFadeIn({int? fadeSecs, double targetVolume = 1.0}) {
     _fadeTimer?.cancel();
     _outroFadeTriggered = false;
-    final fadeMs = (_fadeSeconds * 1000).clamp(600, 12000);
-    const stepMs = 50;
-    final steps = (fadeMs / stepMs).round().clamp(10, 240);
+    _inOutroFade = false;
+    final secs = (fadeSecs ?? _effectiveFadeSecs).clamp(1, 12);
+    final fadeMs = (secs * 1000).clamp(400, 12000);
+    const stepMs = 40;
+    final steps = (fadeMs / stepMs).round().clamp(10, 300);
     var step = 0;
     _fadeTimer = Timer.periodic(const Duration(milliseconds: stepMs), (t) {
       step++;
       final p = (step / steps).clamp(0.0, 1.0);
-      // Equal-power sine curve for silky musical fade-in
-      final vol = math.sin(p * math.pi * 0.5).clamp(0.05, 1.0);
-      _player.setVolume(vol);
+      // Equal-power sine curve (0.0 -> targetVolume) for silky musical fade-in
+      final vol = (targetVolume * math.sin(p * math.pi * 0.5)).clamp(0.0, targetVolume);
+      unawaited(_player.setVolume(vol).catchError((_) {}));
       if (step >= steps) t.cancel();
     });
   }
@@ -1310,6 +1345,17 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
 
   Future<void> stopAudioVisualizer() async {}
 
+  int _lastRateLimitToastMs = 0;
+
+  void _notifyRateLimitIfNeeded() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - _lastRateLimitToastMs < 45000) return;
+    _lastRateLimitToastMs = now;
+    onStatusToast?.call(
+      'Streaming limit reached. Toggle Airplane Mode on and off, or switch between Wi-Fi and mobile data, to refresh your connection.',
+    );
+  }
+
   /// Hydrates the last-played track/queue from Cadenza Connect on cold startup (without auto-playing)
   /// so both Mobile and Desktop start on the same synced last-played song.
   void hydrateLastPlayed(SongItem song, List<SongItem> queue, int index, int positionMs) {
@@ -1324,6 +1370,25 @@ class CadenzaAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandle
     mediaItem.add(_toMediaItem(list[safeIdx]));
     _stateController.add(null);
     unawaited(_persistSessionNow());
+    unawaited(_prewarmCachedRestoredTrack(list[safeIdx], _pendingRestorePos));
+  }
+
+  /// Pre-loads the restored song from local disk cache (paused) so pressing Play after app restart is instant.
+  Future<void> _prewarmCachedRestoredTrack(SongItem song, Duration? seekPos) async {
+    try {
+      if (_player.playing || _player.processingState != ProcessingState.idle) return;
+      final cachedPath = (song.localPath != null && song.localPath!.isNotEmpty && File(song.localPath!).existsSync())
+          ? song.localPath!
+          : await MediaCacheService.instance.existingCachedAudio(song.id);
+      if (cachedPath == null || cachedPath.isEmpty) return;
+      if (_player.playing || currentSong?.id != song.id) return;
+      await _player.setFilePath(cachedPath);
+      if (seekPos != null && seekPos > Duration.zero) {
+        await _player.seek(seekPos);
+      }
+      _pendingRestorePos = null;
+      _pendingRestoreSongId = null;
+    } catch (_) {}
   }
 
   /// Keeps Android's media notification & floating island / Magic Capsule alive while acting as a remote device.

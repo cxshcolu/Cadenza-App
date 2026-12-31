@@ -98,13 +98,14 @@ List<CadenzaBadge> evaluateCadenzaBadges({
   required bool usesLossless,
   int followedArtistsCount = 0,
   int downloadsCount = 0,
+  Set<String> syncedUnlockedIds = const {},
 }) {
   final topTrackPlays = stats.topTracks.isNotEmpty ? stats.topTracks.first.plays : 0;
   final topArtistPlays = stats.topArtists.isNotEmpty ? stats.topArtists.first.plays : 0;
   final bestStreak = math.max(stats.currentStreakDays, stats.longestStreakDays);
   final totalHours = stats.totalMinutes / 60.0;
 
-  return [
+  final raw = <CadenzaBadge>[
     // Community & Setup
     CadenzaBadge(
       id: 'early',
@@ -503,6 +504,26 @@ List<CadenzaBadge> evaluateCadenzaBadges({
       tier: BadgeTier.platinum,
     ),
   ];
+
+  if (syncedUnlockedIds.isEmpty) return raw;
+  return [
+    for (final b in raw)
+      if (!b.unlocked && syncedUnlockedIds.contains(b.id))
+        CadenzaBadge(
+          id: b.id,
+          title: b.title,
+          requirement: b.requirement,
+          progressText: 'Unlocked (Synced)',
+          icon: b.icon,
+          unlocked: true,
+          tint: b.tint,
+          progress: 1.0,
+          category: b.category,
+          tier: b.tier,
+        )
+      else
+        b,
+  ];
 }
 
 void showCadenzaBadgeDetail(BuildContext context, CadenzaBadge b) {
@@ -510,6 +531,7 @@ void showCadenzaBadgeDetail(BuildContext context, CadenzaBadge b) {
   final pct = (b.progress.clamp(0.0, 1.0) * 100).round();
   showModalBottomSheet<void>(
     context: context,
+      useRootNavigator: true,
     backgroundColor: Colors.transparent,
     builder: (ctx) => Padding(
       padding: const EdgeInsets.fromLTRB(14, 0, 14, 18),
@@ -647,6 +669,7 @@ void showCadenzaBadgesSheet(
   HapticFeedback.selectionClick();
   showModalBottomSheet<void>(
     context: context,
+      useRootNavigator: true,
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
     builder: (ctx) => _CadenzaBadgesSheet(badges: badges, accent: accent),
@@ -1170,7 +1193,16 @@ class _BadgeUnlockWatcherState extends ConsumerState<BadgeUnlockWatcher> {
       usesLossless: audioQuality.toLowerCase() == 'lossless',
       followedArtistsCount: appPrefs.followedArtists.length,
       downloadsCount: lib.downloads.length,
+      syncedUnlockedIds: appPrefs.syncedUnlockedBadges.toSet(),
     );
+    final unlockedIds = [for (final b in badges) if (b.unlocked) b.id];
+    if (unlockedIds.any((id) => !appPrefs.syncedUnlockedBadges.contains(id))) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(ref.read(appPrefsProvider.notifier).mergeUnlockedBadges(unlockedIds));
+        }
+      });
+    }
 
     _latestBadges = badges;
     if (appPrefs.loaded) {

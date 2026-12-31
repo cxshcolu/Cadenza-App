@@ -23,6 +23,7 @@ Future<void> showShareStatsSheet(
 }) {
   return showModalBottomSheet<void>(
     context: context,
+      useRootNavigator: true,
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
     builder: (_) => _ShareStatsSheet(

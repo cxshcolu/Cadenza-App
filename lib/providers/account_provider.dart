@@ -551,6 +551,21 @@ setTimeout(function(){ window.location.replace("cadenza://callback?done=1"); }, 
     await p.remove('acc_registered_id');
     await p.setBool('acc_dc_bound', false);
     await p.setBool('acc_g_bound', false);
+    for (final k in const [
+      'acc_dc_id',
+      'acc_dc_user',
+      'acc_dc_name',
+      'acc_dc_avatar',
+      'acc_dc_banner',
+      'acc_dc_banner_color',
+      'acc_g_id',
+      'acc_g_name',
+      'acc_g_email',
+      'acc_g_avatar',
+    ]) {
+      await p.remove(k);
+    }
+    unawaited(ref.read(discordRpcProvider.notifier).disconnect());
     state = state.copyWith(
       clearRegisteredId: true,
       clearDiscord: true,

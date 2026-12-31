@@ -14,6 +14,7 @@ import '../providers/toast_provider.dart';
 import '../services/innertube_service.dart';
 import '../services/library_db.dart';
 import '../services/local_music_service.dart';
+import '../services/playlist_share_service.dart';
 import '../theme/cadenza_theme.dart';
 import '../widgets/cadenza_daily_mix_cover.dart';
 import '../widgets/cadenza_mark.dart';
@@ -326,11 +327,32 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
 
               final eyebrow = widget.browseId.startsWith('daily-mix-')
                   ? 'DAILY MIX'
-                  : isOwnPlaylist
-                      ? 'PLAYLIST'
-                      : widget.browseId.startsWith('MPRE')
-                          ? 'ALBUM'
-                          : 'COLLECTION';
+                  : widget.browseId.startsWith('smart-')
+                      ? 'SMART PLAYLIST'
+                      : isOwnPlaylist
+                          ? 'PLAYLIST'
+                          : widget.browseId.startsWith('MPRE')
+                              ? 'ALBUM'
+                              : 'COLLECTION';
+
+              final List<SongItem> dedupedPlaylistSongs;
+              final int dupCount;
+              if (livePlaylist != null) {
+                final seenIds = <String>{};
+                final seenKeys = <String>{};
+                final kept = <SongItem>[];
+                for (final s in livePlaylist.songs) {
+                  final normKey = '${s.title.toLowerCase().trim()}|${s.artist.toLowerCase().trim()}';
+                  if (seenIds.add(s.id) && seenKeys.add(normKey)) {
+                    kept.add(s);
+                  }
+                }
+                dedupedPlaylistSongs = kept;
+                dupCount = livePlaylist.songs.length - kept.length;
+              } else {
+                dedupedPlaylistSongs = const [];
+                dupCount = 0;
+              }
 
               return CustomScrollView(
                 controller: _scrollCtrl,
@@ -675,6 +697,21 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                                       ),
                                       const SizedBox(width: 7),
                                       _ActionCircleGlassButton(
+                                        icon: Icons.ios_share_rounded,
+                                        accent: accent,
+                                        tooltip: 'Share playlist',
+                                        onTap: col.songs.isEmpty
+                                            ? null
+                                            : () => PlaylistShareService.showShareSheet(
+                                                  context,
+                                                  name: col.title,
+                                                  songs: col.songs,
+                                                  accent: accent,
+                                                  onToast: (m) => ref.read(toastProvider.notifier).show(m),
+                                                ),
+                                      ),
+                                      const SizedBox(width: 7),
+                                      _ActionCircleGlassButton(
                                         icon: Icons.more_horiz_rounded,
                                         accent: accent,
                                         tooltip: 'More options',
@@ -694,6 +731,60 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                                     ],
                                   ),
                                 ),
+
+                                if (livePlaylist != null && dupCount > 0) ...[
+                                  const SizedBox(height: 12),
+                                  SpringTap(
+                                    pressedScale: 0.94,
+                                    onTap: () async {
+                                      await ref.read(libraryDbProvider).upsertCloudPlaylistLocal(
+                                            id: livePlaylist.id,
+                                            name: livePlaylist.name,
+                                            description: livePlaylist.description,
+                                            cover: livePlaylist.coverPath,
+                                            isPinned: livePlaylist.isPinned,
+                                            songs: dedupedPlaylistSongs,
+                                          );
+                                      await libCtrl.updatePlaylistMeta(
+                                        livePlaylist.id,
+                                        name: livePlaylist.name,
+                                      );
+                                      ref.read(toastProvider.notifier).show(
+                                            'Cleaned $dupCount duplicate ${dupCount == 1 ? 'track' : 'tracks'}',
+                                          );
+                                    },
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFFF59E0B).withValues(alpha: 0.16),
+                                        borderRadius: BorderRadius.circular(999),
+                                        border: Border.all(
+                                          color: const Color(0xFFF59E0B).withValues(alpha: 0.55),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          const Icon(
+                                            Icons.cleaning_services_rounded,
+                                            size: 14.5,
+                                            color: Color(0xFFFBBF24),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            'Clean duplicates ($dupCount)',
+                                            style: const TextStyle(
+                                              fontFamily: _bodyFont,
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w800,
+                                              color: Color(0xFFFBBF24),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
 
                                 // Add songs panel for own playlists
                                 if (livePlaylist != null && _addingSongs) ...[
@@ -732,12 +823,6 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                     SliverToBoxAdapter(
                       child: Builder(
                         builder: (_) {
-                          final seenKeys = <String>{};
-                          final dupIds = <String>[];
-                          for (final s in col.songs) {
-                            final key = '${s.title.toLowerCase().trim()}|${s.artist.toLowerCase().trim()}';
-                            if (!seenKeys.add(key)) dupIds.add(s.id);
-                          }
                           final showSearchField = _searchExpanded || _filterCtrl.text.isNotEmpty;
 
                           return Padding(
@@ -902,55 +987,6 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
                                         ),
                                         const SizedBox(width: 7),
                                       ],
-                                      if (livePlaylist != null && dupIds.isNotEmpty)
-                                        SpringTap(
-                                          pressedScale: 0.93,
-                                          onTap: () async {
-                                            final kept = <String>{};
-                                            var removed = 0;
-                                            for (final s in List<SongItem>.from(livePlaylist.songs)) {
-                                              final k = '${s.title.toLowerCase().trim()}|${s.artist.toLowerCase().trim()}';
-                                              if (!kept.add(k)) {
-                                                await libCtrl.removeSongFromPlaylist(livePlaylist.id, s.id);
-                                                removed++;
-                                              }
-                                            }
-                                            ref.read(toastProvider.notifier).show(
-                                                  'Cleaned $removed duplicate ${removed == 1 ? 'track' : 'tracks'}',
-                                                );
-                                          },
-                                          child: Container(
-                                            padding: const EdgeInsets.symmetric(horizontal: 12),
-                                            alignment: Alignment.center,
-                                            decoration: BoxDecoration(
-                                              color: CadenzaColors.coral.withValues(alpha: 0.16),
-                                              borderRadius: BorderRadius.circular(999),
-                                              border: Border.all(
-                                                color: CadenzaColors.coral.withValues(alpha: 0.48),
-                                              ),
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                const Icon(
-                                                  Icons.cleaning_services_rounded,
-                                                  size: 12.5,
-                                                  color: CadenzaColors.coral,
-                                                ),
-                                                const SizedBox(width: 5),
-                                                Text(
-                                                  'Clean ${dupIds.length} dupes',
-                                                  style: const TextStyle(
-                                                    fontFamily: _bodyFont,
-                                                    fontSize: 11.5,
-                                                    fontWeight: FontWeight.w700,
-                                                    color: CadenzaColors.coral,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        ),
                                     ],
                                   ),
                                 ),
@@ -1597,6 +1633,7 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
   }) {
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       backgroundColor: Colors.transparent,
       builder: (ctx) => RepaintBoundary(
         child: Padding(
@@ -1745,6 +1782,7 @@ class _CollectionScreenState extends ConsumerState<CollectionScreen> {
 
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
       builder: (ctx) => StatefulBuilder(

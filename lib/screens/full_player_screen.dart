@@ -17,13 +17,17 @@ import '../providers/toast_provider.dart';
 import '../services/animated_cover_service.dart';
 import '../services/audio_handler.dart';
 import '../services/connect_service.dart';
+import '../services/jam_service.dart';
 import '../services/lyrics_service.dart';
 import '../theme/cadenza_theme.dart';
 import '../widgets/audio_lab_pages.dart';
 import '../widgets/cadenza_icon.dart';
 import '../widgets/cadenza_mark.dart';
 import '../widgets/cadenza_motion.dart';
+import '../widgets/cadenza_visuals.dart';
 import '../widgets/glass_surface.dart';
+import '../widgets/jam_sheet.dart';
+import '../widgets/sound_deck_sheet.dart';
 import '../widgets/synced_lyrics_view.dart';
 import '../widgets/warped_backdrop.dart';
 import '../widgets/wavy_seekbar.dart';
@@ -44,6 +48,10 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     with TickerProviderStateMixin {
   _PlayerView _view = _PlayerView.cover;
   bool _zenLyrics = false;
+  bool _showLyricsSyncBar = false;
+  bool _modalSheetOpen = false;
+  bool _heartBurstVisible = false;
+  Timer? _heartBurstTimer;
   String? _lastAccentThumb;
   final ValueNotifier<double> _pullOffset = ValueNotifier<double>(0.0);
   late final AnimationController _springBackCtrl;
@@ -132,8 +140,9 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
 
   void _switchView(_PlayerView next) {
     if (next == _view) return;
-    if (next != _PlayerView.lyrics && _zenLyrics) {
-      _zenLyrics = false;
+    if (next != _PlayerView.lyrics) {
+      if (_zenLyrics) _zenLyrics = false;
+      if (_showLyricsSyncBar) _showLyricsSyncBar = false;
     }
     final mq = MediaQuery.of(context);
     final screenW = mq.size.width;
@@ -198,6 +207,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
   @override
   void dispose() {
     _settleFallbackTimer?.cancel();
+    _heartBurstTimer?.cancel();
     _vinylSpinCtrl.dispose();
     _coverMorphCtrl.dispose();
     _springBackCtrl.dispose();
@@ -267,7 +277,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
             RepaintBoundary(
               child: WarpedBackdrop(
                 imageUrl: song.thumbnail,
-                playing: _routeSettled && isPlaying && animBackdrop && !dataSaver,
+                playing: _routeSettled && !_modalSheetOpen && _view == _PlayerView.cover && isPlaying && animBackdrop && !dataSaver,
                 fallbackAccent: accent,
               ),
             ),
@@ -464,6 +474,66 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                             if (_view == _PlayerView.lyrics) ...[
                               const SizedBox(width: 8),
                               Consumer(
+                                builder: (_, sRef, _) {
+                                  final pbOff = sRef.watch(
+                                    playbackPrefsProvider.select((p) => p.effectiveLyricsOffsetMs(song.id)),
+                                  );
+                                  final thOff = sRef.watch(
+                                    themeSettingsProvider.select((t) => t.lyricsOffsetMs),
+                                  );
+                                  final totalOff = pbOff + thOff;
+                                  final subMode = sRef.watch(
+                                    playbackPrefsProvider.select((p) => p.lyricsSubMode),
+                                  );
+                                  final active = _showLyricsSyncBar || totalOff != 0 || subMode != 'auto';
+                                  final pillText = totalOff != 0
+                                      ? '${totalOff > 0 ? '+' : ''}${totalOff}ms'
+                                      : 'Sync';
+                                  return SpringTap(
+                                    pressedScale: 0.90,
+                                    onTap: () {
+                                      HapticFeedback.selectionClick();
+                                      setState(() => _showLyricsSyncBar = !_showLyricsSyncBar);
+                                    },
+                                    child: AnimatedContainer(
+                                      duration: const Duration(milliseconds: 200),
+                                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                                      decoration: BoxDecoration(
+                                        color: active
+                                            ? accent.withValues(alpha: 0.22)
+                                            : Colors.white.withValues(alpha: 0.10),
+                                        borderRadius: BorderRadius.circular(10),
+                                        border: Border.all(
+                                          color: active
+                                              ? accent.withValues(alpha: 0.55)
+                                              : Colors.white.withValues(alpha: 0.14),
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.tune_rounded,
+                                            size: 13,
+                                            color: active ? accent : Colors.white,
+                                          ),
+                                          const SizedBox(width: 4),
+                                          Text(
+                                            pillText,
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w700,
+                                              color: active ? accent : Colors.white,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                              const SizedBox(width: 6),
+                              Consumer(
                                 builder: (_, fRef, _) {
                                   final font = fRef.watch(themeSettingsProvider.select((t) => t.lyricsFont));
                                   final label = switch (font) {
@@ -506,7 +576,10 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                                 pressedScale: 0.90,
                                 onTap: () {
                                   HapticFeedback.selectionClick();
-                                  setState(() => _zenLyrics = true);
+                                  setState(() {
+                                    _zenLyrics = true;
+                                    _showLyricsSyncBar = false;
+                                  });
                                 },
                                 child: Container(
                                   padding: const EdgeInsets.all(7),
@@ -521,6 +594,175 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                             ],
                           ],
                         ),
+                      ),
+                    if (_view == _PlayerView.lyrics && !_zenLyrics)
+                      AnimatedSize(
+                        duration: const Duration(milliseconds: 220),
+                        curve: Curves.easeOutCubic,
+                        child: _showLyricsSyncBar
+                            ? Padding(
+                                padding: const EdgeInsets.fromLTRB(24, 0, 24, 10),
+                                child: Consumer(
+                                  builder: (_, sRef, _) {
+                                    final pbCtrl = sRef.read(playbackPrefsProvider.notifier);
+                                    final tCtrl = sRef.read(themeSettingsProvider.notifier);
+                                    final pbOff = sRef.watch(
+                                      playbackPrefsProvider.select((p) => p.effectiveLyricsOffsetMs(song.id)),
+                                    );
+                                    final thOff = sRef.watch(
+                                      themeSettingsProvider.select((t) => t.lyricsOffsetMs),
+                                    );
+                                    final totalOff = (pbOff + thOff).clamp(-5000, 5000);
+                                    final subMode = sRef.watch(
+                                      playbackPrefsProvider.select((p) => p.lyricsSubMode),
+                                    );
+                                    final offsetText = totalOff >= 0 ? '+${totalOff}ms' : '${totalOff}ms';
+                                    final (subLabel, subIcon) = switch (subMode) {
+                                      'translation' => ('Translate', Icons.translate_rounded),
+                                      'romanize' => ('Romanize', Icons.abc_rounded),
+                                      'off' => ('Off', Icons.subtitles_off_outlined),
+                                      _ => ('Auto', Icons.subtitles_outlined),
+                                    };
+                                    final nextSubMode = switch (subMode) {
+                                      'auto' => 'translation',
+                                      'translation' => 'off',
+                                      _ => 'auto',
+                                    };
+                                    return Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                                      decoration: BoxDecoration(
+                                        color: Colors.white.withValues(alpha: 0.09),
+                                        borderRadius: BorderRadius.circular(14),
+                                        border: Border.all(color: Colors.white.withValues(alpha: 0.14)),
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          SpringTap(
+                                            pressedScale: 0.90,
+                                            onTap: () {
+                                              HapticFeedback.selectionClick();
+                                              if (thOff != 0) tCtrl.setLyricsOffsetMs(0);
+                                              pbCtrl.setLyricsOffsetMs(totalOff - 250, songId: song.id);
+                                            },
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                              decoration: BoxDecoration(
+                                                color: Colors.white.withValues(alpha: 0.08),
+                                                borderRadius: BorderRadius.circular(9),
+                                              ),
+                                              child: const Text(
+                                                '-250ms',
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: Colors.white,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          SpringTap(
+                                            pressedScale: 0.92,
+                                            onTap: () {
+                                              HapticFeedback.selectionClick();
+                                              if (thOff != 0) tCtrl.setLyricsOffsetMs(0);
+                                              pbCtrl.setLyricsOffsetMs(0, songId: song.id);
+                                            },
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+                                              decoration: BoxDecoration(
+                                                color: totalOff != 0
+                                                    ? accent.withValues(alpha: 0.24)
+                                                    : Colors.white.withValues(alpha: 0.06),
+                                                borderRadius: BorderRadius.circular(9),
+                                                border: Border.all(
+                                                  color: totalOff != 0
+                                                      ? accent.withValues(alpha: 0.55)
+                                                      : Colors.white.withValues(alpha: 0.10),
+                                                ),
+                                              ),
+                                              child: Text(
+                                                offsetText,
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w800,
+                                                  color: totalOff != 0 ? accent : Colors.white.withValues(alpha: 0.85),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          SpringTap(
+                                            pressedScale: 0.90,
+                                            onTap: () {
+                                              HapticFeedback.selectionClick();
+                                              if (thOff != 0) tCtrl.setLyricsOffsetMs(0);
+                                              pbCtrl.setLyricsOffsetMs(totalOff + 250, songId: song.id);
+                                            },
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                                              decoration: BoxDecoration(
+                                                color: Colors.white.withValues(alpha: 0.08),
+                                                borderRadius: BorderRadius.circular(9),
+                                              ),
+                                              child: const Text(
+                                                '+250ms',
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: Colors.white,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                          const Spacer(),
+                                          SpringTap(
+                                            pressedScale: 0.92,
+                                            onTap: () {
+                                              HapticFeedback.selectionClick();
+                                              pbCtrl.setLyricsSubMode(nextSubMode);
+                                            },
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                                              decoration: BoxDecoration(
+                                                color: subMode != 'off'
+                                                    ? accent.withValues(alpha: 0.20)
+                                                    : Colors.white.withValues(alpha: 0.07),
+                                                borderRadius: BorderRadius.circular(9),
+                                                border: Border.all(
+                                                  color: subMode != 'off'
+                                                      ? accent.withValues(alpha: 0.50)
+                                                      : Colors.white.withValues(alpha: 0.12),
+                                                ),
+                                              ),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(
+                                                    subIcon,
+                                                    size: 13,
+                                                    color: subMode != 'off' ? accent : Colors.white.withValues(alpha: 0.72),
+                                                  ),
+                                                  const SizedBox(width: 5),
+                                                  Text(
+                                                    subLabel,
+                                                    style: TextStyle(
+                                                      fontSize: 11,
+                                                      fontWeight: FontWeight.w700,
+                                                      color: subMode != 'off' ? accent : Colors.white.withValues(alpha: 0.78),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                  },
+                                ),
+                              )
+                            : const SizedBox.shrink(),
                       ),
                     if (_zenLyrics)
                       Padding(
@@ -558,16 +800,25 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                         ),
                       ),
 
-                    // Main center stage: Cover / Lyrics / Queue
+                    // Main center stage: Cover / Lyrics / Queue (isolated RepaintBoundary for locked 60/120fps)
                     Expanded(
                       child: AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 240),
+                        duration: const Duration(milliseconds: 220),
                         switchInCurve: Curves.easeOutCubic,
                         switchOutCurve: Curves.easeInCubic,
                         child: switch (_view) {
-                          _PlayerView.cover => _buildCoverStage(song, liked, downloaded, downloading, accent, libCtrl),
-                          _PlayerView.lyrics => _buildLyricsStage(song, accent, ctrl),
-                          _PlayerView.queue => _buildQueueStage(ctrl, accent),
+                          _PlayerView.cover => RepaintBoundary(
+                              key: const ValueKey('stage-cover'),
+                              child: _buildCoverStage(song, liked, downloaded, downloading, accent, libCtrl),
+                            ),
+                          _PlayerView.lyrics => RepaintBoundary(
+                              key: const ValueKey('stage-lyrics'),
+                              child: _buildLyricsStage(song, accent, ctrl),
+                            ),
+                          _PlayerView.queue => RepaintBoundary(
+                              key: const ValueKey('stage-queue'),
+                              child: _buildQueueStage(ctrl, accent),
+                            ),
                         },
                       ),
                     ),
@@ -912,6 +1163,17 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     return GestureDetector(
       key: const ValueKey('cover'),
       behavior: HitTestBehavior.translucent,
+      onDoubleTap: () {
+        HapticFeedback.mediumImpact();
+        if (!liked) {
+          libCtrl.toggleLike(song);
+        }
+        _heartBurstTimer?.cancel();
+        setState(() => _heartBurstVisible = true);
+        _heartBurstTimer = Timer(const Duration(milliseconds: 680), () {
+          if (mounted) setState(() => _heartBurstVisible = false);
+        });
+      },
       onHorizontalDragEnd: (d) {
         final v = d.primaryVelocity ?? 0;
         if (v < -340) {
@@ -1105,23 +1367,50 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                               ),
                             ],
                           ),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(22),
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                _coverImage(song.thumbnail, accent),
-                                if (_routeSettled &&
-                                    ref.watch(themeSettingsProvider.select((t) => t.animatedCovers)) &&
-                                    !ref.watch(playbackPrefsProvider.select((p) => p.dataSaver)))
-                                  AnimatedCoverOverlay(
-                                    key: ValueKey('sq-anim-${song.id}'),
-                                    song: song,
-                                    enabled: true,
-                                    playing: isPlaying,
-                                    preferTall: false,
+                          child: CoverAmbientShadow(
+                            tint: accent,
+                            playing: isPlaying,
+                            borderRadius: 22,
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(22),
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  _coverImage(song.thumbnail, accent),
+                                  if (_routeSettled &&
+                                      ref.watch(themeSettingsProvider.select((t) => t.animatedCovers)) &&
+                                      !ref.watch(playbackPrefsProvider.select((p) => p.dataSaver)))
+                                    AnimatedCoverOverlay(
+                                      key: ValueKey('sq-anim-${song.id}'),
+                                      song: song,
+                                      enabled: true,
+                                      playing: isPlaying,
+                                      preferTall: false,
+                                    ),
+                                  IgnorePointer(
+                                    child: Center(
+                                      child: AnimatedScale(
+                                        scale: _heartBurstVisible ? 1.12 : 0.4,
+                                        duration: const Duration(milliseconds: 260),
+                                        curve: Curves.easeOutBack,
+                                        child: AnimatedOpacity(
+                                          opacity: _heartBurstVisible ? 1.0 : 0.0,
+                                          duration: const Duration(milliseconds: 220),
+                                          child: Container(
+                                            padding: const EdgeInsets.all(20),
+                                            decoration: BoxDecoration(
+                                              shape: BoxShape.circle,
+                                              color: Colors.black.withValues(alpha: 0.45),
+                                              border: Border.all(color: Colors.white.withValues(alpha: 0.25)),
+                                            ),
+                                            child: Icon(Icons.favorite_rounded, size: 46, color: accent),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
                                   ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -1145,7 +1434,13 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
               final pos = cRef.watch(playerProvider.select((p) => p.position));
               final playing = cRef.watch(playerProvider.select((p) => p.playing));
               final speed = cRef.watch(audioLabProvider.select((a) => a.playbackSpeed));
-              final offsetMs = cRef.watch(themeSettingsProvider.select((t) => t.lyricsOffsetMs));
+              final pbOffsetMs = cRef.watch(
+                playbackPrefsProvider.select((p) => p.effectiveLyricsOffsetMs(song.id)),
+              );
+              final themeOffsetMs = cRef.watch(
+                themeSettingsProvider.select((t) => t.lyricsOffsetMs),
+              );
+              final int offsetMs = pbOffsetMs + themeOffsetMs;
               final highBloom = cRef.watch(themeSettingsProvider.select((t) => t.highBloom));
               return RepaintBoundary(
                 child: SpringTap(
@@ -1246,7 +1541,101 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                               );
                             },
                           ),
+                          Consumer(
+                            builder: (_, jRef, _) {
+                              final jam = jRef.watch(jamProvider);
+                              if (!jam.isActive) return const SizedBox.shrink();
+                              return Padding(
+                                padding: const EdgeInsets.only(left: 6),
+                                child: SpringTap(
+                                  pressedScale: 0.90,
+                                  onTap: () => showJamSheet(context, ref),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                                    decoration: BoxDecoration(
+                                      color: CadenzaColors.emerald.withValues(alpha: 0.18),
+                                      borderRadius: BorderRadius.circular(6),
+                                      border: Border.all(
+                                        color: CadenzaColors.emerald.withValues(alpha: 0.48),
+                                        width: 1,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const Icon(Icons.circle, size: 6, color: CadenzaColors.emerald),
+                                        const SizedBox(width: 4),
+                                        Text(
+                                          'JAM · ${jam.listenerCount}',
+                                          style: const TextStyle(
+                                            fontSize: 9.5,
+                                            fontWeight: FontWeight.w800,
+                                            letterSpacing: 0.5,
+                                            color: CadenzaColors.emerald,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
                         ],
+                      ),
+                      // Up Next translucent peek pill (tapping slides open Queue)
+                      Consumer(
+                        builder: (_, qRef, _) {
+                          final next = qRef.watch(
+                            playerProvider.select((p) => (p.index + 1 < p.queue.length) ? p.queue[p.index + 1] : null),
+                          );
+                          if (next == null) return const SizedBox.shrink();
+                          return Padding(
+                            padding: const EdgeInsets.only(top: 8),
+                            child: SpringTap(
+                              pressedScale: 0.98,
+                              onTap: () => _switchView(_PlayerView.queue),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withValues(alpha: 0.06),
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      'UP NEXT',
+                                      style: TextStyle(
+                                        fontSize: 9.0,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: 0.7,
+                                        color: accent,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Flexible(
+                                      child: Text(
+                                        next.title,
+                                        maxLines: 1,
+                                        softWrap: false,
+                                        overflow: TextOverflow.fade,
+                                        style: TextStyle(
+                                          fontSize: 11.0,
+                                          fontWeight: FontWeight.w600,
+                                          color: Colors.white.withValues(alpha: 0.80),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 3),
+                                    Icon(Icons.chevron_right_rounded, size: 13, color: Colors.white.withValues(alpha: 0.45)),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
                       ),
                     ],
                   ),
@@ -1282,6 +1671,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
 
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       backgroundColor: Colors.transparent,
       builder: (ctx) => Consumer(
         builder: (_, sRef, _) {
@@ -1347,7 +1737,36 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                         ),
                       ],
                     ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 12),
+                    // Mini Audiophile Signal Path card
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.05),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.graphic_eq_rounded, size: 15, color: isLossless ? accent : Colors.white70),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Signal: $upper → ${lab.eightDEnabled ? '8D Spatial' : (lab.playbackSpeed != 1.0 ? '${lab.playbackSpeed.toStringAsFixed(2)}x' : 'Direct DSP')} → Device Output',
+                              maxLines: 1,
+                              softWrap: false,
+                              overflow: TextOverflow.fade,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: Colors.white.withValues(alpha: 0.80),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 14),
                     Text(
                       'STREAM QUALITY',
                       style: TextStyle(
@@ -1524,6 +1943,18 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     final shuffle = ref.watch(playerProvider.select((p) => p.shuffle));
     final repeat = ref.watch(playerProvider.select((p) => p.repeat));
     final upNext = index + 1 < queue.length ? queue.sublist(index + 1) : const <SongItem>[];
+    final upNextSecs = upNext.fold<int>(0, (sum, s) => sum + (s.durationSecs ?? 0));
+    final upNextMeta = upNext.isEmpty
+        ? ''
+        : () {
+            final mins = upNextSecs ~/ 60;
+            final hrs = mins ~/ 60;
+            final remM = mins % 60;
+            final durStr = upNextSecs <= 0
+                ? ''
+                : (hrs > 0 ? ' · ${hrs}h ${remM}m' : ' · ${mins}m');
+            return '${upNext.length} ${upNext.length == 1 ? 'track' : 'tracks'}$durStr';
+          }();
     return ReorderableListView.builder(
       key: const ValueKey('queue'),
       cacheExtent: 600,
@@ -1611,14 +2042,28 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
           ],
           Row(
             children: [
-              const Text(
-                'UP NEXT',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 1.0,
-                  color: CadenzaColors.textSecondary,
-                ),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'UP NEXT',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1.0,
+                      color: CadenzaColors.textSecondary,
+                    ),
+                  ),
+                  if (upNextMeta.isNotEmpty)
+                    Text(
+                      upNextMeta,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: accent.withValues(alpha: 0.90),
+                      ),
+                    ),
+                ],
               ),
               const Spacer(),
               if (queue.isNotEmpty) ...[
@@ -1809,6 +2254,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
   void _openLyricsEngineSheet(BuildContext context, SongItem song, Color accent) {
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
       builder: (_) => Consumer(
@@ -1821,9 +2267,10 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
           final activeLyrics = cRef.watch(songLyricsProvider(song));
           final scanAsync = cRef.watch(songLyricsScanProvider(song));
           final autoOn = overrideSrc == null && pbPrefs.lyricsSource == 'Auto';
-          final secStr = theme.lyricsOffsetMs == 0
+          final totalOffsetMs = (pbPrefs.effectiveLyricsOffsetMs(song.id) + theme.lyricsOffsetMs).clamp(-5000, 5000);
+          final secStr = totalOffsetMs == 0
               ? '0.0s'
-              : '${theme.lyricsOffsetMs > 0 ? '+' : ''}${(theme.lyricsOffsetMs / 1000.0).toStringAsFixed(1)}s';
+              : '${totalOffsetMs > 0 ? '+' : ''}${(totalOffsetMs / 1000.0).toStringAsFixed(2)}s';
           final currentProviderLabel = activeLyrics.when(
             loading: () => 'Looking...',
             error: (_, _) => 'None found',
@@ -1898,11 +2345,14 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                         ),
                         SpringTap(
                           pressedScale: 0.92,
-                          onTap: () => tCtrl.setLyricsOffsetMs(0),
+                          onTap: () {
+                            if (theme.lyricsOffsetMs != 0) tCtrl.setLyricsOffsetMs(0);
+                            pbCtrl.setLyricsOffsetMs(0, songId: song.id);
+                          },
                           child: Container(
                             padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
                             decoration: BoxDecoration(
-                              color: theme.lyricsOffsetMs != 0
+                              color: totalOffsetMs != 0
                                   ? accent
                                   : Colors.white.withValues(alpha: 0.10),
                               borderRadius: BorderRadius.circular(7),
@@ -1912,7 +2362,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                               style: TextStyle(
                                 fontSize: 11.5,
                                 fontWeight: FontWeight.w800,
-                                color: theme.lyricsOffsetMs != 0 ? Colors.black : Colors.white,
+                                color: totalOffsetMs != 0 ? Colors.black : Colors.white,
                               ),
                             ),
                           ),
@@ -1928,7 +2378,10 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                               padding: const EdgeInsets.symmetric(horizontal: 3),
                               child: SpringTap(
                                 pressedScale: 0.93,
-                                onTap: () => tCtrl.setLyricsOffsetMs(theme.lyricsOffsetMs + delta),
+                                onTap: () {
+                                  if (theme.lyricsOffsetMs != 0) tCtrl.setLyricsOffsetMs(0);
+                                  pbCtrl.setLyricsOffsetMs(totalOffsetMs + delta, songId: song.id);
+                                },
                                 child: Container(
                                   height: 34,
                                   alignment: Alignment.center,
@@ -2179,20 +2632,10 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
   }
 
   void _openAudioLabModal(BuildContext context) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (ctx) => Scaffold(
-          backgroundColor: CadenzaColors.bg,
-          body: Stack(
-            fit: StackFit.expand,
-            children: [
-              const WorkspaceBackdrop(),
-              AudioLabSection(onBackToSettings: () => Navigator.of(ctx).pop()),
-            ],
-          ),
-        ),
-      ),
-    );
+    if (mounted) setState(() => _modalSheetOpen = true);
+    showSoundDeckSheet(context).whenComplete(() {
+      if (mounted) setState(() => _modalSheetOpen = false);
+    });
   }
 
   void _openSongMenuSheet(
@@ -2206,31 +2649,49 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     GlassMorphAnchor? morphAnchor,
   }) {
     final sleep = ref.read(playerProvider);
-    final theme = ref.read(themeSettingsProvider);
-    final useGlass = theme.liquidGlass && theme.performanceMode != 'performance';
     final sleepLabel = sleep.sleepAfterTrack
         ? 'End of track'
         : (sleep.sleepUntil != null
             ? '${sleep.sleepUntil!.difference(DateTime.now()).inMinutes.clamp(1, 180)}m left'
             : 'Off');
 
-    GlassModalSheet.show<void>(
+    if (mounted) setState(() => _modalSheetOpen = true);
+    showModalBottomSheet<void>(
       context: context,
-      morphFrom: morphAnchor,
-      detents: const {GlassSheetDetent.fitted},
-      surfaceStyle: useGlass ? GlassSurfaceStyle.glass : GlassSurfaceStyle.solid,
-      quality: GlassQuality.standard,
-      topBorderRadius: 28,
-      bottomBorderRadius: 28,
-      horizontalMargin: 12,
-      bottomMargin: 12,
-      showDragIndicator: true,
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-      builder: (_) => Material(
-        type: MaterialType.transparency,
-        child: Column(
+      useRootNavigator: true,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: Colors.black.withValues(alpha: 0.58),
+      builder: (_) => SafeArea(
+        top: false,
+        child: Container(
+          margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+          decoration: BoxDecoration(
+            color: const Color(0xF5121622),
+            borderRadius: BorderRadius.circular(28),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.13)),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.55),
+                blurRadius: 28,
+                offset: const Offset(0, -4),
+              ),
+            ],
+          ),
+          child: SingleChildScrollView(
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              Container(
+                width: 36,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 12),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.20),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+              ),
               Row(
                 children: [
                   Expanded(
@@ -2377,7 +2838,11 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
             ],
           ),
         ),
-    );
+      ),
+    ),
+    ).whenComplete(() {
+      if (mounted) setState(() => _modalSheetOpen = false);
+    });
   }
 
   void _openConnectDevicesSheet(BuildContext context, Color accent, {GlassMorphAnchor? morphAnchor}) {
@@ -2579,144 +3044,186 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
                     ),
                   ),
                 const SizedBox(height: 12),
-                // Jam Session (Listen Together)
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: connect.inJam
-                        ? accent.withValues(alpha: 0.14)
-                        : Colors.white.withValues(alpha: 0.05),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(
-                      color: connect.inJam
-                          ? accent.withValues(alpha: 0.55)
-                          : Colors.white.withValues(alpha: 0.10),
-                    ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
+                // Listen Together (Jam Mode) — wired to real jamProvider + JamSheet
+                Builder(
+                  builder: (_) {
+                    final jam = cRef.watch(jamProvider);
+                    return Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: jam.isActive
+                            ? accent.withValues(alpha: 0.14)
+                            : Colors.white.withValues(alpha: 0.05),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                          color: jam.isActive
+                              ? accent.withValues(alpha: 0.55)
+                              : Colors.white.withValues(alpha: 0.10),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Icon(Icons.group_rounded, size: 17, color: connect.inJam ? accent : Colors.white70),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              connect.inJam
-                                  ? 'Jam Session · ${connect.jamCode}'
-                                  : 'Jam Session (Listen Together)',
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w700,
-                                color: connect.inJam ? accent : Colors.white,
+                          Row(
+                            children: [
+                              Icon(Icons.group_rounded, size: 17, color: jam.isActive ? accent : Colors.white70),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  jam.isActive
+                                      ? (jam.isHost
+                                          ? 'Hosting Jam · ${jam.listenerCount} listening'
+                                          : 'Joined Jam · ${jam.listenerCount} listening')
+                                      : 'Listen Together (Jam)',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  overflow: TextOverflow.fade,
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: jam.isActive ? accent : Colors.white,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: accent.withValues(alpha: 0.18),
+                                  borderRadius: BorderRadius.circular(5),
+                                  border: Border.all(color: accent.withValues(alpha: 0.45)),
+                                ),
+                                child: Text(
+                                  'BETA',
+                                  style: TextStyle(
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w800,
+                                    letterSpacing: 0.6,
+                                    color: accent,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            'Beta: may have slight sync delay on pause or seek.',
+                            style: TextStyle(fontSize: 11, color: Colors.white.withValues(alpha: 0.50)),
+                          ),
+                          const SizedBox(height: 8),
+                          if (jam.isActive) ...[
+                            GestureDetector(
+                              onTap: () {
+                                final code = jam.roomCode ?? '';
+                                Clipboard.setData(ClipboardData(text: code));
+                                ref.read(toastProvider.notifier).show('Copied Jam code $code');
+                              },
+                              child: Container(
+                                width: double.infinity,
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                margin: const EdgeInsets.only(bottom: 8),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withValues(alpha: 0.28),
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: Colors.white.withValues(alpha: 0.12)),
+                                ),
+                                child: Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Text(
+                                      jam.roomCode ?? '',
+                                      style: TextStyle(
+                                        fontFamily: 'Outfit',
+                                        fontSize: 22,
+                                        fontWeight: FontWeight.w900,
+                                        letterSpacing: 4.0,
+                                        color: accent,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Icon(Icons.copy_rounded, size: 16, color: Colors.white.withValues(alpha: 0.72)),
+                                  ],
+                                ),
                               ),
                             ),
-                          ),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: OutlinedButton(
+                                    onPressed: () {
+                                      final code = jam.roomCode ?? '';
+                                      Clipboard.setData(ClipboardData(text: code));
+                                      ref.read(toastProvider.notifier).show('Copied Jam code $code');
+                                    },
+                                    style: OutlinedButton.styleFrom(
+                                      foregroundColor: Colors.white,
+                                      side: BorderSide(color: Colors.white.withValues(alpha: 0.18)),
+                                      padding: const EdgeInsets.symmetric(vertical: 8),
+                                    ),
+                                    child: const Text('Copy Code', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                OutlinedButton(
+                                  onPressed: () {
+                                    cRef.read(jamProvider.notifier).leaveJam();
+                                    ref.read(toastProvider.notifier).show(jam.isHost ? 'Ended Jam' : 'Left Jam');
+                                  },
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: CadenzaColors.coral,
+                                    side: BorderSide(color: CadenzaColors.coral.withValues(alpha: 0.45)),
+                                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                                  ),
+                                  child: Text(jam.isHost ? 'End' : 'Leave', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                                ),
+                              ],
+                            ),
+                          ]
+                          else
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: FilledButton(
+                                    style: FilledButton.styleFrom(
+                                      backgroundColor: accent,
+                                      foregroundColor: Colors.black,
+                                      padding: const EdgeInsets.symmetric(vertical: 8),
+                                    ),
+                                    onPressed: () async {
+                                      final code = await cRef.read(jamProvider.notifier).hostJam();
+                                      if (code != null) {
+                                        await Clipboard.setData(ClipboardData(text: code));
+                                        ref.read(toastProvider.notifier).show('Hosting Jam · $code (copied)');
+                                      }
+                                    },
+                                    child: const Text('Host Jam', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: OutlinedButton(
+                                    onPressed: () {
+                                      Navigator.of(ctx).pop();
+                                      Future<void>.delayed(const Duration(milliseconds: 120), () {
+                                        if (mounted) {
+                                          showJamSheet(context, ref);
+                                        }
+                                      });
+                                    },
+                                    style: OutlinedButton.styleFrom(
+                                      foregroundColor: Colors.white,
+                                      side: BorderSide(color: Colors.white.withValues(alpha: 0.18)),
+                                      padding: const EdgeInsets.symmetric(vertical: 8),
+                                    ),
+                                    child: const Text('Join Jam', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                                  ),
+                                ),
+                              ],
+                            ),
                         ],
                       ),
-                      const SizedBox(height: 8),
-                      if (connect.inJam)
-                        Row(
-                          children: [
-                            Expanded(
-                              child: OutlinedButton(
-                                onPressed: () {
-                                  final code = connect.jamCode ?? '';
-                                  Clipboard.setData(ClipboardData(text: 'https://cxshcolu.me/cadenza?jam=$code'));
-                                  ref.read(toastProvider.notifier).show('Copied Jam invite link ($code)');
-                                },
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.white,
-                                  side: BorderSide(color: Colors.white.withValues(alpha: 0.18)),
-                                  padding: const EdgeInsets.symmetric(vertical: 8),
-                                ),
-                                child: const Text('Copy Invite', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            OutlinedButton(
-                              onPressed: () {
-                                cRef.read(connectProvider.notifier).leaveJamSession();
-                                ref.read(toastProvider.notifier).show('Left Jam Session');
-                              },
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: CadenzaColors.coral,
-                                side: BorderSide(color: CadenzaColors.coral.withValues(alpha: 0.45)),
-                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                              ),
-                              child: const Text('Leave', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
-                            ),
-                          ],
-                        )
-                      else
-                        Row(
-                          children: [
-                            Expanded(
-                              child: FilledButton(
-                                style: FilledButton.styleFrom(
-                                  backgroundColor: accent,
-                                  foregroundColor: Colors.black,
-                                  padding: const EdgeInsets.symmetric(vertical: 8),
-                                ),
-                                onPressed: () {
-                                  final code = cRef.read(connectProvider.notifier).startJamSession();
-                                  Clipboard.setData(ClipboardData(text: 'https://cxshcolu.me/cadenza?jam=$code'));
-                                  ref.read(toastProvider.notifier).show('Jam started · Invite link copied ($code)');
-                                },
-                                child: const Text('Start Jam', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: OutlinedButton(
-                                onPressed: () async {
-                                  final codeCtrl = TextEditingController();
-                                  final joined = await showDialog<String>(
-                                    context: ctx,
-                                    builder: (dCtx) => AlertDialog(
-                                      backgroundColor: const Color(0xFF141824),
-                                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-                                      title: const Text('Join Jam Session', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
-                                      content: TextField(
-                                        controller: codeCtrl,
-                                        autofocus: true,
-                                        textCapitalization: TextCapitalization.characters,
-                                        style: const TextStyle(color: Colors.white),
-                                        decoration: InputDecoration(
-                                          hintText: 'JAM-XXXXXX',
-                                          filled: true,
-                                          fillColor: Colors.white.withValues(alpha: 0.07),
-                                          border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-                                        ),
-                                      ),
-                                      actions: [
-                                        TextButton(onPressed: () => Navigator.of(dCtx).pop(), child: const Text('Cancel')),
-                                        FilledButton(
-                                          style: FilledButton.styleFrom(backgroundColor: accent, foregroundColor: Colors.black),
-                                          onPressed: () => Navigator.of(dCtx).pop(codeCtrl.text.trim()),
-                                          child: const Text('Join', style: TextStyle(fontWeight: FontWeight.w800)),
-                                        ),
-                                      ],
-                                    ),
-                                  );
-                                  codeCtrl.dispose();
-                                  if (joined != null && joined.isNotEmpty) {
-                                    cRef.read(connectProvider.notifier).joinJamSession(joined);
-                                    ref.read(toastProvider.notifier).show('Joined Jam $joined');
-                                  }
-                                },
-                                style: OutlinedButton.styleFrom(
-                                  foregroundColor: Colors.white,
-                                  side: BorderSide(color: Colors.white.withValues(alpha: 0.18)),
-                                  padding: const EdgeInsets.symmetric(vertical: 8),
-                                ),
-                                child: const Text('Join Code', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
-                              ),
-                            ),
-                          ],
-                        ),
-                    ],
-                  ),
+                    );
+                  },
                 ),
               ],
             );
@@ -2805,6 +3312,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     final quality = ref.read(audioLabProvider).audioQuality;
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       backgroundColor: Colors.transparent,
       builder: (_) => Padding(
         padding: const EdgeInsets.all(14),
@@ -2857,6 +3365,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
     final playlists = ref.read(libraryProvider).playlists;
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       backgroundColor: Colors.transparent,
       builder: (_) => Padding(
         padding: const EdgeInsets.all(14),
@@ -2894,6 +3403,7 @@ class _FullPlayerScreenState extends ConsumerState<FullPlayerScreen>
   void _openSpeedSheet(BuildContext context, double current, PlayerController ctrl, Color accent) {
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       backgroundColor: Colors.transparent,
       builder: (_) => Padding(
         padding: const EdgeInsets.all(14),

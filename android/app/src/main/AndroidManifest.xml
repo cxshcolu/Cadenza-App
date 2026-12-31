@@ -81,6 +81,21 @@
         </receiver>
 
         <receiver
+            android:name=".CadenzaWidgetProvider"
+            android:label="Cadenza Player (4×1)"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.cxshcolu.cadenza_mobile.CADENZA_WIDGET_PREV" />
+                <action android:name="com.cxshcolu.cadenza_mobile.CADENZA_WIDGET_PLAY_PAUSE" />
+                <action android:name="com.cxshcolu.cadenza_mobile.CADENZA_WIDGET_NEXT" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/cadenza_widget_info" />
+        </receiver>
+
+        <receiver
             android:name=".CadenzaNowPlayingWidget"
             android:label="@string/cadenza_widget_now_playing_label"
             android:exported="true">

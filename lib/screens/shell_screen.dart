@@ -21,6 +21,7 @@ import '../widgets/cadenza_chrome.dart';
 import '../widgets/cadenza_mark.dart';
 import '../widgets/cadenza_motion.dart';
 import '../widgets/cadenza_toast.dart';
+import '../widgets/cadenza_visuals.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/workspace_backdrop.dart';
 import 'full_player_screen.dart';
@@ -51,7 +52,14 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
   bool _hasNestedRoutes = false;
   final List<int> _tabHistory = [];
   bool _checkedUpdate = false;
+  bool _fullPlayerOpen = false;
   Timer? _cloudSyncTimer;
+  Timer? _listenTickTimer;
+  SongItem? _activeListenSong;
+  int _activeListenStartedMs = 0;
+  int _activeListenSecs = 0;
+  int _lastFlushedListenSecs = 0;
+  bool _activeListenRecorded = false;
 
   void _onNestedNavChanged(bool hasNested) {
     if (_hasNestedRoutes == hasNested || !mounted) return;
@@ -130,6 +138,30 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
     _cloudSyncTimer = Timer.periodic(const Duration(seconds: 60), (_) {
       if (mounted) unawaited(ref.read(libraryProvider.notifier).pullFromCloud());
     });
+    // Accurate active-only playtime ticker: ONLY counts seconds while music is actively playing!
+    _listenTickTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      final st = ref.read(playerProvider);
+      final isRemoteMirror = ref.read(connectProvider).isPlayingRemotely;
+      final song = st.current;
+      if (!st.playing || song == null || isRemoteMirror) return;
+      if (_activeListenSong?.id != song.id) {
+        _flushActiveListen(reloadStats: false);
+        _activeListenSong = song;
+        _activeListenStartedMs = DateTime.now().millisecondsSinceEpoch;
+        _activeListenSecs = 0;
+        _lastFlushedListenSecs = 0;
+        _activeListenRecorded = false;
+      }
+      _activeListenSecs += 1;
+      // Fool-proof anti-spam play threshold: >= 30s active playback (or >= 50% of tracks under 60s, min 15s)
+      final minThreshold = _minPlayThresholdSecs(song);
+      if (!_activeListenRecorded && _activeListenSecs >= minThreshold) {
+        _flushActiveListen(reloadStats: true);
+      } else if (_activeListenRecorded && (_activeListenSecs - _lastFlushedListenSecs) >= 15) {
+        _flushActiveListen(reloadStats: false);
+      }
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       ref.read(connectProvider);
       _maybeCheckUpdates();
@@ -153,8 +185,57 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
     });
   }
 
+  int _minPlayThresholdSecs(SongItem song) {
+    final dur = song.durationSecs ?? 0;
+    if (dur > 0 && dur < 60) {
+      return (dur * 0.5).round().clamp(15, 30);
+    }
+    return 30;
+  }
+
+  void _flushActiveListen({bool reloadStats = false}) {
+    final song = _activeListenSong;
+    if (song == null) return;
+    final minThreshold = _minPlayThresholdSecs(song);
+    if (!_activeListenRecorded && _activeListenSecs < minThreshold) return;
+    if (_activeListenSecs < minThreshold) return;
+    final startedMs = _activeListenStartedMs > 0
+        ? _activeListenStartedMs
+        : DateTime.now().millisecondsSinceEpoch;
+    final secs = _activeListenSecs;
+    _lastFlushedListenSecs = secs;
+    final wasRecorded = _activeListenRecorded;
+    _activeListenRecorded = true;
+    final db = ref.read(libraryDbProvider);
+    final future = wasRecorded
+        ? db.updatePlayDuration(startedMs, secs)
+        : db.recordPlay(song, playedAtMs: startedMs, listenedSecs: secs);
+    unawaited(
+      future.then((_) {
+        if (reloadStats && mounted) {
+          ref.read(libraryProvider.notifier).reload();
+        }
+      }),
+    );
+    final acc = ref.read(accountProvider);
+    if (acc.activeCadenzaId.startsWith('CD-')) {
+      unawaited(
+        ref.read(cloudSyncProvider).pushCloudPlay(
+              userid: acc.activeCadenzaId,
+              song: song,
+              playedAtMs: startedMs,
+              listenedSecs: secs,
+              customUrl: acc.supabaseUrl,
+              customAnonKey: acc.supabaseAnonKey,
+            ),
+      );
+    }
+  }
+
   @override
   void dispose() {
+    _flushActiveListen(reloadStats: false);
+    _listenTickTimer?.cancel();
     _cloudSyncTimer?.cancel();
     _tabNotifier.dispose();
     for (final sc in _scrollControllers) {
@@ -203,6 +284,7 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
     final accent = ref.read(themeSettingsProvider).accent;
     showModalBottomSheet<void>(
       context: context,
+      useRootNavigator: true,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
       builder: (ctx) => RepaintBoundary(
@@ -369,13 +451,15 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
   }
 
   void _openFullPlayer() {
+    if (_fullPlayerOpen) return;
     final sourceRect = _measurePillRect(context);
+    setState(() => _fullPlayerOpen = true);
     Navigator.of(context, rootNavigator: true).push(
       PageRouteBuilder<void>(
         opaque: false,
         barrierColor: Colors.transparent,
-        transitionDuration: const Duration(milliseconds: 420),
-        reverseTransitionDuration: const Duration(milliseconds: 340),
+        transitionDuration: const Duration(milliseconds: 400),
+        reverseTransitionDuration: const Duration(milliseconds: 320),
         pageBuilder: (_, _, _) => const RepaintBoundary(child: FullPlayerScreen()),
         transitionsBuilder: (routeCtx, anim, _, child) {
           return AnimatedBuilder(
@@ -395,9 +479,9 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
               final fullRect = Offset.zero & viewport;
               final rect = Rect.lerp(sourceRect, fullRect, curved) ?? fullRect;
               final radius = 28.0 * (1.0 - curved);
-              final contentScale = 0.88 + 0.12 * curved;
-              final contentOpacity = ((curved - 0.06) / 0.54).clamp(0.0, 1.0);
-              final rimAlpha = (1.0 - curved) * 0.18;
+              final contentScale = 0.93 + 0.07 * curved;
+              final contentOpacity = ((curved - 0.05) / 0.45).clamp(0.0, 1.0);
+              final rimAlpha = (1.0 - curved) * 0.20;
               final shellColor = Color.lerp(
                 CadenzaColors.surfaceElevated,
                 CadenzaColors.bg,
@@ -410,7 +494,7 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
                   Positioned.fill(
                     child: IgnorePointer(
                       child: ColoredBox(
-                        color: Colors.black.withValues(alpha: 0.65 * curved),
+                        color: Colors.black.withValues(alpha: 0.70 * curved),
                       ),
                     ),
                   ),
@@ -422,7 +506,7 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
                           borderRadius: BorderRadius.circular(radius),
                           boxShadow: [
                             BoxShadow(
-                              color: Colors.black.withValues(alpha: 0.45 * (1.0 - curved * 0.5)),
+                              color: Colors.black.withValues(alpha: 0.48 * (1.0 - curved * 0.5)),
                               blurRadius: 28.0 * (1.0 - curved * 0.4),
                               offset: Offset(0, 10.0 * (1.0 - curved)),
                             ),
@@ -475,7 +559,9 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
           );
         },
       ),
-    );
+    ).whenComplete(() {
+      if (mounted) setState(() => _fullPlayerOpen = false);
+    });
   }
 
   @override
@@ -543,28 +629,15 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
       }
       if (next.current != null && prev?.current?.id != next.current?.id) {
         final isRemoteMirror = ref.read(connectProvider).isPlayingRemotely;
-        if (!isRemoteMirror) {
-          if (next.playing) {
-            ref.read(integrationsProvider.notifier).onTrackStarted(next.current!);
-          }
-          // Unified single-timestamp local + cloud play recording (zero double-counting!)
-          final playedAtMs = DateTime.now().millisecondsSinceEpoch;
-          final playedSong = next.current!;
-          unawaited(
-            ref.read(libraryDbProvider).recordPlay(playedSong, playedAtMs: playedAtMs).then((_) {
-              if (mounted) ref.read(libraryProvider.notifier).reload();
-            }),
-          );
-          final acc = ref.read(accountProvider);
-          if (acc.activeCadenzaId.startsWith('CD-')) {
-            ref.read(cloudSyncProvider).pushCloudPlay(
-                  userid: acc.activeCadenzaId,
-                  song: playedSong,
-                  playedAtMs: playedAtMs,
-                  customUrl: acc.supabaseUrl,
-                  customAnonKey: acc.supabaseAnonKey,
-                );
-          }
+        // Flush previous track's exact active playing seconds before switching
+        _flushActiveListen(reloadStats: true);
+        _activeListenSong = isRemoteMirror ? null : next.current;
+        _activeListenStartedMs = DateTime.now().millisecondsSinceEpoch;
+        _activeListenSecs = 0;
+        _lastFlushedListenSecs = 0;
+        _activeListenRecorded = false;
+        if (!isRemoteMirror && next.playing) {
+          ref.read(integrationsProvider.notifier).onTrackStarted(next.current!);
         }
         // Pre-initialize & start animated cover VideoPlayerController immediately so
         // maximizing the Full Player displays motion on frame 0 with zero buffering delay!
@@ -638,6 +711,23 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
         children: [
           // Workspace Wallpaper + Ambient Particles (Stardust / Embers / Aurora)
           const Positioned.fill(child: RepaintBoundary(child: WorkspaceBackdrop())),
+
+          // Subtle album-art / accent ambient glow bleeding softly across the top of the workspace
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            child: Consumer(
+              builder: (_, aRef, _) {
+                final accent = aRef.watch(themeSettingsProvider.select((t) => t.accent));
+                final hasSong = aRef.watch(playerProvider.select((p) => p.current != null));
+                return AmbientTrackBleed(
+                  color: accent,
+                  height: hasSong ? 250 : 190,
+                );
+              },
+            ),
+          ),
 
           // Nested Navigator so pushed Artist / Playlist / Album screens keep the floating Mini Player & Bottom Navbar visible
           Navigator(
@@ -805,16 +895,20 @@ class _ShellScreenState extends ConsumerState<ShellScreen>
                       ),
                       const SizedBox(height: CadenzaMetrics.chromeGap),
                     ] else if (currentSong != null) ...[
-                      CadenzaMiniPlayer(
-                        pillKey: _miniPillKey,
-                        song: currentSong,
-                        playing: isPlaying,
-                        liked: isLiked,
-                        onTap: _openFullPlayer,
-                        onToggleLike: () => libCtrl.toggleLike(currentSong),
-                        onPrev: ctrl.previous,
-                        onTogglePlay: ctrl.togglePlay,
-                        onNext: ctrl.next,
+                      AnimatedOpacity(
+                        duration: const Duration(milliseconds: 110),
+                        opacity: _fullPlayerOpen ? 0.0 : 1.0,
+                        child: CadenzaMiniPlayer(
+                          pillKey: _miniPillKey,
+                          song: currentSong,
+                          playing: isPlaying,
+                          liked: isLiked,
+                          onTap: _openFullPlayer,
+                          onToggleLike: () => libCtrl.toggleLike(currentSong),
+                          onPrev: ctrl.previous,
+                          onTogglePlay: ctrl.togglePlay,
+                          onNext: ctrl.next,
+                        ),
                       ),
                       const SizedBox(height: CadenzaMetrics.chromeGap),
                     ],

@@ -2,6 +2,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/song.dart';
+import '../providers/account_provider.dart';
 import '../providers/library_provider.dart';
 import '../providers/music_provider.dart';
 import '../providers/player_provider.dart';
@@ -14,6 +15,7 @@ import '../theme/cadenza_theme.dart';
 import '../widgets/cadenza_daily_mix_cover.dart';
 import '../widgets/cadenza_mark.dart';
 import '../widgets/cadenza_motion.dart';
+import '../widgets/cadenza_visuals.dart';
 import '../widgets/glass_surface.dart';
 import '../widgets/song_context_sheet.dart';
 import 'artist_screen.dart';
@@ -103,13 +105,26 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     final otherDevice = ref.watch(
       connectProvider.select((c) => c.devices.where((d) => !d.isMe).firstOrNull),
     );
-    final profileName = ref.watch(appPrefsProvider.select((p) => p.profileName));
+    final profileName = ref.watch(appPrefsProvider.select((p) => p.profileName)).trim();
+    final acc = ref.watch(accountProvider);
     final discordName = ref.watch(
       discordRpcProvider.select((d) => d.displayName ?? d.username ?? ''),
     );
     final top = MediaQuery.of(context).padding.top;
 
-    final userName = profileName.isNotEmpty ? profileName : discordName;
+    final hasCustomName = profileName.isNotEmpty &&
+        profileName.toLowerCase() != 'listener' &&
+        profileName.toLowerCase() != 'cadenza listener';
+    final accountName = (acc.discordDisplayName?.trim().isNotEmpty == true)
+        ? acc.discordDisplayName!.trim()
+        : (discordName.trim().isNotEmpty
+            ? discordName.trim()
+            : (acc.googleName?.trim().isNotEmpty == true
+                ? acc.googleName!.trim()
+                : (acc.discordUsername?.trim().isNotEmpty == true
+                    ? acc.discordUsername!.trim()
+                    : (acc.googleEmail?.split('@').first ?? ''))));
+    final userName = hasCustomName ? profileName : accountName;
 
     final resumeSong = !isPlaying && lib.recent.isNotEmpty ? lib.recent.first : null;
 
@@ -169,23 +184,40 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
           ),
 
           feedAsync.when(
-            loading: () => SliverFillRemaining(
-              hasScrollBody: false,
-              child: Center(
+            loading: () => SliverPadding(
+              padding: EdgeInsets.fromLTRB(CadenzaMetrics.gutter, 4, CadenzaMetrics.gutter, 40),
+              sliver: SliverToBoxAdapter(
                 child: Column(
-                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    CircularProgressIndicator(color: accent, strokeWidth: 2.5),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'Tuning your mixes…',
-                      style: TextStyle(
-                        fontFamily: 'PlusJakartaSans',
-                        color: CadenzaColors.textSecondary,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w500,
+                    // 2x3 Quick Picks Shimmer Grid
+                    for (var r = 0; r < 3; r++) ...[
+                      Row(
+                        children: const [
+                          Expanded(child: ShimmerSkeleton(height: 54, borderRadius: 14)),
+                          SizedBox(width: 10),
+                          Expanded(child: ShimmerSkeleton(height: 54, borderRadius: 14)),
+                        ],
                       ),
+                      const SizedBox(height: 10),
+                    ],
+                    const SizedBox(height: 14),
+                    const ShimmerSkeleton(width: 140, height: 18, borderRadius: 6),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: const [
+                        Expanded(child: ShimmerSkeleton(height: 158, borderRadius: 16)),
+                        SizedBox(width: 12),
+                        Expanded(child: ShimmerSkeleton(height: 158, borderRadius: 16)),
+                      ],
                     ),
+                    const SizedBox(height: 22),
+                    const ShimmerSkeleton(width: 170, height: 18, borderRadius: 6),
+                    const SizedBox(height: 12),
+                    for (var i = 0; i < 4; i++) ...[
+                      const ShimmerSkeleton(height: 56, borderRadius: 12),
+                      const SizedBox(height: 8),
+                    ],
                   ],
                 ),
               ),
